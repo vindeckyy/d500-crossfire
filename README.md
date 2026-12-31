@@ -4,12 +4,42 @@ A custom Linux **Virtual Multi-GPU Vulkan ICD driver** (`libvulkan_d500_crossfir
 
 It performs **real hardware dual-GPU rendering** — **Alternate Frame Rendering (AFR)** and **Split Frame Rendering (SFR)** — **not** frame generation or interpolation.
 
----
+**In practice: about 1.7× the frame rate on GPU-bound titles, and roughly halved frame time (30.5 ms → 17.2 ms), from the second GPU that is already in the machine.** No upscaling, no frame generation, no lowered settings. Measured numbers, and the conditions where it does *not* help, are in [The payoff](#the-payoff).
 
+## The payoff
 
----
+Same two GPUs, same game settings, **~1.7× the frames** — measured on this exact
+machine, 1920×1080, stock RADV vs CrossFire-VK:
 
-## Quick start
+```
+GPU-bound workload (cf-bench, --iters 128)
+  single D500    ████████████████                32.8 FPS    30.5 ms/frame
+  both D500s     ███████████████████████████     56.4 FPS    17.2 ms/frame   ▲ 1.72x
+
+Light workload (--iters 24)
+  single D500    ██████████████████████          168.7 FPS    5.93 ms/frame
+  both D500s     ██████████████████████████      202.4 FPS    4.94 ms/frame   ▲ 1.20x
+```
+
+30.5 ms → **17.2 ms** per frame is the difference between a title that stutters
+around 33 FPS and one that holds ~56 FPS. That is a class change, not a tweak —
+and it comes from *using the second GPU you already own*, not from upscaling,
+frame generation, or lowered settings.
+
+**Read this before trusting the big tables further down.** The gain is real but
+conditional, and this project would rather under-promise:
+
+- **1.7× is the GPU-bound case.** If a title is CPU-limited or frame-capped, the
+  second GPU has nothing to do and you get ~1.0×. Check with
+  [Troubleshooting](#troubleshooting) before assuming the driver is at fault.
+- **Light workloads gain less** (~1.2×), because a fixed ~3.5 ms cross-GPU
+  handoff dominates once frames get cheap. See
+  [Choosing a mode](#choosing-a-mode-afr-vs-sfr).
+- **The higher figures later in this file (up to 1.95×) are NOT reachable on
+  Tahiti.** They require the direct zero-copy peer path, which is disabled for
+  device IDs `0x6780..0x679f` because it trips the Apple SMC reset. 1.72× is the
+  honest ceiling for the stable configuration — details in
+  [section 1b](#1b-stability-vs-throughput-on-tahiti-gcn-10-what-is-actually-reachable).
 
 **Requirements:** a 64-bit Linux with Mesa RADV, `cmake` + a C++20 compiler, and **two identical AMD GPUs**. On Arch:
 
@@ -129,6 +159,13 @@ every 10 s:
 - **Standalone Vulkan ICD (ICD Interface v5) & Steam Pressure Vessel Ready**: Links `libvulkan_radeon.so` with `-Wl,--no-as-needed` so Steam Linux Runtime captures RADV automatically; [scripts/gen_dispatch.py](scripts/gen_dispatch.py) generates O(log N) binary-search dispatch across **524 Vulkan entry points** and **648 struct/`pNext` unwrappers**.
 
 ---
+
+> **Read this first.** Rows labelled `Direct-OPTIMAL-THP` / `Direct` were measured
+> on the zero-copy peer path that is **disabled on Tahiti** (device IDs
+> `0x6780..0x679f`) because it causes hard reboots. Those rows show what the
+> design can do, **not** what you will get. The reachable figure is the
+> `2-copy` row: **1.72× GPU-bound, ~1.20× at light load**. See
+> [section 1b](#1b-stability-vs-throughput-on-tahiti-gcn-10-what-is-actually-reachable).
 
 ## Measured Benchmarks (Apple Mac Pro 6,1 — Dual FirePro D500, Linux 7.3 + Mesa 26.3 RADV)
 
