@@ -697,8 +697,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
             auto& slot = sc->slots[*pImageIndex];
             slot.ownerGpu = 0;
             slot.wsiAcquirePending = false;
-            if (cfSem) { cfSem->ownerGpu = 0; cfSem->pendingNoWait = false; }
-            if (cfFence) { cfFence->ownerGpu = 0; cfFence->virtualSignaled = false; }
+            if (cfSem) { cfSem->ownerGpu = 0; cfSem->pendingNoWait = false; cfSem->isWsiAcquire = true; }
+            if (cfFence) {
+                cfFence->lastQueue.store(nullptr, std::memory_order_release);
+                cfFence->signaledSerial[0].store(0, std::memory_order_release);
+                cfFence->signaledSerial[1].store(0, std::memory_order_release);
+                cfFence->ownerGpu.store(0, std::memory_order_release);
+                cfFence->virtualSignaled.store(false, std::memory_order_release);
+            }
         }
         return r;
     }
@@ -717,8 +723,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
             slot.ownerGpu = -1;
             slot.wsiAcquirePending = false;
             slot.frameSplitY = sc->sfrSplitY;
-            if (cfSem) { cfSem->ownerGpu = 0; cfSem->pendingNoWait = false; }
-            if (cfFence) { cfFence->ownerGpu = 0; cfFence->virtualSignaled = false; }
+            if (cfSem) { cfSem->ownerGpu = 0; cfSem->pendingNoWait = false; cfSem->isWsiAcquire = true; }
+            if (cfFence) {
+                cfFence->lastQueue.store(nullptr, std::memory_order_release);
+                cfFence->signaledSerial[0].store(0, std::memory_order_release);
+                cfFence->signaledSerial[1].store(0, std::memory_order_release);
+                cfFence->ownerGpu.store(0, std::memory_order_release);
+                cfFence->virtualSignaled.store(false, std::memory_order_release);
+            }
         }
         return r;
     }
@@ -742,10 +754,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
     if (cfSem) {
         cfSem->ownerGpu = 1;
         cfSem->pendingNoWait = true;
+        cfSem->isWsiAcquire = false;
     }
     if (cfFence) {
-        cfFence->ownerGpu = -2;
-        cfFence->virtualSignaled = true;
+        cfFence->lastQueue.store(nullptr, std::memory_order_release);
+        cfFence->signaledSerial[0].store(0, std::memory_order_release);
+        cfFence->signaledSerial[1].store(0, std::memory_order_release);
+        cfFence->ownerGpu.store(-2, std::memory_order_release);
+        cfFence->virtualSignaled.store(true, std::memory_order_release);
     }
     return r;
 }
@@ -879,12 +895,16 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
                 if (s->ownerGpu == 1) {
                     if (!cf_bridge_semaphore_to_gpu(dev, s, 0)) {
                         dev->radv[1].vkQueueWaitIdle(q->real[1]);
+                        s->isWsiAcquire = false;
+                        s->ownerGpu = -2;
                         continue;
                     }
                 }
                 if (s->ownerGpu == 0 || s->ownerGpu == -1) {
                     waits0[waitCnt0++] = s->real[0];
                 }
+                s->isWsiAcquire = false;
+                if (!s->isTimeline) s->ownerGpu = -2;
             }
         }
         VkPresentInfoKHR pi = *pPresentInfo;
@@ -939,8 +959,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         auto* s = reinterpret_cast<CfSemaphore*>(pPresentInfo->pWaitSemaphores[i]);
         if (s->pendingNoWait) { s->pendingNoWait = false; continue; }
         if (!isSfr && s->ownerGpu == 0) {
-            if (!cf_bridge_semaphore_to_gpu(dev, s, 1)) {
+            if (s->isWsiAcquire || !cf_bridge_semaphore_to_gpu(dev, s, 1)) {
                 dev->radv[0].vkQueueWaitIdle(q->real[0]);
+                s->isWsiAcquire = false;
+                s->ownerGpu = -2;
                 continue;
             }
         }
@@ -954,6 +976,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
             stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
             w0Cnt++;
         }
+        s->isWsiAcquire = false;
+        if (!s->isTimeline) s->ownerGpu = -2;
     }
 
     // Step 1 on GPU1: 0.07ms cache flush (Direct-OPTIMAL) OR fallback copy -> signal SYNC_FD!

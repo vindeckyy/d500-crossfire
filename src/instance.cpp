@@ -20,6 +20,8 @@ static bool is_blocked_device_ext(const char* name) {
         "VK_EXT_device_generated_commands",
         "VK_KHR_external_memory_fd",
         "VK_EXT_external_memory_dma_buf",
+        "VK_EXT_external_memory_host",
+        "VK_EXT_queue_family_foreign",
         "VK_KHR_external_semaphore_fd",
         "VK_KHR_external_fence_fd",
         "VK_KHR_present_id",

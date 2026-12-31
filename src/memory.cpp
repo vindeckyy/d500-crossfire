@@ -20,13 +20,55 @@ static bool is_host_visible_type(const VkPhysicalDeviceMemoryProperties& mp, uin
     return (mp.memoryTypes[idx].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
 }
 
-static bool has_dedicated_alloc(const void* pNext) {
+static const VkImportMemoryHostPointerInfoEXT* find_app_host_import(const void* pNext) {
     auto* cur = reinterpret_cast<const VkBaseInStructure*>(pNext);
     while (cur) {
-        if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) return true;
+        if (cur->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) {
+            return reinterpret_cast<const VkImportMemoryHostPointerInfoEXT*>(cur);
+        }
+        cur = cur->pNext;
+    }
+    return nullptr;
+}
+
+// Only OPTIMAL-tiled dedicated images cannot be imported via HOST_ALLOCATION_BIT_EXT unless
+// explicitly created with VkExternalMemoryImageCreateInfo. Dedicated VkBuffers and LINEAR images CAN!
+static bool has_non_linear_dedicated_image(const void* pNext) {
+    auto* cur = reinterpret_cast<const VkBaseInStructure*>(pNext);
+    while (cur) {
+        if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+            auto* ded = reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(cur);
+            if (ded->image != VK_NULL_HANDLE) {
+                auto* img = reinterpret_cast<CfImage*>(ded->image);
+                if (!img || img->tiling != VK_IMAGE_TILING_LINEAR) return true;
+            }
+        }
         cur = cur->pNext;
     }
     return false;
+}
+
+// Clone pNext chain omitting VkMemoryDedicatedAllocateInfo & VkImportMemoryHostPointerInfoEXT
+// so our single clean VkImportMemoryHostPointerInfoEXT never collides or duplicates in RADV!
+static const void* strip_dedicated_and_host_import_pnext(CfArena& arena, const void* pNext) {
+    if (!pNext) return nullptr;
+    const auto* base = reinterpret_cast<const VkBaseInStructure*>(pNext);
+    const void* rest = strip_dedicated_and_host_import_pnext(arena, base->pNext);
+    if (base->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO ||
+        base->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) {
+        return rest;
+    }
+    if (rest == base->pNext) return pNext;
+    // Clone known small extension structs (e.g. VkMemoryPriorityAllocateInfoEXT / VkMemoryAllocateFlagsInfo)
+    size_t cloneBytes = 64;
+    if (base->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT)
+        cloneBytes = sizeof(VkMemoryPriorityAllocateInfoEXT);
+    else if (base->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+        cloneBytes = sizeof(VkMemoryAllocateFlagsInfo);
+    auto* copy = reinterpret_cast<VkBaseInStructure*>(arena.alloc<uint8_t>(cloneBytes));
+    std::memcpy(copy, base, cloneBytes);
+    copy->pNext = reinterpret_cast<const VkBaseInStructure*>(rest);
+    return copy;
 }
 
 static size_t align_page(VkDeviceSize sz) {
@@ -56,23 +98,36 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
     mem->isHostVisible = is_host_visible_type(mp0, pAllocateInfo->memoryTypeIndex);
 
     CfArena arena;
+    const auto* appImp = find_app_host_import(pAllocateInfo->pNext);
 
-    // Fast path for HOST_VISIBLE memory: 100% isolated private mmap() VMA imported independently
-    // onto GPU0 & GPU1 via VK_EXT_external_memory_host (zero dma_resv coupling, zero glibc heap mixing!).
-    if (mem->isHostVisible && dev->hasPeer &&
+    // Fast path for HOST_VISIBLE memory (including VK_KHR_dedicated_allocation buffers & app-imported host ptrs):
+    // 100% isolated private mmap() VMA (or app's own host ptr) imported independently onto GPU0 & GPU1
+    // via VK_EXT_external_memory_host (zero dma_resv coupling, zero racy 16MB shadow memcpy!).
+    if ((mem->isHostVisible || appImp != nullptr) && dev->hasPeer &&
         dev->mode != CfMode::SINGLE &&
-        !has_dedicated_alloc(pAllocateInfo->pNext) &&
+        !has_non_linear_dedicated_image(pAllocateInfo->pNext) &&
         dev->radv[0].vkGetMemoryHostPointerPropertiesEXT &&
         dev->radv[1].vkGetMemoryHostPointerPropertiesEXT) {
 
-        size_t alignedSz = align_page(std::max<VkDeviceSize>(pAllocateInfo->allocationSize, 4096));
-        void* mpPtr = mmap(nullptr, alignedSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        void* hostPtr = (mpPtr != MAP_FAILED) ? mpPtr : nullptr;
+        bool isAppPtr = (appImp != nullptr && appImp->pHostPointer != nullptr);
+        size_t alignedSz = isAppPtr
+            ? (size_t)pAllocateInfo->allocationSize
+            : align_page(std::max<VkDeviceSize>(pAllocateInfo->allocationSize, 4096));
+        void* hostPtr = nullptr;
+        if (isAppPtr) {
+            hostPtr = appImp->pHostPointer;
+        } else {
+            void* mpPtr = mmap(nullptr, alignedSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            hostPtr = (mpPtr != MAP_FAILED) ? mpPtr : nullptr;
+        }
 
         if (hostPtr) {
             bool ok = false;
             VkDeviceMemory tmpMem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
             uint32_t tmpType[2] = {0, 0};
+            VkExternalMemoryHandleTypeFlagBits hType = isAppPtr
+                ? appImp->handleType
+                : VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
 
             for (int attempt = 0; attempt < 2; ++attempt) {
                 ok = true;
@@ -81,7 +136,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
                     const auto& mp = (g == 0) ? mp0 : mp1;
                     VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
                     if (dev->radv[g].vkGetMemoryHostPointerPropertiesEXT(
-                            dev->real[g], VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, hostPtr, &hp) != VK_SUCCESS) {
+                            dev->real[g], hType, hostPtr, &hp) != VK_SUCCESS) {
                         ok = false; break;
                     }
                     uint32_t mtype = cf_find_mem_type(mp, hp.memoryTypeBits,
@@ -95,9 +150,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
 
                     const VkMemoryAllocateInfo* unwrapped = cf_unwrap_VkMemoryAllocateInfo(arena, pAllocateInfo, g);
                     VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
-                    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+                    imp.handleType = hType;
                     imp.pHostPointer = hostPtr;
-                    imp.pNext = unwrapped->pNext;
+                    imp.pNext = strip_dedicated_and_host_import_pnext(arena, unwrapped->pNext);
 
                     VkMemoryAllocateInfo mai = *unwrapped;
                     mai.pNext = &imp;
@@ -123,7 +178,6 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
                     hasDeferred = (dev->totalDeferredBytes > 0 || !dev->pendingDeferFns.empty() || !dev->activeDeferBatches.empty());
                 }
                 if (hasDeferred) {
-                    // Reclaim deferred GART/VRAM BOs on 1024MB Tahiti GART table and retry!
                     cf_drain_all_queues_and_deferred(dev);
                     continue;
                 }
@@ -136,18 +190,19 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
                 mem->realMemTypeIndex[0] = tmpType[0];
                 mem->realMemTypeIndex[1] = tmpType[1];
                 mem->hostAllocPtr = hostPtr;
-                mem->hostAllocSize = alignedSz;
+                mem->hostAllocSize = isAppPtr ? 0 : alignedSz;
                 mem->hostAllocIsMalloc = false;
                 mem->isUserptrShared = true;
+                mem->appImportedHostPtr = isAppPtr;
                 *pMemory = reinterpret_cast<VkDeviceMemory>(mem);
-                CF_LOG("Alloc HOST_VISIBLE userptr shared size=%llu (aligned=%zu t0=%u t1=%u)",
-                       (unsigned long long)mem->size, alignedSz, tmpType[0], tmpType[1]);
+                CF_LOG("Alloc HOST_VISIBLE userptr shared size=%llu (aligned=%zu appPtr=%d t0=%u t1=%u)",
+                       (unsigned long long)mem->size, alignedSz, (int)isAppPtr, tmpType[0], tmpType[1]);
                 return VK_SUCCESS;
             }
             for (int g = 0; g < 2; ++g) {
                 if (tmpMem[g]) dev->radv[g].vkFreeMemory(dev->real[g], tmpMem[g], pAllocator);
             }
-            free_host_alloc(hostPtr, alignedSz, false);
+            if (!isAppPtr) free_host_alloc(hostPtr, alignedSz, false);
         }
     }
 
@@ -210,15 +265,25 @@ void cf_advance_queue_completed_serial(CfQueue* q, int g, uint64_t ser) {
 }
 
 void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld) {
-    bool hitCountCap = false;
+    // Account for hidden RADV/driver struct + BO metadata overhead even on non-memory Vulkan handles
+    size_t accountedBytes = bytesHeld ? bytesHeld : 4096;
+    bool hitSoftCap = false;
+    bool hitHardCap = false;
     {
         std::lock_guard<std::mutex> lock(dev->deferMutex);
         dev->pendingDeferFns.push_back(std::move(fn));
-        dev->pendingDeferBytes += bytesHeld;
-        dev->totalDeferredBytes += bytesHeld;
-        hitCountCap = (dev->pendingDeferFns.size() >= kDeferHighWaterCount);
+        dev->pendingDeferBytes += accountedBytes;
+        dev->totalDeferredBytes += accountedBytes;
+        dev->hasDeferredItems.store(true, std::memory_order_release);
+        hitSoftCap = (dev->pendingDeferFns.size() >= kDeferHighWaterCount ||
+                      dev->totalDeferredBytes >= kDeferHighWaterBytes);
+        hitHardCap = (dev->pendingDeferFns.size() >= kDeferHighWaterCount * 4 ||
+                      dev->totalDeferredBytes >= kDeferHighWaterBytes * 2);
     }
-    if (hitCountCap && dev->primaryQueue) {
+    if (hitHardCap && dev->primaryQueue) {
+        std::lock_guard<std::mutex> ql(dev->primaryQueue->submitMutex);
+        cf_seal_and_sweep_deferred(dev, dev->primaryQueue, false);
+    } else if (hitSoftCap && dev->primaryQueue) {
         std::unique_lock<std::mutex> ql(dev->primaryQueue->submitMutex, std::try_to_lock);
         if (ql.owns_lock()) {
             cf_seal_and_sweep_deferred(dev, dev->primaryQueue, false);
@@ -320,6 +385,11 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
         for (auto& fn : readyFns) fn();
         readyFns.clear();
     }
+    {
+        std::lock_guard<std::mutex> lock(dev->deferMutex);
+        dev->hasDeferredItems.store(!dev->pendingDeferFns.empty() || !dev->activeDeferBatches.empty(),
+                                    std::memory_order_release);
+    }
 }
 
 void cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_t ser1) {
@@ -388,6 +458,7 @@ void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll) {
         dev->pendingDeferFns.clear();
         dev->pendingDeferBytes = 0;
         dev->totalDeferredBytes = 0;
+        dev->hasDeferredItems.store(false, std::memory_order_release);
     }
     for (auto& fn : allFns) fn();
 }
@@ -414,9 +485,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
     }
 
     // Non-stalling hardware fence-tracked deferred free in dual-GPU mode!
-    // Guarantees Frame N-1 on the other GPU has 100% finished before VRAM/userptr is unmapped,
-    // with ZERO vkDeviceWaitIdle pipeline bubbles during gameplay/streaming!
-    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
+    // Note: if appImportedHostPtr is true, app owns hostAllocPtr and may free/munmap it immediately
+    // after vkFreeMemory returns, so app-imported host pointers MUST drain & unpin synchronously!
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator && !mem->appImportedHostPtr) {
         mem->mappedPtr0 = nullptr;
         size_t heldBytes = (size_t)std::max<VkDeviceSize>(mem->size, mem->hostAllocSize);
         cf_defer_destroy(dev, [dev, mem]() {
@@ -427,14 +498,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
             for (int g = 0; g < 2; ++g) {
                 if (mem->real[g]) dev->radv[g].vkFreeMemory(dev->real[g], mem->real[g], nullptr);
             }
-            if (mem->hostAllocPtr) {
+            if (mem->hostAllocPtr && !mem->appImportedHostPtr) {
                 free_host_alloc(mem->hostAllocPtr, mem->hostAllocSize, mem->hostAllocIsMalloc);
                 mem->hostAllocPtr = nullptr;
             }
             delete mem;
         }, heldBytes);
 
-        // If deferred memory hits the 192 MB cap (e.g., giant map unload), reclaim oldest completed batch!
+        // If deferred memory hits the 32 MB cap (e.g., giant map unload), reclaim oldest completed batch!
         bool hitCap = false;
         {
             std::lock_guard<std::mutex> lock(dev->deferMutex);
@@ -447,7 +518,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
         return;
     }
 
-    // Custom allocator or SINGLE mode: immediate free (drain if dual-GPU + custom allocator)
+    // Custom allocator, app-imported host pointer, or SINGLE mode: immediate free
     if (dev->mode != CfMode::SINGLE && dev->hasPeer) {
         cf_drain_all_queues_and_deferred(dev);
     }
@@ -458,7 +529,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
     for (int g = 0; g < 2; ++g) {
         if (mem->real[g]) dev->radv[g].vkFreeMemory(dev->real[g], mem->real[g], pAllocator);
     }
-    if (mem->hostAllocPtr) {
+    if (mem->hostAllocPtr && !mem->appImportedHostPtr) {
         free_host_alloc(mem->hostAllocPtr, mem->hostAllocSize, mem->hostAllocIsMalloc);
         mem->hostAllocPtr = nullptr;
     }
@@ -481,11 +552,16 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkMapMemory(
 
     VkResult r = dev->radv[0].vkMapMemory(dev->real[0], mem->real[0], offset, size, flags, ppData);
     if (r != VK_SUCCESS) return r;
-    mem->mappedPtr0 = *ppData;
-    mem->mappedOffset = offset;
-    mem->mappedSize = (size == VK_WHOLE_SIZE) ? (mem->size - offset) : size;
     if (mem->isShadowSynced) {
+        std::lock_guard<std::mutex> lock(dev->shadowMemMutex);
+        mem->mappedPtr0 = *ppData;
+        mem->mappedOffset = offset;
+        mem->mappedSize = (size == VK_WHOLE_SIZE) ? (mem->size - offset) : size;
         dev->radv[1].vkMapMemory(dev->real[1], mem->real[1], offset, size, flags, &mem->mappedPtr1);
+    } else {
+        mem->mappedPtr0 = *ppData;
+        mem->mappedOffset = offset;
+        mem->mappedSize = (size == VK_WHOLE_SIZE) ? (mem->size - offset) : size;
     }
     return VK_SUCCESS;
 }
@@ -521,11 +597,15 @@ VKAPI_ATTR void VKAPI_CALL cf_vkUnmapMemory(VkDevice device, VkDeviceMemory memo
         return;
     }
     if (mem->isShadowSynced) {
+        std::lock_guard<std::mutex> lock(dev->shadowMemMutex);
         mirror_shadow_mem(mem, mem->mappedOffset, mem->mappedSize);
         if (mem->mappedPtr1) {
             dev->radv[1].vkUnmapMemory(dev->real[1], mem->real[1]);
             mem->mappedPtr1 = nullptr;
         }
+        mem->mappedPtr0 = nullptr;
+        dev->radv[0].vkUnmapMemory(dev->real[0], mem->real[0]);
+        return;
     }
     mem->mappedPtr0 = nullptr;
     dev->radv[0].vkUnmapMemory(dev->real[0], mem->real[0]);

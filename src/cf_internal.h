@@ -233,6 +233,7 @@ struct CfDevice {
         VkFence f[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     };
     std::mutex deferMutex;
+    std::atomic<bool> hasDeferredItems{false};
     std::vector<std::function<void()>> pendingDeferFns;
     size_t pendingDeferBytes = 0;
     size_t totalDeferredBytes = 0;
@@ -292,6 +293,8 @@ struct CfCommandBuffer {
     int openQueryGpusMask = 0;
     bool hasDrawOrDispatch = false;
     bool hasUploadCommands = false;
+    bool hasSharedHostWrite = false;
+    bool hasDeviceLocalTransfer = false;
     bool hasQueryResolve = false;
     CfQueryPool* lastResolvePool = nullptr;
     uint32_t lastResolveQuery = 0;
@@ -313,9 +316,10 @@ struct CfCommandBuffer {
     std::vector<CfDescriptorPool*> usedDescPools;
     std::vector<WrittenQueryRange> writtenQueries;
 
-    // Inter-frame hazard tracking
+    // Inter-frame hazard & peer-RT metadata initialization tracking
     std::vector<CfImage*> writtenImages;
     std::vector<CfImage*> readImages;
+    std::vector<std::pair<CfImage*, VkImageLayout>> touchedRtImages;
 };
 
 // =============================================================================
@@ -333,6 +337,7 @@ struct CfDeviceMemory {
     uint32_t realMemTypeIndex[2] = {0, 0};
     bool isHostVisible = false;
     bool isUserptrShared = false;
+    bool appImportedHostPtr = false;
     bool isShadowSynced = false;
     void* mappedPtr0 = nullptr;
     void* mappedPtr1 = nullptr;
@@ -362,7 +367,8 @@ struct CfImage {
     CfSwapchain* swapchain = nullptr;
     int swapchainIndex = -1;
 
-    // Hazard tracking for non-swapchain render targets / storage images
+    // Hazard & GCN 1.0 CMASK/FMASK/HTILE metadata initialization tracking
+    std::atomic<uint8_t> initGpuMask{0}; // bit 0 = GPU0 initialized, bit 1 = GPU1 initialized
     int lastWriterGpu = -1; // -1 = synced on both, 0 = GPU0 only, 1 = GPU1 only
     bool isRenderTarget = false;
     // Lazy shared userptr staging buffer for hazard sync (zero dma_resv coupling!)
@@ -382,6 +388,7 @@ struct CfRenderPass {
     bool hasPresentFinalLayout = false;
     std::vector<VkAttachmentLoadOp> attachmentLoadOps;
     std::vector<VkAttachmentStoreOp> attachmentStoreOps;
+    std::vector<VkImageLayout> attachmentFinalLayouts;
 };
 
 struct CfFramebuffer {
@@ -452,6 +459,7 @@ struct CfSemaphore {
     VkSemaphore real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     bool isTimeline = false;
     bool exportableSyncFd = false;
+    bool isWsiAcquire = false; // WSI acquire semaphores cannot export SYNC_FD until submitted to GPU0!
     // ownerGpu: 0 = GPU0, 1 = GPU1, -1 = BOTH GPUs, -2 = idle/unsignaled
     int ownerGpu = -2;
     bool pendingNoWait = false; // Virtual acquire sem for odd AFR frames!

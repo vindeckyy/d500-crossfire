@@ -74,10 +74,12 @@ int main() {
         VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME,
         VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
         VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
+        VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
+        VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,
     };
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 4; dci.ppEnabledExtensionNames = dexts;
+    dci.enabledExtensionCount = 6; dci.ppEnabledExtensionNames = dexts;
     VkDevice dev; VK_CHECK(vkCreateDevice(pd, &dci, nullptr, &dev));
     VkQueue q; vkGetDeviceQueue(dev, 0, 0, &q);
 
@@ -250,6 +252,94 @@ int main() {
         VK_CHECK(vkBindImageMemory(dev, uploadTex, uploadTexMem, 0));
     }
 
+    // Uninitialized DEVICE_LOCAL indirect draw buffer: tests RADV_DEBUG=zerovram (must draw 0 verts, NEVER hang on VRAM garbage!)
+    VkBuffer uninitIndirectBuf; VkDeviceMemory uninitIndirectMem;
+    {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = 4096;
+        bci.usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &uninitIndirectBuf));
+        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, uninitIndirectBuf, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &uninitIndirectMem));
+        VK_CHECK(vkBindBufferMemory(dev, uninitIndirectBuf, uninitIndirectMem, 0));
+    }
+
+    // Offscreen Depth+Stencil (D32_SFLOAT_S8_UINT HTILE) + Color (CMASK) RenderTarget created dynamically
+    // and initialized ONLY on Frame 0 (GPU0), then rendered with oldLayout != UNDEFINED on Frame 1 (GPU1)!
+    VkImage rtColorImg, rtDepthImg;
+    VkDeviceMemory rtColorMem, rtDepthMem;
+    VkImageView rtColorView, rtDepthView;
+    VkRenderPass rpOffscreenInit, rpOffscreenReuse;
+    VkFramebuffer fbOffscreen;
+    {
+        VkImageCreateInfo cci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        cci.imageType = VK_IMAGE_TYPE_2D; cci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        cci.extent = {256, 256, 1}; cci.mipLevels = 1; cci.arrayLayers = 1;
+        cci.samples = VK_SAMPLE_COUNT_1_BIT; cci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        cci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VK_CHECK(vkCreateImage(dev, &cci, nullptr, &rtColorImg));
+        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(dev, rtColorImg, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &rtColorMem));
+        VK_CHECK(vkBindImageMemory(dev, rtColorImg, rtColorMem, 0));
+
+        VkImageCreateInfo dci2 = cci;
+        dci2.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        dci2.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VK_CHECK(vkCreateImage(dev, &dci2, nullptr, &rtDepthImg));
+        vkGetImageMemoryRequirements(dev, rtDepthImg, &mr);
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &rtDepthMem));
+        VK_CHECK(vkBindImageMemory(dev, rtDepthImg, rtDepthMem, 0));
+
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        ivci.image = rtColorImg; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D; ivci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VK_CHECK(vkCreateImageView(dev, &ivci, nullptr, &rtColorView));
+        ivci.image = rtDepthImg; ivci.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+        VK_CHECK(vkCreateImageView(dev, &ivci, nullptr, &rtDepthView));
+
+        VkAttachmentDescription2 atts[2]{};
+        atts[0].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        atts[0].format = VK_FORMAT_R16G16B16A16_SFLOAT; atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; atts[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        atts[1].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        atts[1].format = VK_FORMAT_D32_SFLOAT_S8_UINT; atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        atts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference2 cref{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT};
+        VkAttachmentReference2 dref{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT};
+        VkSubpassDescription2 sub{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1; sub.pColorAttachments = &cref; sub.pDepthStencilAttachment = &dref;
+        VkRenderPassCreateInfo2 rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
+        rpci.attachmentCount = 2; rpci.pAttachments = atts; rpci.subpassCount = 1; rpci.pSubpasses = &sub;
+        VK_CHECK(pfnCreateRP2(dev, &rpci, nullptr, &rpOffscreenInit));
+
+        // Reuse pass assumes BOTH CMASK and HTILE are ALREADY initialized (LOAD_OP_LOAD, non-UNDEFINED initialLayout!)
+        atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        atts[0].initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        atts[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VK_CHECK(pfnCreateRP2(dev, &rpci, nullptr, &rpOffscreenReuse));
+
+        VkImageView fbViews[2] = {rtColorView, rtDepthView};
+        VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fbci.renderPass = rpOffscreenInit; fbci.attachmentCount = 2; fbci.pAttachments = fbViews;
+        fbci.width = 256; fbci.height = 256; fbci.layers = 1;
+        VK_CHECK(vkCreateFramebuffer(dev, &fbci, nullptr, &fbOffscreen));
+    }
+
     // Occlusion & Timestamp QueryPools + shared HOST_VISIBLE readback buffer + VkEvent
     // (Exercises the exact PKT3_WAIT_REG_MEM cross-GPU ring-wait patterns in Unity 6!)
     VkQueryPool occPool, tsPool;
@@ -308,12 +398,14 @@ int main() {
         VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &slots[i].midDoneSem));
         VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &slots[i].renderDoneSem));
 
-        // Persistent 8MB HOST_VISIBLE staging ring (overwritten every 3 frames after vkWaitForFences!)
+        // Persistent 16MB HOST_VISIBLE staging ring WITH VkMemoryDedicatedAllocateInfo (Unity 6 allocator block pattern!)
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bci.size = 8 * 1024 * 1024; bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bci.size = 16 * 1024 * 1024; bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &slots[i].stagingBuf));
         VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, slots[i].stagingBuf, &mr);
-        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        VkMemoryDedicatedAllocateInfo dedAi{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dedAi.buffer = slots[i].stagingBuf;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dedAi};
         mai.allocationSize = mr.size;
         mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &slots[i].stagingMem));
@@ -433,9 +525,9 @@ int main() {
 
         sl.uboPtr->time = f * 0.016f;
         sl.uboPtr->aspect = (float)W / (float)H;
-        // Asymmetric GPU load (heavy odd frames on GPU1 vs lighter even frames on GPU0)
-        // stresses out-of-order AFR completion & FIFO fence ordering!
-        sl.uboPtr->iters = (f & 1) ? 64 : 12;
+        // Keep visible raymarcher iteration count uniform (zero visual flicker) while offscreen pass + uploads
+        // still exercise asymmetric cross-GPU FIFO fence ordering!
+        sl.uboPtr->iters = 32;
         sl.uboPtr->frameIndex = f;
 
         VkDescriptorSet ds;
@@ -496,11 +588,30 @@ int main() {
         vkCmdBindDescriptorSets(secCb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &ds, 0, nullptr);
         vkCmdBeginQuery(secCb, occPool, slotIdx, 0);
         vkCmdDraw(secCb, 3, 1, 0, 0);
+        // Zero-initialized VRAM indirect draw (verifies RADV_DEBUG=zerovram executes 0-vert draw without GFX ring hang!)
+        vkCmdDrawIndirect(secCb, uninitIndirectBuf, 0, 1, 16);
         vkCmdEndQuery(secCb, occPool, slotIdx);
         VK_CHECK(vkEndCommandBuffer(secCb));
 
-        // CB 1: RenderPass2KHR targeting swapchain sRGB FB + mid-frame upload mirror + queries + VkEvent!
+        // CB 1: Offscreen CMASK/HTILE pass (init ONLY on f==0, LOAD_OP_LOAD reuse on all f>=1 across GPU0 & GPU1!)
+        // + RenderPass2KHR targeting swapchain sRGB FB + mid-frame upload mirror + queries + VkEvent!
         VK_CHECK(vkBeginCommandBuffer(cbs[1], &bi));
+        {
+            VkClearValue ocv[2]{};
+            ocv[0].color = {{0.1f, 0.2f, 0.3f, 1.0f}};
+            ocv[1].depthStencil = {1.0f, 0};
+            VkRenderPassBeginInfo orpb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            orpb.renderPass = (f == 0) ? rpOffscreenInit : rpOffscreenReuse;
+            orpb.framebuffer = fbOffscreen;
+            orpb.renderArea = {{0, 0}, {256, 256}};
+            orpb.clearValueCount = 2; orpb.pClearValues = ocv;
+            VkSubpassBeginInfo osubBi{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr, VK_SUBPASS_CONTENTS_INLINE};
+            VkSubpassEndInfo osubEi{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+            pfnBeginRP2(cbs[1], &orpb, &osubBi);
+            pfnEndRP2(cbs[1], &osubEi);
+        }
+        // Shared userptr buffer GPU fill (verifies peer uploadCb does NOT double-write shared RAM out-of-order!)
+        vkCmdFillBuffer(cbs[1], sl.stagingBuf, 4 * 1024 * 1024, 4096, 0x11223344u);
         vkCmdResetEvent(cbs[1], sl.ev, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         vkCmdResetQueryPool(cbs[1], occPool, slotIdx, 1);
         vkCmdResetQueryPool(cbs[1], tsPool, slotIdx, 1);
@@ -624,6 +735,17 @@ int main() {
         vkDestroyBuffer(dev, slots[i].uboBuf, nullptr);
         vkFreeMemory(dev, slots[i].uboMem, nullptr);
     }
+    vkDestroyFramebuffer(dev, fbOffscreen, nullptr);
+    vkDestroyRenderPass(dev, rpOffscreenReuse, nullptr);
+    vkDestroyRenderPass(dev, rpOffscreenInit, nullptr);
+    vkDestroyImageView(dev, rtDepthView, nullptr);
+    vkDestroyImageView(dev, rtColorView, nullptr);
+    vkDestroyImage(dev, rtDepthImg, nullptr);
+    vkFreeMemory(dev, rtDepthMem, nullptr);
+    vkDestroyImage(dev, rtColorImg, nullptr);
+    vkFreeMemory(dev, rtColorMem, nullptr);
+    vkDestroyBuffer(dev, uninitIndirectBuf, nullptr);
+    vkFreeMemory(dev, uninitIndirectMem, nullptr);
     vkDestroyBuffer(dev, queryRbBuf, nullptr);
     vkFreeMemory(dev, queryRbMem, nullptr);
     vkDestroyQueryPool(dev, occPool, nullptr);

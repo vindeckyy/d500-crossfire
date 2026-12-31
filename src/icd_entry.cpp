@@ -1,10 +1,60 @@
 #include "cf_internal.h"
 #include <dlfcn.h>
+#include <unistd.h>
 #include <algorithm>
 #include <mutex>
 
 static CfConfig g_config;
 static std::once_flag g_cfgOnce;
+
+// Keep background non-game desktop/Steam helpers on lightweight GPU0 pass-through so they
+// never contend for dual-GPU queues, PCIe DMA, or GART while a game is running globally.
+static bool should_bypass_dual_gpu_for_utility_process() {
+    if (const char* fa = std::getenv("D500_CF_FORCE_ALL")) {
+        if (std::atoi(fa) != 0) return false;
+    }
+    char exePath[512] = {};
+    ssize_t len = readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+    if (len <= 0) return false;
+    exePath[len] = '\0';
+    const char* base = std::strrchr(exePath, '/');
+    base = base ? (base + 1) : exePath;
+
+    static const char* const kUtilityExact[] = {
+        "steam",
+        "steamwebhelper",
+        "gameoverlayui",
+        "fossilize_replay",
+        "steam-runtime-check-requirements",
+        "steam-runtime-launcher-service",
+        "pressure-vessel-adverb",
+        "vulkaninfo",
+        "Hyprland",
+        "hyprlock",
+        "hyprpaper",
+        "hypridle",
+        "quickshell",
+        "Xwayland",
+        "chromium",
+        "chrome",
+        "google-chrome",
+        "brave",
+        "firefox",
+        "electron",
+        "code",
+        "agy",
+        "lact",
+        "goverlay",
+        "mpv",
+        "ffplay",
+    };
+    for (const char* u : kUtilityExact) {
+        if (std::strcmp(base, u) == 0) return true;
+    }
+    if (std::strncmp(base, "xdg-desktop-portal", 18) == 0) return true;
+    if (std::strncmp(base, "qt", 2) == 0 && std::strstr(base, "webengine")) return true;
+    return false;
+}
 
 const CfConfig& cf_get_config() {
     std::call_once(g_cfgOnce, []() {
@@ -58,6 +108,9 @@ const CfConfig& cf_get_config() {
                 g_config.min_swap_images_explicit = true;
             }
         }
+        if (g_config.mode != CfMode::SINGLE && should_bypass_dual_gpu_for_utility_process()) {
+            g_config.mode = CfMode::SINGLE;
+        }
     });
     return g_config;
 }
@@ -76,6 +129,20 @@ static std::once_flag g_radvOnce;
 
 RadvLibrary& cf_get_radv_lib() {
     std::call_once(g_radvOnce, []() {
+        // Ensure kernel amdgpu SDMA zero-clears all newly allocated VRAM BOs on both Tahiti GPUs
+        // (AMDGPU_GEM_CREATE_VRAM_CLEARED). Prevents uninitialized 0xFFFFFFFF indirect draw counts
+        // or garbage SSBO loop bounds from ever hanging the GCN 1.0 GFX ring!
+        const char* curRadvDbg = std::getenv("RADV_DEBUG");
+        if (!curRadvDbg || !*curRadvDbg) {
+            setenv("RADV_DEBUG", "zerovram", 1);
+        } else if (!std::strstr(curRadvDbg, "zerovram")) {
+            std::string merged = std::string(curRadvDbg) + ",zerovram";
+            setenv("RADV_DEBUG", merged.c_str(), 1);
+        }
+        // Ensure GPUVM page-table map updates complete synchronously on both Tahiti GPUs before
+        // cross-GPU userptr / SYNC_FD submissions execute.
+        setenv("radv_wait_for_vm_map_updates", "true", 0);
+
         const char* paths[] = {
             std::getenv("D500_CF_RADV_PATH"),
             "/usr/lib/libvulkan_radeon.so",

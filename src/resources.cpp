@@ -55,7 +55,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyBuffer(
     if (!buffer) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* buf = reinterpret_cast<CfBuffer*>(buffer);
-    if (cf_get_config().mode != CfMode::SINGLE && dev->physDev->hasPeer && !pAllocator) {
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
         cf_defer_destroy(dev, [dev, buf]() {
             for (int g = 0; g < 2; ++g)
                 if (buf->real[g]) dev->radv[g].vkDestroyBuffer(dev->real[g], buf->real[g], nullptr);
@@ -126,7 +126,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyImage(
         std::lock_guard<std::mutex> lock(dev->liveImgMutex);
         dev->liveRtImages.erase(img);
     }
-    if (cf_get_config().mode != CfMode::SINGLE && dev->physDev->hasPeer && !pAllocator) {
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
         cf_defer_destroy(dev, [dev, img]() {
             for (int g = 0; g < 2; ++g) {
                 if (img->syncBuf[g]) dev->radv[g].vkDestroyBuffer(dev->real[g], img->syncBuf[g], nullptr);
@@ -176,7 +176,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyImageView(
     if (!imageView) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* iv = reinterpret_cast<CfImageView*>(imageView);
-    if (cf_get_config().mode != CfMode::SINGLE && dev->physDev->hasPeer && !pAllocator) {
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
         cf_defer_destroy(dev, [dev, iv]() {
             for (int g = 0; g < 2; ++g)
                 if (iv->real[g]) dev->radv[g].vkDestroyImageView(dev->real[g], iv->real[g], nullptr);
@@ -213,6 +213,16 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetBufferMemoryRequirements2(
     CfArena arena;
     const auto* u0 = cf_unwrap_VkBufferMemoryRequirementsInfo2(arena, pInfo, 0);
     dev->radv[0].vkGetBufferMemoryRequirements2(dev->real[0], u0, pMemoryRequirements);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer) {
+        const auto* u1 = cf_unwrap_VkBufferMemoryRequirementsInfo2(arena, pInfo, 1);
+        VkMemoryRequirements2 mr1{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        dev->radv[1].vkGetBufferMemoryRequirements2(dev->real[1], u1, &mr1);
+        auto& out = pMemoryRequirements->memoryRequirements;
+        out.size = std::max(out.size, mr1.memoryRequirements.size);
+        out.alignment = std::max(out.alignment, mr1.memoryRequirements.alignment);
+        uint32_t bits = out.memoryTypeBits & mr1.memoryRequirements.memoryTypeBits;
+        if (bits != 0) out.memoryTypeBits = bits;
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkGetBufferMemoryRequirements2KHR(
@@ -226,19 +236,34 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetImageMemoryRequirements(
     auto* img = reinterpret_cast<CfImage*>(image);
     VkMemoryRequirements mr0{}, mr1{};
     dev->radv[0].vkGetImageMemoryRequirements(dev->real[0], img->real[0], &mr0);
-    dev->radv[1].vkGetImageMemoryRequirements(dev->real[1], img->real[1], &mr1);
-    pMemoryRequirements->size = std::max(mr0.size, mr1.size);
-    pMemoryRequirements->alignment = std::max(mr0.alignment, mr1.alignment);
-    pMemoryRequirements->memoryTypeBits = mr0.memoryTypeBits & mr1.memoryTypeBits;
-    if (pMemoryRequirements->memoryTypeBits == 0) pMemoryRequirements->memoryTypeBits = mr0.memoryTypeBits;
+    if (img->real[1] != VK_NULL_HANDLE) {
+        dev->radv[1].vkGetImageMemoryRequirements(dev->real[1], img->real[1], &mr1);
+        pMemoryRequirements->size = std::max(mr0.size, mr1.size);
+        pMemoryRequirements->alignment = std::max(mr0.alignment, mr1.alignment);
+        pMemoryRequirements->memoryTypeBits = mr0.memoryTypeBits & mr1.memoryTypeBits;
+        if (pMemoryRequirements->memoryTypeBits == 0) pMemoryRequirements->memoryTypeBits = mr0.memoryTypeBits;
+    } else {
+        *pMemoryRequirements = mr0;
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkGetImageMemoryRequirements2(
     VkDevice device, const VkImageMemoryRequirementsInfo2* pInfo, VkMemoryRequirements2* pMemoryRequirements) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* img = reinterpret_cast<CfImage*>(pInfo->image);
     CfArena arena;
     const auto* u0 = cf_unwrap_VkImageMemoryRequirementsInfo2(arena, pInfo, 0);
     dev->radv[0].vkGetImageMemoryRequirements2(dev->real[0], u0, pMemoryRequirements);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && img && img->real[1] != VK_NULL_HANDLE) {
+        const auto* u1 = cf_unwrap_VkImageMemoryRequirementsInfo2(arena, pInfo, 1);
+        VkMemoryRequirements2 mr1{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        dev->radv[1].vkGetImageMemoryRequirements2(dev->real[1], u1, &mr1);
+        auto& out = pMemoryRequirements->memoryRequirements;
+        out.size = std::max(out.size, mr1.memoryRequirements.size);
+        out.alignment = std::max(out.alignment, mr1.memoryRequirements.alignment);
+        uint32_t bits = out.memoryTypeBits & mr1.memoryRequirements.memoryTypeBits;
+        if (bits != 0) out.memoryTypeBits = bits;
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkGetImageMemoryRequirements2KHR(
@@ -250,6 +275,15 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetDeviceBufferMemoryRequirements(
     VkDevice device, const VkDeviceBufferMemoryRequirements* pInfo, VkMemoryRequirements2* pMemoryRequirements) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     dev->radv[0].vkGetDeviceBufferMemoryRequirements(dev->real[0], pInfo, pMemoryRequirements);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && dev->radv[1].vkGetDeviceBufferMemoryRequirements) {
+        VkMemoryRequirements2 mr1{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        dev->radv[1].vkGetDeviceBufferMemoryRequirements(dev->real[1], pInfo, &mr1);
+        auto& out = pMemoryRequirements->memoryRequirements;
+        out.size = std::max(out.size, mr1.memoryRequirements.size);
+        out.alignment = std::max(out.alignment, mr1.memoryRequirements.alignment);
+        uint32_t bits = out.memoryTypeBits & mr1.memoryRequirements.memoryTypeBits;
+        if (bits != 0) out.memoryTypeBits = bits;
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkGetDeviceBufferMemoryRequirementsKHR(
@@ -261,6 +295,15 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetDeviceImageMemoryRequirements(
     VkDevice device, const VkDeviceImageMemoryRequirements* pInfo, VkMemoryRequirements2* pMemoryRequirements) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     dev->radv[0].vkGetDeviceImageMemoryRequirements(dev->real[0], pInfo, pMemoryRequirements);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && dev->radv[1].vkGetDeviceImageMemoryRequirements) {
+        VkMemoryRequirements2 mr1{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        dev->radv[1].vkGetDeviceImageMemoryRequirements(dev->real[1], pInfo, &mr1);
+        auto& out = pMemoryRequirements->memoryRequirements;
+        out.size = std::max(out.size, mr1.memoryRequirements.size);
+        out.alignment = std::max(out.alignment, mr1.memoryRequirements.alignment);
+        uint32_t bits = out.memoryTypeBits & mr1.memoryRequirements.memoryTypeBits;
+        if (bits != 0) out.memoryTypeBits = bits;
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkGetDeviceImageMemoryRequirementsKHR(
@@ -355,6 +398,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateRenderPass(
         const auto& a = pCreateInfo->pAttachments[i];
         rp->attachmentLoadOps.push_back(a.loadOp);
         rp->attachmentStoreOps.push_back(a.storeOp);
+        rp->attachmentFinalLayouts.push_back(a.finalLayout);
         if (a.finalLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
             rp->hasPresentFinalLayout = true;
     }
@@ -392,6 +436,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateRenderPass2(
         const auto& a = pCreateInfo->pAttachments[i];
         rp->attachmentLoadOps.push_back(a.loadOp);
         rp->attachmentStoreOps.push_back(a.storeOp);
+        rp->attachmentFinalLayouts.push_back(a.finalLayout);
         if (a.finalLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
             rp->hasPresentFinalLayout = true;
     }
@@ -482,7 +527,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyFramebuffer(
     if (!framebuffer) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* fb = reinterpret_cast<CfFramebuffer*>(framebuffer);
-    if (cf_get_config().mode != CfMode::SINGLE && dev->physDev->hasPeer && !pAllocator) {
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
         cf_defer_destroy(dev, [dev, fb]() {
             for (int g = 0; g < 2; ++g)
                 if (fb->real[g]) dev->radv[g].vkDestroyFramebuffer(dev->real[g], fb->real[g], nullptr);
@@ -640,12 +685,12 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyPipeline(
     if (!pipeline) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* cp = reinterpret_cast<CfPipeline*>(pipeline);
-    if (cf_get_config().mode != CfMode::SINGLE && dev->physDev->hasPeer && !pAllocator) {
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
         cf_defer_destroy(dev, [dev, cp]() {
             for (int g = 0; g < 2; ++g)
                 if (cp->real[g]) dev->radv[g].vkDestroyPipeline(dev->real[g], cp->real[g], nullptr);
             delete cp;
-        });
+        }, 32768);
         return;
     }
     for (int g = 0; g < 2; ++g) {
@@ -680,7 +725,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDescriptorPool(
     if (!descriptorPool) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* dp = reinterpret_cast<CfDescriptorPool*>(descriptorPool);
-    if (cf_get_config().mode != CfMode::SINGLE && dev->physDev->hasPeer && !pAllocator) {
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
         cf_defer_destroy(dev, [dev, dp]() {
             for (int g = 0; g < 2; ++g)
                 if (dp->real[g]) dev->radv[g].vkDestroyDescriptorPool(dev->real[g], dp->real[g], nullptr);
