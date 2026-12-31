@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ICD_64="$ROOT/build/d500_crossfire_icd.json"
+[ -f "$ICD_64" ] || ICD_64="$ROOT/d500_crossfire_icd.json"
+export VK_DRIVER_FILES="$ICD_64:$ROOT/radeon_icd_i386.json"
+export VK_ICD_FILENAMES="$ICD_64:$ROOT/radeon_icd_i386.json"
+# Disable Mesa device select layer since our ICD already presents 1 fused virtual dual-D500 GPU
+export NODEVICE_SELECT=1
+export MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1
+export D500_CF_MODE="${D500_CF_MODE:-afr}"
+export D500_CF_STATS="${D500_CF_STATS:-1}"
+if (( $# == 0 )); then
+    echo "Usage: D500_CF_MODE=[afr|sfr|single] D500_CF_STATS=1 $0 <command> [args...]"
+    exit 1
+fi
+exec "$@"

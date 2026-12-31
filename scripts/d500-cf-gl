@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Route OpenGL applications through Mesa Zink -> our custom Dual-D500 Vulkan ICD!
+export MESA_LOADER_DRIVER_OVERRIDE=zink
+exec "$ROOT/scripts/d500-cf-run" "$@"

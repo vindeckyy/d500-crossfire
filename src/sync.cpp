@@ -1,0 +1,711 @@
+#include "cf_internal.h"
+#include "cf_unwrap_gen.h"
+#include <sys/mman.h>
+#include <unistd.h>
+#include <algorithm>
+
+// =============================================================================
+// Fences (Per-GPU Ownership Tracking — Never Stalls on the Other GPU!)
+// =============================================================================
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateFence(
+    VkDevice device, const VkFenceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkFence* pFence) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* f = new CfFence();
+    bool signaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
+    f->ownerGpu = signaled ? -1 : -2;
+    f->virtualSignaled = false;
+    for (int g = 0; g < 2; ++g) {
+        VkResult r = dev->radv[g].vkCreateFence(dev->real[g], pCreateInfo, pAllocator, &f->real[g]);
+        if (r != VK_SUCCESS) {
+            if (g == 1) dev->radv[0].vkDestroyFence(dev->real[0], f->real[0], pAllocator);
+            delete f;
+            return r;
+        }
+    }
+    *pFence = reinterpret_cast<VkFence>(f);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkDestroyFence(
+    VkDevice device, VkFence fence, const VkAllocationCallbacks* pAllocator) {
+    if (!fence) return;
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* f = reinterpret_cast<CfFence*>(fence);
+    for (int g = 0; g < 2; ++g) {
+        if (f->real[g]) dev->radv[g].vkDestroyFence(dev->real[g], f->real[g], pAllocator);
+    }
+    delete f;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
+    VkDevice device, uint32_t fenceCount, const VkFence* pFences) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    CfArena arena;
+    VkFence* f0 = arena.alloc<VkFence>(fenceCount);
+    VkFence* f1 = arena.alloc<VkFence>(fenceCount);
+    for (uint32_t i = 0; i < fenceCount; ++i) {
+        auto* f = reinterpret_cast<CfFence*>(pFences[i]);
+        f->ownerGpu = -2;
+        f->virtualSignaled = false;
+        f0[i] = f->real[0];
+        f1[i] = f->real[1];
+    }
+    VkResult r0 = dev->radv[0].vkResetFences(dev->real[0], fenceCount, f0);
+    VkResult r1 = dev->radv[1].vkResetFences(dev->real[1], fenceCount, f1);
+    return (r0 != VK_SUCCESS) ? r0 : r1;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetFenceStatus(VkDevice device, VkFence fence) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* f = reinterpret_cast<CfFence*>(fence);
+    if (f->virtualSignaled) return VK_SUCCESS;
+    if (f->ownerGpu == 0) return dev->radv[0].vkGetFenceStatus(dev->real[0], f->real[0]);
+    if (f->ownerGpu == 1) return dev->radv[1].vkGetFenceStatus(dev->real[1], f->real[1]);
+    if (f->ownerGpu == -1) {
+        VkResult r0 = dev->radv[0].vkGetFenceStatus(dev->real[0], f->real[0]);
+        if (r0 != VK_SUCCESS) return r0;
+        return dev->radv[1].vkGetFenceStatus(dev->real[1], f->real[1]);
+    }
+    return VK_NOT_READY;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkWaitForFences(
+    VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    std::vector<VkFence> f0, f1;
+    for (uint32_t i = 0; i < fenceCount; ++i) {
+        auto* f = reinterpret_cast<CfFence*>(pFences[i]);
+        if (f->virtualSignaled) {
+            if (!waitAll) return VK_SUCCESS;
+            continue;
+        }
+        if (f->ownerGpu == 0) f0.push_back(f->real[0]);
+        else if (f->ownerGpu == 1) f1.push_back(f->real[1]);
+        else if (f->ownerGpu == -1) { f0.push_back(f->real[0]); f1.push_back(f->real[1]); }
+        else { f0.push_back(f->real[0]); }
+    }
+    if (f0.empty() && f1.empty()) return VK_SUCCESS;
+
+    if (waitAll) {
+        if (!f0.empty()) {
+            VkResult r = dev->radv[0].vkWaitForFences(dev->real[0], (uint32_t)f0.size(), f0.data(), VK_TRUE, timeout);
+            if (r != VK_SUCCESS) return r;
+        }
+        if (!f1.empty()) {
+            VkResult r = dev->radv[1].vkWaitForFences(dev->real[1], (uint32_t)f1.size(), f1.data(), VK_TRUE, timeout);
+            if (r != VK_SUCCESS) return r;
+        }
+        return VK_SUCCESS;
+    } else {
+        if (!f0.empty() && f1.empty())
+            return dev->radv[0].vkWaitForFences(dev->real[0], (uint32_t)f0.size(), f0.data(), VK_FALSE, timeout);
+        if (f0.empty() && !f1.empty())
+            return dev->radv[1].vkWaitForFences(dev->real[1], (uint32_t)f1.size(), f1.data(), VK_FALSE, timeout);
+        // Poll-wait either GPU
+        if (dev->radv[0].vkWaitForFences(dev->real[0], (uint32_t)f0.size(), f0.data(), VK_FALSE, 0) == VK_SUCCESS)
+            return VK_SUCCESS;
+        return dev->radv[1].vkWaitForFences(dev->real[1], (uint32_t)f1.size(), f1.data(), VK_FALSE, timeout);
+    }
+}
+
+// =============================================================================
+// Semaphores (Exportable SYNC_FD for Zero-Stall Cross-GPU Bridging + Timeline!)
+// =============================================================================
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSemaphore(
+    VkDevice device, const VkSemaphoreCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSemaphore* pSemaphore) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* s = new CfSemaphore();
+
+    // Detect timeline semaphore
+    for (auto* p = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
+            auto* st = reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(p);
+            if (st->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE) {
+                s->isTimeline = true;
+                s->lastTimelineValue = st->initialValue;
+            }
+        }
+    }
+
+    // Make EVERY binary semaphore SYNC_FD exportable so cross-GPU waits bridge in hardware!
+    VkExportSemaphoreCreateInfo esci{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+    esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    esci.pNext = pCreateInfo->pNext;
+
+    VkSemaphoreCreateInfo sci = *pCreateInfo;
+    if (!s->isTimeline) {
+        sci.pNext = &esci;
+        s->exportableSyncFd = true;
+    }
+
+    for (int g = 0; g < 2; ++g) {
+        VkResult r = dev->radv[g].vkCreateSemaphore(dev->real[g], &sci, pAllocator, &s->real[g]);
+        if (r != VK_SUCCESS && s->exportableSyncFd) {
+            s->exportableSyncFd = false;
+            r = dev->radv[g].vkCreateSemaphore(dev->real[g], pCreateInfo, pAllocator, &s->real[g]);
+        }
+        if (r != VK_SUCCESS) {
+            if (g == 1) dev->radv[0].vkDestroySemaphore(dev->real[0], s->real[0], pAllocator);
+            delete s;
+            return r;
+        }
+    }
+    *pSemaphore = reinterpret_cast<VkSemaphore>(s);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkDestroySemaphore(
+    VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks* pAllocator) {
+    if (!semaphore) return;
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* s = reinterpret_cast<CfSemaphore*>(semaphore);
+    for (int g = 0; g < 2; ++g) {
+        if (s->real[g]) dev->radv[g].vkDestroySemaphore(dev->real[g], s->real[g], pAllocator);
+    }
+    delete s;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetSemaphoreCounterValue(
+    VkDevice device, VkSemaphore semaphore, uint64_t* pValue) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* s = reinterpret_cast<CfSemaphore*>(semaphore);
+    uint64_t v0 = 0, v1 = 0;
+    VkResult r0 = dev->radv[0].vkGetSemaphoreCounterValue(dev->real[0], s->real[0], &v0);
+    VkResult r1 = dev->radv[1].vkGetSemaphoreCounterValue(dev->real[1], s->real[1], &v1);
+    if (s->ownerGpu == 0) *pValue = v0;
+    else if (s->ownerGpu == 1) *pValue = v1;
+    else *pValue = std::max(v0, v1);
+    return (r0 != VK_SUCCESS) ? r0 : r1;
+}
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetSemaphoreCounterValueKHR(VkDevice d, VkSemaphore s, uint64_t* v) {
+    return cf_vkGetSemaphoreCounterValue(d, s, v);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkWaitSemaphores(
+    VkDevice device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    std::vector<VkSemaphore> s0, s1;
+    std::vector<uint64_t> v0, v1;
+    for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; ++i) {
+        auto* s = reinterpret_cast<CfSemaphore*>(pWaitInfo->pSemaphores[i]);
+        if (s->ownerGpu == 1) { s1.push_back(s->real[1]); v1.push_back(pWaitInfo->pValues[i]); }
+        else if (s->ownerGpu == 0) { s0.push_back(s->real[0]); v0.push_back(pWaitInfo->pValues[i]); }
+        else {
+            s0.push_back(s->real[0]); v0.push_back(pWaitInfo->pValues[i]);
+            s1.push_back(s->real[1]); v1.push_back(pWaitInfo->pValues[i]);
+        }
+    }
+    if (!s0.empty()) {
+        VkSemaphoreWaitInfo wi = *pWaitInfo;
+        wi.semaphoreCount = (uint32_t)s0.size(); wi.pSemaphores = s0.data(); wi.pValues = v0.data();
+        VkResult r = dev->radv[0].vkWaitSemaphores(dev->real[0], &wi, timeout);
+        if (r != VK_SUCCESS) return r;
+    }
+    if (!s1.empty()) {
+        VkSemaphoreWaitInfo wi = *pWaitInfo;
+        wi.semaphoreCount = (uint32_t)s1.size(); wi.pSemaphores = s1.data(); wi.pValues = v1.data();
+        VkResult r = dev->radv[1].vkWaitSemaphores(dev->real[1], &wi, timeout);
+        if (r != VK_SUCCESS) return r;
+    }
+    return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkWaitSemaphoresKHR(VkDevice d, const VkSemaphoreWaitInfo* wi, uint64_t t) {
+    return cf_vkWaitSemaphores(d, wi, t);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkSignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo* pSignalInfo) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* s = reinterpret_cast<CfSemaphore*>(pSignalInfo->semaphore);
+    s->ownerGpu = -1;
+    s->lastTimelineValue = pSignalInfo->value;
+    VkResult res = VK_SUCCESS;
+    for (int g = 0; g < 2; ++g) {
+        VkSemaphoreSignalInfo si = *pSignalInfo;
+        si.semaphore = s->real[g];
+        VkResult r = dev->radv[g].vkSignalSemaphore(dev->real[g], &si);
+        if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+    }
+    return res;
+}
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkSignalSemaphoreKHR(VkDevice d, const VkSemaphoreSignalInfo* si) {
+    return cf_vkSignalSemaphore(d, si);
+}
+
+// =============================================================================
+// Cross-GPU SYNC_FD Semaphore Bridge Helper
+// =============================================================================
+
+static bool bridge_semaphore_to_gpu(CfDevice* dev, CfSemaphore* s, int dstGpu) {
+    int srcGpu = 1 - dstGpu;
+    if (!s->exportableSyncFd || s->isTimeline) return false;
+    VkSemaphoreGetFdInfoKHR gf{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
+    gf.semaphore = s->real[srcGpu];
+    gf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    int sfd = -1;
+    if (dev->radv[srcGpu].vkGetSemaphoreFdKHR(dev->real[srcGpu], &gf, &sfd) != VK_SUCCESS)
+        return false;
+
+    VkImportSemaphoreFdInfoKHR imp{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
+    imp.semaphore = s->real[dstGpu];
+    imp.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+    imp.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    imp.fd = sfd;
+    if (dev->radv[dstGpu].vkImportSemaphoreFdKHR(dev->real[dstGpu], &imp) != VK_SUCCESS) {
+        if (sfd >= 0) close(sfd);
+        return false;
+    }
+    s->ownerGpu = dstGpu;
+    dev->telemetry.crossGpuSemBridges.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// =============================================================================
+// Optional Inter-Frame Render Target Hazard Sync (DMA-BUF bounce copy!)
+// =============================================================================
+
+bool cf_sync_image_hazard(CfDevice* dev, CfQueue* q, CfImage* img, int srcGpu, int dstGpu) {
+    if (!img || img->isSwapchain || srcGpu == dstGpu) return false;
+    // Lazily allocate a shared userptr staging buffer (zero dma_resv coupling!)
+    if (!img->syncBuf[0]) {
+        size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+        if (ps < 4096) ps = 4096;
+        size_t bytes = (size_t)img->extent.width * img->extent.height * 8; // generous up to RGBA16F
+        img->syncHostSize = (bytes + ps - 1) & ~(ps - 1);
+        img->syncHostPtr = mmap(nullptr, img->syncHostSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (img->syncHostPtr == MAP_FAILED) { img->syncHostPtr = nullptr; return false; }
+        for (int g = 0; g < 2; ++g) {
+            VkExternalMemoryBufferCreateInfo extB{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+            extB.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &extB};
+            bci.size = img->syncHostSize;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            if (dev->radv[g].vkCreateBuffer(dev->real[g], &bci, nullptr, &img->syncBuf[g]) != VK_SUCCESS) return false;
+            VkMemoryRequirements mr{}; dev->radv[g].vkGetBufferMemoryRequirements(dev->real[g], img->syncBuf[g], &mr);
+            VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+            if (dev->radv[g].vkGetMemoryHostPointerPropertiesEXT(dev->real[g],
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, img->syncHostPtr, &hp) != VK_SUCCESS) return false;
+            uint32_t mt = cf_find_mem_type(dev->physDev->memProps[g], mr.memoryTypeBits & hp.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mt == UINT32_MAX) mt = cf_find_mem_type(dev->physDev->memProps[g], mr.memoryTypeBits & hp.memoryTypeBits, 0);
+            VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+            imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT; imp.pHostPointer = img->syncHostPtr;
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
+            mai.allocationSize = img->syncHostSize; mai.memoryTypeIndex = mt;
+            if (dev->radv[g].vkAllocateMemory(dev->real[g], &mai, nullptr, &img->syncMem[g]) != VK_SUCCESS) return false;
+            dev->radv[g].vkBindBufferMemory(dev->real[g], img->syncBuf[g], img->syncMem[g], 0);
+        }
+    }
+
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VkBufferImageCopy bic{};
+    bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bic.imageExtent = img->extent;
+
+    dev->radv[srcGpu].vkResetCommandBuffer(dev->hazardCb[srcGpu], 0);
+    dev->radv[srcGpu].vkBeginCommandBuffer(dev->hazardCb[srcGpu], &bi);
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b.image = img->real[srcGpu];
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    dev->radv[srcGpu].vkCmdPipelineBarrier(dev->hazardCb[srcGpu], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    dev->radv[srcGpu].vkCmdCopyImageToBuffer(dev->hazardCb[srcGpu], img->real[srcGpu],
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img->syncBuf[srcGpu], 1, &bic);
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    dev->radv[srcGpu].vkCmdPipelineBarrier(dev->hazardCb[srcGpu], VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    dev->radv[srcGpu].vkEndCommandBuffer(dev->hazardCb[srcGpu]);
+
+    VkSubmitInfo siSrc{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    siSrc.commandBufferCount = 1; siSrc.pCommandBuffers = &dev->hazardCb[srcGpu];
+    siSrc.signalSemaphoreCount = 1; siSrc.pSignalSemaphores = &dev->hazardSem[srcGpu];
+    dev->radv[srcGpu].vkQueueSubmit(q->real[srcGpu], 1, &siSrc, VK_NULL_HANDLE);
+
+    VkSemaphoreGetFdInfoKHR sgf{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
+    sgf.semaphore = dev->hazardSem[srcGpu];
+    sgf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    int sfd = -1;
+    if (dev->radv[srcGpu].vkGetSemaphoreFdKHR(dev->real[srcGpu], &sgf, &sfd) != VK_SUCCESS) return false;
+    VkImportSemaphoreFdInfoKHR isf{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
+    isf.semaphore = dev->hazardSem[dstGpu];
+    isf.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+    isf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    isf.fd = sfd;
+    dev->radv[dstGpu].vkImportSemaphoreFdKHR(dev->real[dstGpu], &isf);
+
+    dev->radv[dstGpu].vkResetCommandBuffer(dev->hazardCb[dstGpu], 0);
+    dev->radv[dstGpu].vkBeginCommandBuffer(dev->hazardCb[dstGpu], &bi);
+    b.image = img->real[dstGpu]; b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    dev->radv[dstGpu].vkCmdPipelineBarrier(dev->hazardCb[dstGpu], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    dev->radv[dstGpu].vkCmdCopyBufferToImage(dev->hazardCb[dstGpu], img->syncBuf[dstGpu], img->real[dstGpu],
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    dev->radv[dstGpu].vkCmdPipelineBarrier(dev->hazardCb[dstGpu], VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    dev->radv[dstGpu].vkEndCommandBuffer(dev->hazardCb[dstGpu]);
+
+    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo siDst{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    siDst.waitSemaphoreCount = 1; siDst.pWaitSemaphores = &dev->hazardSem[dstGpu]; siDst.pWaitDstStageMask = &ws;
+    siDst.commandBufferCount = 1; siDst.pCommandBuffers = &dev->hazardCb[dstGpu];
+    dev->radv[dstGpu].vkQueueSubmit(q->real[dstGpu], 1, &siDst, VK_NULL_HANDLE);
+
+    img->lastWriterGpu = -1;
+    dev->telemetry.hazardSyncs.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// =============================================================================
+// Core Queue Submission Router (AFR / SFR / Broadcast Upload Mirroring!)
+// =============================================================================
+
+static void decide_batch_routing(CfDevice* dev, const VkSubmitInfo& si,
+                                 bool& broadcastBoth, int& targetGpu, bool& hasMidFrameUploads,
+                                 std::vector<CfCommandBuffer*>& cbsOut) {
+    cbsOut.clear();
+    bool anyDraw = false;
+    bool anySwap = false;
+    bool anyUpload = false;
+    int swapOwner = -1;
+
+    for (uint32_t i = 0; i < si.commandBufferCount; ++i) {
+        auto* cb = reinterpret_cast<CfCommandBuffer*>(si.pCommandBuffers[i]);
+        cbsOut.push_back(cb);
+        if (cb->hasDrawOrDispatch) anyDraw = true;
+        if (cb->hasUploadCommands) anyUpload = true;
+        if (cb->touchesSwapchain && cb->targetSwapchain && cb->swapchainImageIndex >= 0 &&
+            cb->swapchainImageIndex < (int)cb->targetSwapchain->slots.size()) {
+            anySwap = true;
+            swapOwner = cb->targetSwapchain->slots[cb->swapchainImageIndex].ownerGpu;
+        }
+    }
+
+    const auto& cfg = cf_get_config();
+    hasMidFrameUploads = anyUpload;
+
+    if (!dev->physDev->hasPeer || cfg.mode == CfMode::SINGLE) {
+        broadcastBoth = false;
+        targetGpu = 0;
+        hasMidFrameUploads = false;
+        return;
+    }
+
+    // Pure transfer / setup CB (no draws, no dispatches, doesn't target swapchain) -> BROADCAST to BOTH GPUs!
+    if (!anyDraw && !anySwap) {
+        broadcastBoth = true;
+        targetGpu = -1;
+        return;
+    }
+
+    if (cfg.mode == CfMode::SFR) {
+        // SFR executes on BOTH GPUs concurrently!
+        broadcastBoth = true;
+        targetGpu = -1;
+        return;
+    }
+
+    // AFR mode!
+    broadcastBoth = false;
+    if (anySwap && (swapOwner == 0 || swapOwner == 1)) {
+        targetGpu = swapOwner;
+    } else {
+        targetGpu = dev->currentAfrGpu.load(std::memory_order_relaxed);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
+    auto* q = reinterpret_cast<CfQueue*>(queue);
+    auto* dev = q->dev;
+    auto* cfFence = reinterpret_cast<CfFence*>(fence);
+
+    // Sync any non-DMA-BUF shadow fallback host memory before GPU execution
+    cf_sync_all_shadow_memories(dev);
+
+    std::lock_guard<std::mutex> lock(q->submitMutex);
+
+    if (submitCount == 0) {
+        if (cfFence) {
+            cfFence->ownerGpu = 0;
+            cfFence->virtualSignaled = false;
+            return dev->radv[0].vkQueueSubmit(q->real[0], 0, nullptr, cfFence->real[0]);
+        }
+        return VK_SUCCESS;
+    }
+
+    // Build per-GPU submit arrays
+    struct PerGpuBatch {
+        std::vector<VkSemaphore> waits;
+        std::vector<VkPipelineStageFlags> waitStages;
+        std::vector<VkCommandBuffer> cbs;
+        std::vector<VkSemaphore> signals;
+        const void* pNext = nullptr;
+    };
+    std::vector<PerGpuBatch> batches[2];
+    bool usedGpu[2] = {false, false};
+    CfArena arena;
+
+    for (uint32_t sIdx = 0; sIdx < submitCount; ++sIdx) {
+        const VkSubmitInfo& si = pSubmits[sIdx];
+        bool broadcastBoth = false;
+        int targetGpu = 0;
+        bool hasMidFrameUploads = false;
+        std::vector<CfCommandBuffer*> cbs;
+        decide_batch_routing(dev, si, broadcastBoth, targetGpu, hasMidFrameUploads, cbs);
+
+        if (broadcastBoth) {
+            dev->telemetry.broadcastSubmits.fetch_add(1, std::memory_order_relaxed);
+            for (int g = 0; g < 2; ++g) {
+                PerGpuBatch b{};
+                b.pNext = cf_unwrap_pnext(arena, si.pNext, g);
+                for (uint32_t w = 0; w < si.waitSemaphoreCount; ++w) {
+                    auto* sem = reinterpret_cast<CfSemaphore*>(si.pWaitSemaphores[w]);
+                    if (sem->pendingNoWait) {
+                        if (g == 1) sem->pendingNoWait = false;
+                        continue;
+                    }
+                    if (sem->ownerGpu == g || sem->ownerGpu == -1) {
+                        b.waits.push_back(sem->real[g]);
+                        b.waitStages.push_back(si.pWaitDstStageMask[w]);
+                    }
+                }
+                for (auto* cb : cbs) b.cbs.push_back(cb->real[g]);
+                for (uint32_t k = 0; k < si.signalSemaphoreCount; ++k) {
+                    auto* sem = reinterpret_cast<CfSemaphore*>(si.pSignalSemaphores[k]);
+                    b.signals.push_back(sem->real[g]);
+                }
+                batches[g].push_back(std::move(b));
+                usedGpu[g] = true;
+            }
+            for (uint32_t k = 0; k < si.signalSemaphoreCount; ++k) {
+                auto* sem = reinterpret_cast<CfSemaphore*>(si.pSignalSemaphores[k]);
+                sem->ownerGpu = -1;
+                sem->pendingNoWait = false;
+            }
+        } else {
+            // AFR single-target routing!
+            int g = targetGpu;
+            int peer = 1 - g;
+
+            // Check for inter-frame render-target hazards (guarded by liveRtImages to prevent use-after-free!)
+            if (cf_get_config().hazard_sync || cf_get_config().stats) {
+                std::lock_guard<std::mutex> imgLock(dev->liveImgMutex);
+                for (auto* cb : cbs) {
+                    for (auto* img : cb->readImages) {
+                        if (!dev->liveRtImages.count(img)) continue;
+                        if (img->lastWriterGpu == peer) {
+                            dev->telemetry.hazardDetections.fetch_add(1, std::memory_order_relaxed);
+                            if (cf_get_config().hazard_sync) {
+                                cf_sync_image_hazard(dev, q, img, peer, g);
+                            }
+                        }
+                    }
+                    for (auto* img : cb->writtenImages) {
+                        if (!dev->liveRtImages.count(img)) continue;
+                        img->lastWriterGpu = g;
+                    }
+                }
+            }
+
+            PerGpuBatch b{};
+            b.pNext = cf_unwrap_pnext(arena, si.pNext, g);
+            for (uint32_t w = 0; w < si.waitSemaphoreCount; ++w) {
+                auto* sem = reinterpret_cast<CfSemaphore*>(si.pWaitSemaphores[w]);
+                if (sem->pendingNoWait) {
+                    // Virtual acquire sem for odd AFR frame — GPU1 renders immediately without waiting on GPU0 WSI!
+                    sem->pendingNoWait = false;
+                    continue;
+                }
+                if (sem->ownerGpu == peer) {
+                    if (!bridge_semaphore_to_gpu(dev, sem, g)) {
+                        // Fallback if semaphore wasn't exportable: drain peer queue
+                        dev->radv[peer].vkQueueWaitIdle(q->real[peer]);
+                        continue;
+                    }
+                }
+                b.waits.push_back(sem->real[g]);
+                b.waitStages.push_back(si.pWaitDstStageMask[w]);
+            }
+            for (auto* cb : cbs) b.cbs.push_back(cb->real[g]);
+            for (uint32_t k = 0; k < si.signalSemaphoreCount; ++k) {
+                auto* sem = reinterpret_cast<CfSemaphore*>(si.pSignalSemaphores[k]);
+                b.signals.push_back(sem->real[g]);
+                sem->ownerGpu = g;
+                sem->pendingNoWait = false;
+            }
+            batches[g].push_back(std::move(b));
+            usedGpu[g] = true;
+
+            // Mirror mid-frame asset uploads (staging -> VRAM textures/buffers) onto peer GPU!
+            if (hasMidFrameUploads) {
+                PerGpuBatch upB{};
+                for (auto* cb : cbs) {
+                    if (cb->hasUploadCommands && cb->uploadCb[peer]) {
+                        upB.cbs.push_back(cb->uploadCb[peer]);
+                    }
+                }
+                if (!upB.cbs.empty()) {
+                    dev->telemetry.uploadMirrors.fetch_add(1, std::memory_order_relaxed);
+                    batches[peer].push_back(std::move(upB));
+                    usedGpu[peer] = true;
+                }
+            }
+        }
+    }
+
+    // Determine which GPU(s) should signal cfFence
+    VkFence realFence[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    if (cfFence) {
+        cfFence->virtualSignaled = false;
+        if (usedGpu[0] && usedGpu[1]) {
+            // If peer only got an upload mirror while primary ran the frame, only attach fence to both if broadcast
+            cfFence->ownerGpu = -1;
+            realFence[0] = cfFence->real[0];
+            realFence[1] = cfFence->real[1];
+        } else if (usedGpu[0]) {
+            cfFence->ownerGpu = 0;
+            realFence[0] = cfFence->real[0];
+        } else if (usedGpu[1]) {
+            cfFence->ownerGpu = 1;
+            realFence[1] = cfFence->real[1];
+        } else {
+            cfFence->ownerGpu = -2;
+            cfFence->virtualSignaled = true;
+        }
+    }
+
+    VkResult res = VK_SUCCESS;
+    for (int g = 0; g < 2; ++g) {
+        if (batches[g].empty()) continue;
+        std::vector<VkSubmitInfo> vkSubs(batches[g].size());
+        for (size_t i = 0; i < batches[g].size(); ++i) {
+            auto& b = batches[g][i];
+            vkSubs[i] = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            vkSubs[i].pNext = b.pNext;
+            vkSubs[i].waitSemaphoreCount = (uint32_t)b.waits.size();
+            vkSubs[i].pWaitSemaphores = b.waits.empty() ? nullptr : b.waits.data();
+            vkSubs[i].pWaitDstStageMask = b.waitStages.empty() ? nullptr : b.waitStages.data();
+            vkSubs[i].commandBufferCount = (uint32_t)b.cbs.size();
+            vkSubs[i].pCommandBuffers = b.cbs.empty() ? nullptr : b.cbs.data();
+            vkSubs[i].signalSemaphoreCount = (uint32_t)b.signals.size();
+            vkSubs[i].pSignalSemaphores = b.signals.empty() ? nullptr : b.signals.data();
+        }
+        VkResult r = dev->radv[g].vkQueueSubmit(q->real[g], (uint32_t)vkSubs.size(), vkSubs.data(), realFence[g]);
+        if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+    }
+    return res;
+}
+
+// =============================================================================
+// vkQueueSubmit2 (Synchronization2 — translates cleanly through our router!)
+// =============================================================================
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit2(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {
+    // Convert VkSubmitInfo2 -> VkSubmitInfo (preserving timeline values via VkTimelineSemaphoreSubmitInfo if needed)
+    CfArena arena;
+    if (submitCount == 0) return cf_vkQueueSubmit(queue, 0, nullptr, fence);
+
+    auto* subs = arena.alloc<VkSubmitInfo>(submitCount);
+    for (uint32_t i = 0; i < submitCount; ++i) {
+        const auto& s2 = pSubmits[i];
+        subs[i] = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        bool hasTimeline = false;
+
+        if (s2.waitSemaphoreInfoCount > 0) {
+            auto* ws = arena.alloc<VkSemaphore>(s2.waitSemaphoreInfoCount);
+            auto* wm = arena.alloc<VkPipelineStageFlags>(s2.waitSemaphoreInfoCount);
+            for (uint32_t w = 0; w < s2.waitSemaphoreInfoCount; ++w) {
+                ws[w] = s2.pWaitSemaphoreInfos[w].semaphore;
+                VkPipelineStageFlags2 st = s2.pWaitSemaphoreInfos[w].stageMask;
+                wm[w] = st ? (VkPipelineStageFlags)(st & 0x1FFFFu) : (VkPipelineStageFlags)VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                if (wm[w] == 0) wm[w] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                if (s2.pWaitSemaphoreInfos[w].value != 0) hasTimeline = true;
+            }
+            subs[i].waitSemaphoreCount = s2.waitSemaphoreInfoCount;
+            subs[i].pWaitSemaphores = ws;
+            subs[i].pWaitDstStageMask = wm;
+        }
+        if (s2.commandBufferInfoCount > 0) {
+            auto* cbs = arena.alloc<VkCommandBuffer>(s2.commandBufferInfoCount);
+            for (uint32_t c = 0; c < s2.commandBufferInfoCount; ++c)
+                cbs[c] = s2.pCommandBufferInfos[c].commandBuffer;
+            subs[i].commandBufferCount = s2.commandBufferInfoCount;
+            subs[i].pCommandBuffers = cbs;
+        }
+        if (s2.signalSemaphoreInfoCount > 0) {
+            auto* ss = arena.alloc<VkSemaphore>(s2.signalSemaphoreInfoCount);
+            for (uint32_t k = 0; k < s2.signalSemaphoreInfoCount; ++k) {
+                ss[k] = s2.pSignalSemaphoreInfos[k].semaphore;
+                if (s2.pSignalSemaphoreInfos[k].value != 0) hasTimeline = true;
+            }
+            subs[i].signalSemaphoreCount = s2.signalSemaphoreInfoCount;
+            subs[i].pSignalSemaphores = ss;
+        }
+        if (hasTimeline) {
+            auto* tl = arena.alloc<VkTimelineSemaphoreSubmitInfo>(1);
+            *tl = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+            if (s2.waitSemaphoreInfoCount > 0) {
+                auto* wv = arena.alloc<uint64_t>(s2.waitSemaphoreInfoCount);
+                for (uint32_t w = 0; w < s2.waitSemaphoreInfoCount; ++w) wv[w] = s2.pWaitSemaphoreInfos[w].value;
+                tl->waitSemaphoreValueCount = s2.waitSemaphoreInfoCount;
+                tl->pWaitSemaphoreValues = wv;
+            }
+            if (s2.signalSemaphoreInfoCount > 0) {
+                auto* sv = arena.alloc<uint64_t>(s2.signalSemaphoreInfoCount);
+                for (uint32_t k = 0; k < s2.signalSemaphoreInfoCount; ++k) sv[k] = s2.pSignalSemaphoreInfos[k].value;
+                tl->signalSemaphoreValueCount = s2.signalSemaphoreInfoCount;
+                tl->pSignalSemaphoreValues = sv;
+            }
+            subs[i].pNext = tl;
+        }
+    }
+    return cf_vkQueueSubmit(queue, submitCount, subs, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit2KHR(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {
+    return cf_vkQueueSubmit2(queue, submitCount, pSubmits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueWaitIdle(VkQueue queue) {
+    auto* q = reinterpret_cast<CfQueue*>(queue);
+    std::lock_guard<std::mutex> lock(q->submitMutex);
+    VkResult r0 = q->dev->radv[0].vkQueueWaitIdle(q->real[0]);
+    VkResult r1 = q->dev->radv[1].vkQueueWaitIdle(q->real[1]);
+    return (r0 != VK_SUCCESS) ? r0 : r1;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkDeviceWaitIdle(VkDevice device) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    VkResult r0 = dev->radv[0].vkDeviceWaitIdle(dev->real[0]);
+    VkResult r1 = dev->radv[1].vkDeviceWaitIdle(dev->real[1]);
+    cf_flush_deferred_destroys(dev, true);
+    return (r0 != VK_SUCCESS) ? r0 : r1;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueBindSparse(
+    VkQueue queue, uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence) {
+    auto* q = reinterpret_cast<CfQueue*>(queue);
+    auto* dev = q->dev;
+    auto* cfFence = reinterpret_cast<CfFence*>(fence);
+    CfArena arena;
+    VkResult res = VK_SUCCESS;
+    for (int g = 0; g < 2; ++g) {
+        auto* arr = arena.alloc<VkBindSparseInfo>(bindInfoCount);
+        for (uint32_t i = 0; i < bindInfoCount; ++i)
+            arr[i] = *cf_unwrap_VkBindSparseInfo(arena, &pBindInfo[i], g);
+        VkResult r = dev->radv[g].vkQueueBindSparse(q->real[g], bindInfoCount, arr, cfFence ? cfFence->real[g] : VK_NULL_HANDLE);
+        if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+    }
+    if (cfFence) cfFence->ownerGpu = -1;
+    return res;
+}

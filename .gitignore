@@ -1,0 +1,17 @@
+# Build & generated artifacts
+build/
+gen/
+d500_crossfire_icd.json
+
+# Compiled probe binaries (keep probes/*.cpp sources)
+probes/*
+!probes/*.cpp
+
+# Editor & OS junk
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+compile_commands.json
