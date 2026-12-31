@@ -46,18 +46,25 @@ static size_t align_page_sz(size_t sz) {
     return align_up(sz, ps);
 }
 
-// Allocate 2MB-aligned Transparent Hugepage host RAM (eliminates IOMMU TLB misses!)
+// Allocate 100% isolated private 2MB-aligned mmap VMA (NEVER glibc posix_memalign/heap!)
+// Eliminates IOMMU TLB misses on 8.5 GB/s PCIe reads while preventing glibc arena MMU-notifier faults!
 static bool alloc_thp_host_ram(size_t minBytes, void*& outPtr, size_t& outBytes, bool& outIsMalloc) {
     constexpr size_t TWO_MB = 2 * 1024 * 1024;
-    if (minBytes >= TWO_MB / 2) {
+    outIsMalloc = false;
+    if (cf_get_config().swapchain_thp && minBytes >= TWO_MB / 2) {
         size_t sz = align_up(minBytes, TWO_MB);
-        void* ptr = nullptr;
-        if (posix_memalign(&ptr, TWO_MB, sz) == 0 && ptr) {
+        void* raw = mmap(nullptr, sz + TWO_MB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw != MAP_FAILED) {
+            uintptr_t addr = reinterpret_cast<uintptr_t>(raw);
+            uintptr_t aligned = (addr + TWO_MB - 1) & ~(TWO_MB - 1);
+            if (aligned > addr) munmap(raw, aligned - addr);
+            size_t tail = (addr + sz + TWO_MB) - (aligned + sz);
+            if (tail > 0) munmap(reinterpret_cast<void*>(aligned + sz), tail);
+            void* ptr = reinterpret_cast<void*>(aligned);
             madvise(ptr, sz, MADV_HUGEPAGE);
             std::memset(ptr, 0, sz);
             outPtr = ptr;
             outBytes = sz;
-            outIsMalloc = true;
             return true;
         }
     }
@@ -66,20 +73,17 @@ static bool alloc_thp_host_ram(size_t minBytes, void*& outPtr, size_t& outBytes,
     if (ptr == MAP_FAILED) {
         outPtr = nullptr;
         outBytes = 0;
-        outIsMalloc = false;
         return false;
     }
     std::memset(ptr, 0, sz);
     outPtr = ptr;
     outBytes = sz;
-    outIsMalloc = false;
     return true;
 }
 
-static void free_thp_host_ram(void* ptr, size_t bytes, bool isMalloc) {
+static void free_thp_host_ram(void* ptr, size_t bytes, bool /*isMalloc*/) {
     if (!ptr) return;
-    if (isMalloc) std::free(ptr);
-    else munmap(ptr, bytes);
+    munmap(ptr, bytes);
 }
 
 static void record_slot_copy_cb0(CfDevice* dev, CfSwapchain* sc, CfSwapchainSlot& slot, uint32_t slotIdx, uint32_t splitY) {
@@ -618,9 +622,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroySwapchainKHR(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* sc = reinterpret_cast<CfSwapchain*>(swapchain);
 
-    dev->radv[0].vkDeviceWaitIdle(dev->real[0]);
-    dev->radv[1].vkDeviceWaitIdle(dev->real[1]);
-    cf_flush_deferred_destroys(dev, true);
+    cf_drain_all_queues_and_deferred(dev);
 
     for (auto& slot : sc->slots) {
         if (slot.copyCb0) dev->radv[0].vkFreeCommandBuffers(dev->real[0], dev->internalPool[0], 1, &slot.copyCb0);
@@ -872,7 +874,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
                 waits0 = overflowArena.alloc<VkSemaphore>(pPresentInfo->waitSemaphoreCount);
             for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
                 auto* s = reinterpret_cast<CfSemaphore*>(pPresentInfo->pWaitSemaphores[i]);
-                if (!s->pendingNoWait && (s->ownerGpu == 0 || s->ownerGpu == -1)) {
+                if (s->pendingNoWait) { s->pendingNoWait = false; continue; }
+                if (s->ownerGpu == 1) {
+                    if (!cf_bridge_semaphore_to_gpu(dev, s, 0)) {
+                        dev->radv[1].vkQueueWaitIdle(q->real[1]);
+                        continue;
+                    }
+                }
+                if (s->ownerGpu == 0 || s->ownerGpu == -1) {
                     waits0[waitCnt0++] = s->real[0];
                 }
             }
@@ -928,6 +937,12 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
         auto* s = reinterpret_cast<CfSemaphore*>(pPresentInfo->pWaitSemaphores[i]);
         if (s->pendingNoWait) { s->pendingNoWait = false; continue; }
+        if (!isSfr && s->ownerGpu == 0) {
+            if (!cf_bridge_semaphore_to_gpu(dev, s, 1)) {
+                dev->radv[0].vkQueueWaitIdle(q->real[0]);
+                continue;
+            }
+        }
         if (s->ownerGpu == 1 || s->ownerGpu == -1) {
             waits1[w1Cnt] = s->real[1];
             stages1[w1Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;

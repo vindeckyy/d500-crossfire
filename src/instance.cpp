@@ -518,10 +518,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDevice(VkDevice device, const VkAllocatio
         dev->psoWorkerCv.notify_one();
         dev->psoWorkerThread.join();
     }
-    for (int g = 0; g < 2; ++g) {
-        if (dev->radv[g].vkDeviceWaitIdle) dev->radv[g].vkDeviceWaitIdle(dev->real[g]);
-    }
-    cf_flush_deferred_destroys(dev, true);
+    cf_drain_all_queues_and_deferred(dev);
     cf_destroy_defer_fences(dev);
     for (int g = 0; g < 2; ++g) {
         if (dev->hazardFence[g]) dev->radv[g].vkDestroyFence(dev->real[g], dev->hazardFence[g], nullptr);

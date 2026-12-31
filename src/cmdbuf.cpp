@@ -46,12 +46,22 @@ static inline bool can_mirror_upload(const CfCommandBuffer* cb) {
 }
 
 static inline void ensure_upload_cb_begun(CfCommandBuffer* cb, int g) {
-    if (cb->uploadCbActive[g] || !cb->uploadCb[g]) return;
-    VkCommandBufferBeginInfo ubi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    ubi.flags = cb->beginFlags;
-    cb->dev->radv[g].vkBeginCommandBuffer(cb->uploadCb[g], &ubi);
-    cb->uploadCbActive[g] = true;
-    cb->uploadCbDirty[g] = true;
+    if (!cb->uploadCb[g]) return;
+    if (!cb->uploadCbActive[g]) {
+        VkCommandBufferBeginInfo ubi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        ubi.flags = cb->beginFlags;
+        cb->dev->radv[g].vkBeginCommandBuffer(cb->uploadCb[g], &ubi);
+        cb->uploadCbActive[g] = true;
+        cb->uploadCbEverBegun[g] = true;
+    }
+    cb->uploadCbHasCmds[g] = true;
+}
+
+template <typename T>
+static inline void record_unique_ptr(std::vector<T*>& vec, T* p) {
+    if (!p) return;
+    for (T* x : vec) if (x == p) return;
+    vec.push_back(p);
 }
 
 // Determine which peer uploadCb(s) should receive mirrored uploads:
@@ -114,6 +124,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandPool(
     VkDevice device, VkCommandPool commandPool, VkCommandPoolResetFlags flags) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* cp = reinterpret_cast<CfCommandPool*>(commandPool);
+    // CRITICAL AFR SAFETY: Guarantee BOTH GPUs finished all submitted CBs (including broadcast
+    // uploads & uploadCb mirrors) from this pool before resetting IB memory! 1ns fast-path if done.
+    cf_wait_queue_serial_done(dev, cp->lastQueue.load(std::memory_order_acquire),
+                              cp->lastSubmitSerial[0].load(std::memory_order_acquire),
+                              cp->lastSubmitSerial[1].load(std::memory_order_acquire));
     VkResult res = VK_SUCCESS;
     int gEnd = (dev->mode == CfMode::SINGLE) ? 1 : 2;
     for (int g = 0; g < gEnd; ++g) {
@@ -123,7 +138,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandPool(
     std::lock_guard<std::mutex> lock(cp->mutex);
     for (auto* cb : cp->allocated) {
         cb->uploadCbActive[0] = cb->uploadCbActive[1] = false;
-        cb->uploadCbDirty[0] = cb->uploadCbDirty[1] = false;
+        cb->uploadCbHasCmds[0] = cb->uploadCbHasCmds[1] = false;
+        cb->uploadCbEverBegun[0] = cb->uploadCbEverBegun[1] = false;
     }
     return res;
 }
@@ -178,6 +194,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeCommandBuffers(
     uint32_t commandBufferCount, const VkCommandBuffer* pCommandBuffers) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* cp = reinterpret_cast<CfCommandPool*>(commandPool);
+    cf_wait_queue_serial_done(dev, cp->lastQueue.load(std::memory_order_acquire),
+                              cp->lastSubmitSerial[0].load(std::memory_order_acquire),
+                              cp->lastSubmitSerial[1].load(std::memory_order_acquire));
     std::vector<VkCommandBuffer> r0, r1;
     r0.reserve(commandBufferCount * 2);
     r1.reserve(commandBufferCount * 2);
@@ -203,6 +222,8 @@ static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->oneTimeSubmit = false;
     cb->uploadCbActive[0] = false;
     cb->uploadCbActive[1] = false;
+    cb->uploadCbHasCmds[0] = false;
+    cb->uploadCbHasCmds[1] = false;
     cb->beginFlags = 0;
     cb->activeRecordGpu = -1;
     cb->recordedForGpu = -1;
@@ -217,6 +238,8 @@ static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->touchesSwapchain = false;
     cb->swapchainImageIndex = -1;
     cb->targetSwapchain = nullptr;
+    if (!cb->usedCmdPools.empty()) cb->usedCmdPools.clear();
+    if (!cb->usedDescPools.empty()) cb->usedDescPools.clear();
     if (!cb->writtenImages.empty()) cb->writtenImages.clear();
     if (!cb->readImages.empty()) cb->readImages.clear();
 }
@@ -224,19 +247,22 @@ static inline void reset_cb_state(CfCommandBuffer* cb) {
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandBuffer(
     VkCommandBuffer commandBuffer, VkCommandBufferResetFlags flags) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    bool dirty0 = cb->uploadCbDirty[0];
-    bool dirty1 = cb->uploadCbDirty[1];
+    cf_wait_queue_serial_done(cb->dev, cb->lastQueue.load(std::memory_order_acquire),
+                              cb->lastSubmitSerial[0].load(std::memory_order_acquire),
+                              cb->lastSubmitSerial[1].load(std::memory_order_acquire));
+    bool ever0 = cb->uploadCbEverBegun[0];
+    bool ever1 = cb->uploadCbEverBegun[1];
     reset_cb_state(cb);
-    cb->uploadCbDirty[0] = false;
-    cb->uploadCbDirty[1] = false;
+    cb->uploadCbEverBegun[0] = false;
+    cb->uploadCbEverBegun[1] = false;
 
     int gEnd = (cb->dev->mode == CfMode::SINGLE) ? 1 : 2;
     VkResult res = VK_SUCCESS;
     for (int g = 0; g < gEnd; ++g) {
         VkResult r = cb->dev->radv[g].vkResetCommandBuffer(cb->real[g], flags);
         if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
-        bool wasDirty = (g == 0) ? dirty0 : dirty1;
-        if (wasDirty && cb->uploadCb[g]) cb->dev->radv[g].vkResetCommandBuffer(cb->uploadCb[g], flags);
+        bool wasEver = (g == 0) ? ever0 : ever1;
+        if (wasEver && cb->uploadCb[g]) cb->dev->radv[g].vkResetCommandBuffer(cb->uploadCb[g], flags);
     }
     return res;
 }
@@ -244,6 +270,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandBuffer(
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkBeginCommandBuffer(
     VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    // Protect implicit reset on pools with RESET_COMMAND_BUFFER_BIT if peer GPU is still executing!
+    cf_wait_queue_serial_done(cb->dev, cb->lastQueue.load(std::memory_order_acquire),
+                              cb->lastSubmitSerial[0].load(std::memory_order_acquire),
+                              cb->lastSubmitSerial[1].load(std::memory_order_acquire));
     reset_cb_state(cb);
     cb->recording = true;
     cb->beginFlags = pBeginInfo->flags;
@@ -463,6 +493,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass2(
     VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin, const VkSubpassBeginInfo* pSubpassBeginInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     auto* fb = reinterpret_cast<CfFramebuffer*>(pRenderPassBegin->framebuffer);
+    auto* rp = reinterpret_cast<CfRenderPass*>(pRenderPassBegin->renderPass);
     cb->inRenderPass = true;
     cb->currentPassIsSwapchain = (fb && fb->isSwapchain);
     cb->currentPassExtent = {fb ? fb->width : pRenderPassBegin->renderArea.extent.width,
@@ -475,6 +506,36 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass2(
         if (fb->swapchain && fb->swapchainImageIndex >= 0 &&
             fb->swapchainImageIndex < (int)fb->swapchain->slots.size()) {
             preferredGpu = fb->swapchain->slots[fb->swapchainImageIndex].ownerGpu;
+        }
+    }
+    if (cb->dev->trackHazards && fb && rp) {
+        for (size_t i = 0; i < fb->attachments.size(); ++i) {
+            CfImage* img = fb->attachments[i];
+            if (!img || img->isSwapchain) continue;
+            if (i < rp->attachmentLoadOps.size() && rp->attachmentLoadOps[i] == VK_ATTACHMENT_LOAD_OP_LOAD)
+                record_unique_img(cb->readImages, img);
+            if (i < rp->attachmentStoreOps.size() && rp->attachmentStoreOps[i] == VK_ATTACHMENT_STORE_OP_STORE)
+                record_unique_img(cb->writtenImages, img);
+        }
+    }
+    if (pRenderPassBegin->pNext) {
+        for (auto* p = reinterpret_cast<const VkBaseInStructure*>(pRenderPassBegin->pNext); p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
+                auto* abi = reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(p);
+                for (uint32_t i = 0; i < abi->attachmentCount; ++i) {
+                    auto* iv = reinterpret_cast<CfImageView*>(abi->pAttachments[i]);
+                    if (iv && iv->image && iv->image->isSwapchain) {
+                        cb->currentPassIsSwapchain = true;
+                        cb->touchesSwapchain = true;
+                        cb->swapchainImageIndex = iv->image->swapchainIndex;
+                        cb->targetSwapchain = iv->image->swapchain;
+                        if (iv->image->swapchain && iv->image->swapchainIndex >= 0 &&
+                            iv->image->swapchainIndex < (int)iv->image->swapchain->slots.size()) {
+                            preferredGpu = iv->image->swapchain->slots[iv->image->swapchainIndex].ownerGpu;
+                        }
+                    }
+                }
+            }
         }
     }
     maybe_lock_afr_gpu(cb, preferredGpu);
@@ -689,6 +750,12 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
     uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets,
     uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->dev->mode != CfMode::SINGLE && cb->dev->hasPeer) {
+        for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+            auto* ds = reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]);
+            if (ds && ds->pool) record_unique_ptr(cb->usedDescPools, ds->pool);
+        }
+    }
     if (cb->dev->trackHazards) {
         for (uint32_t i = 0; i < descriptorSetCount; ++i) {
             auto* ds = reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]);
@@ -727,6 +794,12 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets2(
     VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo* pInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->dev->mode != CfMode::SINGLE && cb->dev->hasPeer && pInfo->pDescriptorSets) {
+        for (uint32_t i = 0; i < pInfo->descriptorSetCount; ++i) {
+            auto* ds = reinterpret_cast<CfDescriptorSet*>(pInfo->pDescriptorSets[i]);
+            if (ds && ds->pool) record_unique_ptr(cb->usedDescPools, ds->pool);
+        }
+    }
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
@@ -1354,6 +1427,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
                 imageMemoryBarrierCount, ib);
         }
         if (toUpload && (bufferMemoryBarrierCount > 0 || upIbCount > 0 || memoryBarrierCount > 0)) {
+            cb->hasUploadCommands = true;
             ensure_upload_cb_begun(cb, g);
             cb->dev->radv[g].vkCmdPipelineBarrier(
                 cb->uploadCb[g], srcStageMask, dstStageMask, dependencyFlags,
@@ -1426,6 +1500,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier2(
                 udi.pImageMemoryBarriers = uib;
             }
             if (udi.memoryBarrierCount > 0 || udi.bufferMemoryBarrierCount > 0 || udi.imageMemoryBarrierCount > 0) {
+                cb->hasUploadCommands = true;
                 ensure_upload_cb_begun(cb, g);
                 cb->dev->radv[g].vkCmdPipelineBarrier2(cb->uploadCb[g], &udi);
             }
@@ -1446,6 +1521,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdExecuteCommands(
         if (!sec) continue;
         if (sec->hasDrawOrDispatch) cb->hasDrawOrDispatch = true;
         if (sec->hasUploadCommands) cb->hasUploadCommands = true;
+        if (sec->pool) record_unique_ptr(cb->usedCmdPools, sec->pool);
+        for (auto* dp : sec->usedDescPools) record_unique_ptr(cb->usedDescPools, dp);
         if (cb->dev->trackHazards) {
             for (auto* img : sec->readImages) record_unique_img(cb->readImages, img);
             for (auto* img : sec->writtenImages) record_unique_img(cb->writtenImages, img);

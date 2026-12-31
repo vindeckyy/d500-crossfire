@@ -38,6 +38,7 @@ struct CfConfig {
     float sfr_split = 0.5f;
     bool sfr_dynamic = true;
     bool direct_peer_image = true;
+    bool swapchain_thp = true;
     bool single_gpu_record = true;
     bool hazard_sync = false;
     bool stats = false;
@@ -169,6 +170,9 @@ struct CfQueue {
     uint32_t familyIndex = 0;
     uint32_t queueIndex = 0;
     std::mutex submitMutex;
+    std::atomic<uint64_t> submitSerial[2]{0, 0};
+    std::atomic<uint64_t> completedSerial[2]{0, 0};
+    bool hasUnfencedWork[2] = {false, false}; // guarded by submitMutex
 };
 
 struct CfTelemetry {
@@ -220,6 +224,8 @@ struct CfDevice {
     // Hardware fence-tracked non-stalling deferred destruction (zero vkDeviceWaitIdle bubbles!)
     struct DeferredBatch {
         VkFence fence[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        CfQueue* queue = nullptr;
+        uint64_t serial[2] = {0, 0};
         size_t bytesHeld = 0;
         std::vector<std::function<void()>> fns;
     };
@@ -271,7 +277,8 @@ struct CfCommandBuffer {
     bool recording = false;
     bool oneTimeSubmit = false;
     bool uploadCbActive[2] = {false, false};
-    bool uploadCbDirty[2] = {false, false};
+    bool uploadCbHasCmds[2] = {false, false};   // reset on vkBeginCommandBuffer: true ONLY if recorded THIS cycle!
+    bool uploadCbEverBegun[2] = {false, false}; // cleared only on vkResetCommandBuffer / vkResetCommandPool
     VkCommandBufferUsageFlags beginFlags = 0;
     int activeRecordGpu = -1; // -1 = record both GPUs, 0 = GPU0 only, 1 = GPU1 only
     int recordedForGpu = -1;  // -1 = valid on both GPUs, 0/1 = ONLY recorded on that GPU!
@@ -287,6 +294,12 @@ struct CfCommandBuffer {
     bool touchesSwapchain = false;
     int swapchainImageIndex = -1;
     CfSwapchain* targetSwapchain = nullptr;
+
+    // Hardware completion tracking for safe peer-GPU reset/reuse
+    std::atomic<CfQueue*> lastQueue{nullptr};
+    std::atomic<uint64_t> lastSubmitSerial[2]{0, 0};
+    std::vector<CfCommandPool*> usedCmdPools;
+    std::vector<CfDescriptorPool*> usedDescPools;
 
     // Inter-frame hazard tracking
     std::vector<CfImage*> writtenImages;
@@ -382,12 +395,16 @@ struct CfCommandPool {
     uint32_t queueFamilyIndex = 0;
     std::mutex mutex;
     std::vector<CfCommandBuffer*> allocated;
+    std::atomic<CfQueue*> lastQueue{nullptr};
+    std::atomic<uint64_t> lastSubmitSerial[2]{0, 0};
 };
 
 struct CfDescriptorPool {
     VkDescriptorPool real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::mutex mutex;
     std::vector<CfDescriptorSet*> allocated;
+    std::atomic<CfQueue*> lastQueue{nullptr};
+    std::atomic<uint64_t> lastSubmitSerial[2]{0, 0};
 };
 
 struct CfDescriptorSet {
@@ -414,6 +431,8 @@ struct CfFence {
     // ownerGpu: 0 = GPU0, 1 = GPU1, -1 = BOTH GPUs, -2 = unused/virtual
     std::atomic<int> ownerGpu{-2};
     std::atomic<bool> virtualSignaled{false};
+    std::atomic<CfQueue*> lastQueue{nullptr};
+    std::atomic<uint64_t> signaledSerial[2]{0, 0};
 };
 
 struct CfSemaphore {
@@ -520,6 +539,10 @@ void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld 
 void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll);
 void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll);
 void cf_destroy_defer_fences(CfDevice* dev);
+void cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_t ser1);
+void cf_drain_all_queues_and_deferred(CfDevice* dev);
+void cf_advance_queue_completed_serial(CfQueue* q, int g, uint64_t ser);
+bool cf_bridge_semaphore_to_gpu(CfDevice* dev, CfSemaphore* s, int dstGpu);
 void cf_run_parallel_gpu1(CfDevice* dev, std::function<void()> gpu1Task, std::function<void()> gpu0Task);
 bool cf_sync_image_hazard(CfDevice* dev, CfQueue* q, CfImage* img, int srcGpu, int dstGpu);
 void cf_report_telemetry_if_due(CfDevice* dev);

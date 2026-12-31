@@ -27,6 +27,8 @@ const CfConfig& cf_get_config() {
             g_config.sfr_dynamic = (std::atoi(sd) != 0);
         if (const char* dp = std::getenv("D500_CF_DIRECT_PEER"))
             g_config.direct_peer_image = (std::atoi(dp) != 0);
+        if (const char* thp = std::getenv("D500_CF_THP"))
+            g_config.swapchain_thp = (std::atoi(thp) != 0);
         if (const char* sr = std::getenv("D500_CF_SINGLE_RECORD"))
             g_config.single_gpu_record = (std::atoi(sr) != 0);
         if (const char* hs = std::getenv("D500_CF_HAZARD_SYNC"))

@@ -33,10 +33,27 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyFence(
     if (!fence) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* f = reinterpret_cast<CfFence*>(fence);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
+        cf_defer_destroy(dev, [dev, f]() {
+            for (int g = 0; g < 2; ++g)
+                if (f->real[g]) dev->radv[g].vkDestroyFence(dev->real[g], f->real[g], nullptr);
+            delete f;
+        });
+        return;
+    }
     for (int g = 0; g < 2; ++g) {
         if (f->real[g]) dev->radv[g].vkDestroyFence(dev->real[g], f->real[g], pAllocator);
     }
     delete f;
+}
+
+static inline void mark_fence_completed(CfFence* f, int g) {
+    CfQueue* q = f->lastQueue.load(std::memory_order_acquire);
+    if (!q) return;
+    if (g == 0 || g == -1)
+        cf_advance_queue_completed_serial(q, 0, f->signaledSerial[0].load(std::memory_order_acquire));
+    if (g == 1 || g == -1)
+        cf_advance_queue_completed_serial(q, 1, f->signaledSerial[1].load(std::memory_order_acquire));
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
@@ -46,6 +63,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
         auto* f = reinterpret_cast<CfFence*>(pFences[0]);
         f->ownerGpu.store(-2, std::memory_order_release);
         f->virtualSignaled.store(false, std::memory_order_release);
+        f->signaledSerial[0].store(0, std::memory_order_release);
+        f->signaledSerial[1].store(0, std::memory_order_release);
         VkResult r0 = dev->radv[0].vkResetFences(dev->real[0], 1, &f->real[0]);
         VkResult r1 = (dev->mode == CfMode::SINGLE) ? VK_SUCCESS : dev->radv[1].vkResetFences(dev->real[1], 1, &f->real[1]);
         return (r0 != VK_SUCCESS) ? r0 : r1;
@@ -59,6 +78,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
         auto* f = reinterpret_cast<CfFence*>(pFences[i]);
         f->ownerGpu.store(-2, std::memory_order_release);
         f->virtualSignaled.store(false, std::memory_order_release);
+        f->signaledSerial[0].store(0, std::memory_order_release);
+        f->signaledSerial[1].store(0, std::memory_order_release);
         f0[i] = f->real[0];
         f1[i] = f->real[1];
     }
@@ -72,12 +93,23 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetFenceStatus(VkDevice device, VkFence fenc
     auto* f = reinterpret_cast<CfFence*>(fence);
     if (f->virtualSignaled.load(std::memory_order_acquire)) return VK_SUCCESS;
     int og = f->ownerGpu.load(std::memory_order_acquire);
-    if (og == 0) return dev->radv[0].vkGetFenceStatus(dev->real[0], f->real[0]);
-    if (og == 1) return dev->radv[1].vkGetFenceStatus(dev->real[1], f->real[1]);
+    if (og == 0) {
+        VkResult r = dev->radv[0].vkGetFenceStatus(dev->real[0], f->real[0]);
+        if (r == VK_SUCCESS) mark_fence_completed(f, 0);
+        return r;
+    }
+    if (og == 1) {
+        VkResult r = dev->radv[1].vkGetFenceStatus(dev->real[1], f->real[1]);
+        if (r == VK_SUCCESS) mark_fence_completed(f, 1);
+        return r;
+    }
     if (og == -1) {
         VkResult r0 = dev->radv[0].vkGetFenceStatus(dev->real[0], f->real[0]);
+        if (r0 == VK_SUCCESS) mark_fence_completed(f, 0);
         if (r0 != VK_SUCCESS) return r0;
-        return dev->radv[1].vkGetFenceStatus(dev->real[1], f->real[1]);
+        VkResult r1 = dev->radv[1].vkGetFenceStatus(dev->real[1], f->real[1]);
+        if (r1 == VK_SUCCESS) mark_fence_completed(f, 1);
+        return r1;
     }
     return VK_NOT_READY;
 }
@@ -89,19 +121,32 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkWaitForFences(
         auto* f = reinterpret_cast<CfFence*>(pFences[0]);
         if (f->virtualSignaled.load(std::memory_order_acquire)) return VK_SUCCESS;
         int og = f->ownerGpu.load(std::memory_order_acquire);
-        if (og == 0 || og == -2)
-            return dev->radv[0].vkWaitForFences(dev->real[0], 1, &f->real[0], VK_TRUE, timeout);
-        if (og == 1)
-            return dev->radv[1].vkWaitForFences(dev->real[1], 1, &f->real[1], VK_TRUE, timeout);
+        if (og == 0 || og == -2) {
+            VkResult r = dev->radv[0].vkWaitForFences(dev->real[0], 1, &f->real[0], VK_TRUE, timeout);
+            if (r == VK_SUCCESS) mark_fence_completed(f, 0);
+            return r;
+        }
+        if (og == 1) {
+            VkResult r = dev->radv[1].vkWaitForFences(dev->real[1], 1, &f->real[1], VK_TRUE, timeout);
+            if (r == VK_SUCCESS) mark_fence_completed(f, 1);
+            return r;
+        }
         VkResult r0 = dev->radv[0].vkWaitForFences(dev->real[0], 1, &f->real[0], VK_TRUE, timeout);
         if (r0 != VK_SUCCESS) return r0;
-        return dev->radv[1].vkWaitForFences(dev->real[1], 1, &f->real[1], VK_TRUE, timeout);
+        mark_fence_completed(f, 0);
+        VkResult r1 = dev->radv[1].vkWaitForFences(dev->real[1], 1, &f->real[1], VK_TRUE, timeout);
+        if (r1 == VK_SUCCESS) mark_fence_completed(f, 1);
+        return r1;
     }
 
     VkFence f0Stack[16], f1Stack[16];
+    CfFence* w0Stack[16];
+    CfFence* w1Stack[16];
     CfArena arena;
     VkFence* f0 = (fenceCount <= 16) ? f0Stack : arena.alloc<VkFence>(fenceCount);
     VkFence* f1 = (fenceCount <= 16) ? f1Stack : arena.alloc<VkFence>(fenceCount);
+    CfFence** w0 = (fenceCount <= 16) ? w0Stack : arena.alloc<CfFence*>(fenceCount);
+    CfFence** w1 = (fenceCount <= 16) ? w1Stack : arena.alloc<CfFence*>(fenceCount);
     uint32_t c0 = 0, c1 = 0;
 
     for (uint32_t i = 0; i < fenceCount; ++i) {
@@ -111,10 +156,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkWaitForFences(
             continue;
         }
         int og = f->ownerGpu.load(std::memory_order_acquire);
-        if (og == 0) f0[c0++] = f->real[0];
-        else if (og == 1) f1[c1++] = f->real[1];
-        else if (og == -1) { f0[c0++] = f->real[0]; f1[c1++] = f->real[1]; }
-        else { f0[c0++] = f->real[0]; }
+        if (og == 0) { f0[c0] = f->real[0]; w0[c0++] = f; }
+        else if (og == 1) { f1[c1] = f->real[1]; w1[c1++] = f; }
+        else if (og == -1) { f0[c0] = f->real[0]; w0[c0++] = f; f1[c1] = f->real[1]; w1[c1++] = f; }
+        else { f0[c0] = f->real[0]; w0[c0++] = f; }
     }
     if (c0 == 0 && c1 == 0) return VK_SUCCESS;
 
@@ -122,10 +167,12 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkWaitForFences(
         if (c0 > 0) {
             VkResult r = dev->radv[0].vkWaitForFences(dev->real[0], c0, f0, VK_TRUE, timeout);
             if (r != VK_SUCCESS) return r;
+            for (uint32_t i = 0; i < c0; ++i) mark_fence_completed(w0[i], 0);
         }
         if (c1 > 0) {
             VkResult r = dev->radv[1].vkWaitForFences(dev->real[1], c1, f1, VK_TRUE, timeout);
             if (r != VK_SUCCESS) return r;
+            for (uint32_t i = 0; i < c1; ++i) mark_fence_completed(w1[i], 1);
         }
         return VK_SUCCESS;
     } else {
@@ -190,6 +237,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroySemaphore(
     if (!semaphore) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* s = reinterpret_cast<CfSemaphore*>(semaphore);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
+        cf_defer_destroy(dev, [dev, s]() {
+            for (int g = 0; g < 2; ++g)
+                if (s->real[g]) dev->radv[g].vkDestroySemaphore(dev->real[g], s->real[g], nullptr);
+            delete s;
+        });
+        return;
+    }
     for (int g = 0; g < 2; ++g) {
         if (s->real[g]) dev->radv[g].vkDestroySemaphore(dev->real[g], s->real[g], pAllocator);
     }
@@ -271,7 +326,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkSignalSemaphoreKHR(VkDevice d, const VkSemap
 // Cross-GPU SYNC_FD Semaphore Bridge Helper
 // =============================================================================
 
-static bool bridge_semaphore_to_gpu(CfDevice* dev, CfSemaphore* s, int dstGpu) {
+bool cf_bridge_semaphore_to_gpu(CfDevice* dev, CfSemaphore* s, int dstGpu) {
     int srcGpu = 1 - dstGpu;
     if (!s->exportableSyncFd || s->isTimeline) return false;
     VkSemaphoreGetFdInfoKHR gf{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
@@ -469,12 +524,47 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
 
     if (submitCount == 0) {
         if (cfFence) {
-            cfFence->ownerGpu = 0;
-            cfFence->virtualSignaled = false;
-            return dev->radv[0].vkQueueSubmit(q->real[0], 0, nullptr, cfFence->real[0]);
+            bool attach0 = true;
+            bool attach1 = (dev->mode != CfMode::SINGLE && dev->hasPeer && q->hasUnfencedWork[1]);
+            cfFence->virtualSignaled.store(false, std::memory_order_release);
+            cfFence->lastQueue.store(q, std::memory_order_release);
+            cfFence->ownerGpu.store(attach1 ? -1 : 0, std::memory_order_release);
+            cfFence->signaledSerial[0].store(q->submitSerial[0].load(std::memory_order_acquire), std::memory_order_release);
+            cfFence->signaledSerial[1].store(attach1 ? q->submitSerial[1].load(std::memory_order_acquire) : 0, std::memory_order_release);
+            q->hasUnfencedWork[0] = false;
+            VkResult r0 = dev->radv[0].vkQueueSubmit(q->real[0], 0, nullptr, cfFence->real[0]);
+            VkResult r1 = VK_SUCCESS;
+            if (attach1) {
+                q->hasUnfencedWork[1] = false;
+                r1 = dev->radv[1].vkQueueSubmit(q->real[1], 0, nullptr, cfFence->real[1]);
+            }
+            (void)attach0;
+            return (r0 != VK_SUCCESS) ? r0 : r1;
         }
         return VK_SUCCESS;
     }
+
+    // Pre-compute next hardware submit serials per GPU so CB/Pool/DescPool stamps stay exact!
+    uint64_t nextSer[2] = {
+        q->submitSerial[0].load(std::memory_order_acquire) + 1,
+        q->submitSerial[1].load(std::memory_order_acquire) + 1
+    };
+    auto stamp_cb_usage = [&](CfCommandBuffer* cb, int g) {
+        cb->lastQueue.store(q, std::memory_order_release);
+        cb->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
+        if (cb->pool) {
+            cb->pool->lastQueue.store(q, std::memory_order_release);
+            cb->pool->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
+        }
+        for (auto* secPool : cb->usedCmdPools) {
+            secPool->lastQueue.store(q, std::memory_order_release);
+            secPool->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
+        }
+        for (auto* dp : cb->usedDescPools) {
+            dp->lastQueue.store(q, std::memory_order_release);
+            dp->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
+        }
+    };
 
     // Zero-heap-alloc CfArena-backed submit builder (stack fast-path for up to 4KB!)
     CfArena arena;
@@ -521,8 +611,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
                 }
                 if (si.commandBufferCount > 0) {
                     auto* cbs = arena.alloc<VkCommandBuffer>(si.commandBufferCount);
-                    for (uint32_t c = 0; c < si.commandBufferCount; ++c)
-                        cbs[c] = reinterpret_cast<CfCommandBuffer*>(si.pCommandBuffers[c])->real[g];
+                    for (uint32_t c = 0; c < si.commandBufferCount; ++c) {
+                        auto* cb = reinterpret_cast<CfCommandBuffer*>(si.pCommandBuffers[c]);
+                        cbs[c] = cb->real[g];
+                        stamp_cb_usage(cb, g);
+                    }
                     dst.commandBufferCount = si.commandBufferCount;
                     dst.pCommandBuffers = cbs;
                 }
@@ -577,7 +670,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
                         continue;
                     }
                     if (sem->ownerGpu == peer) {
-                        if (!bridge_semaphore_to_gpu(dev, sem, g)) {
+                        if (!cf_bridge_semaphore_to_gpu(dev, sem, g)) {
                             dev->radv[peer].vkQueueWaitIdle(q->real[peer]);
                             continue;
                         }
@@ -592,8 +685,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
             }
             if (si.commandBufferCount > 0) {
                 auto* cbs = arena.alloc<VkCommandBuffer>(si.commandBufferCount);
-                for (uint32_t c = 0; c < si.commandBufferCount; ++c)
-                    cbs[c] = reinterpret_cast<CfCommandBuffer*>(si.pCommandBuffers[c])->real[g];
+                for (uint32_t c = 0; c < si.commandBufferCount; ++c) {
+                    auto* cb = reinterpret_cast<CfCommandBuffer*>(si.pCommandBuffers[c]);
+                    cbs[c] = cb->real[g];
+                    stamp_cb_usage(cb, g);
+                }
                 dst.commandBufferCount = si.commandBufferCount;
                 dst.pCommandBuffers = cbs;
             }
@@ -609,14 +705,16 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
                 dst.pSignalSemaphores = ss;
             }
 
-            // Mirror lazy mid-frame asset uploads onto peer GPU!
+            // Mirror lazy mid-frame asset uploads & non-RT texture barriers onto peer GPU!
+            // Strictly checks uploadCbHasCmds[peer] (reset every vkBeginCommandBuffer) so stale CBs NEVER run!
             if (hasMidFrameUploads && si.commandBufferCount > 0) {
                 auto* upCbs = arena.alloc<VkCommandBuffer>(si.commandBufferCount);
                 uint32_t upCnt = 0;
                 for (uint32_t c = 0; c < si.commandBufferCount; ++c) {
                     auto* cb = reinterpret_cast<CfCommandBuffer*>(si.pCommandBuffers[c]);
-                    if (cb->hasUploadCommands && cb->uploadCbDirty[peer] && cb->uploadCb[peer]) {
+                    if (cb->uploadCbHasCmds[peer] && cb->uploadCb[peer]) {
                         upCbs[upCnt++] = cb->uploadCb[peer];
+                        stamp_cb_usage(cb, peer);
                     }
                 }
                 if (upCnt > 0) {
@@ -630,30 +728,80 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
         }
     }
 
+    // Advance submitSerial for GPUs that actually receive batches
+    uint64_t finalSer[2] = {
+        q->submitSerial[0].load(std::memory_order_acquire),
+        q->submitSerial[1].load(std::memory_order_acquire)
+    };
+    for (int g = 0; g < 2; ++g) {
+        if (vkSubCnt[g] > 0) {
+            finalSer[g] = nextSer[g];
+            q->submitSerial[g].store(finalSer[g], std::memory_order_release);
+        }
+    }
+
+    // CRITICAL AFR HARDWARE SAFETY:
+    // If a prior submit in this frame (with fence == NULL) broadcast work or mirrored uploadCb
+    // onto GPU `peer`, then `q->hasUnfencedWork[peer]` is true! When the app later attaches a
+    // frameFence to its render submit on `targetGpu`, we MUST ALSO attach `cfFence->real[peer]`
+    // via a 0-submit fence signal on `q->real[peer]`! Otherwise vkWaitForFences returns before
+    // `peer` finishes the frame's CommandPool/DescriptorPool/StagingBuffer, causing instant
+    // GCN 1.0 IB corruption / VM fault storm on vkResetCommandPool!
     VkFence realFence[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool needEmptyFence[2] = {false, false};
     if (cfFence) {
         cfFence->virtualSignaled.store(false, std::memory_order_release);
-        if (vkSubCnt[0] > 0 && vkSubCnt[1] > 0) {
+        cfFence->lastQueue.store(q, std::memory_order_release);
+        bool attach[2] = { vkSubCnt[0] > 0, vkSubCnt[1] > 0 };
+        if (dev->mode != CfMode::SINGLE && dev->hasPeer) {
+            for (int g = 0; g < 2; ++g) {
+                if (!attach[g] && q->hasUnfencedWork[g]) {
+                    attach[g] = true;
+                    needEmptyFence[g] = true;
+                }
+            }
+        }
+        if (attach[0] && attach[1]) {
             cfFence->ownerGpu.store(-1, std::memory_order_release);
             realFence[0] = cfFence->real[0];
             realFence[1] = cfFence->real[1];
-        } else if (vkSubCnt[0] > 0) {
+            cfFence->signaledSerial[0].store(finalSer[0], std::memory_order_release);
+            cfFence->signaledSerial[1].store(finalSer[1], std::memory_order_release);
+            q->hasUnfencedWork[0] = false;
+            q->hasUnfencedWork[1] = false;
+        } else if (attach[0]) {
             cfFence->ownerGpu.store(0, std::memory_order_release);
             realFence[0] = cfFence->real[0];
-        } else if (vkSubCnt[1] > 0) {
+            cfFence->signaledSerial[0].store(finalSer[0], std::memory_order_release);
+            cfFence->signaledSerial[1].store(0, std::memory_order_release);
+            q->hasUnfencedWork[0] = false;
+        } else if (attach[1]) {
             cfFence->ownerGpu.store(1, std::memory_order_release);
             realFence[1] = cfFence->real[1];
+            cfFence->signaledSerial[0].store(0, std::memory_order_release);
+            cfFence->signaledSerial[1].store(finalSer[1], std::memory_order_release);
+            q->hasUnfencedWork[1] = false;
         } else {
             cfFence->ownerGpu.store(-2, std::memory_order_release);
             cfFence->virtualSignaled.store(true, std::memory_order_release);
+            cfFence->signaledSerial[0].store(0, std::memory_order_release);
+            cfFence->signaledSerial[1].store(0, std::memory_order_release);
+        }
+    } else {
+        for (int g = 0; g < 2; ++g) {
+            if (vkSubCnt[g] > 0) q->hasUnfencedWork[g] = true;
         }
     }
 
     VkResult res = VK_SUCCESS;
     for (int g = 0; g < 2; ++g) {
-        if (vkSubCnt[g] == 0) continue;
-        VkResult r = dev->radv[g].vkQueueSubmit(q->real[g], vkSubCnt[g], vkSubs[g], realFence[g]);
-        if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+        if (vkSubCnt[g] > 0) {
+            VkResult r = dev->radv[g].vkQueueSubmit(q->real[g], vkSubCnt[g], vkSubs[g], realFence[g]);
+            if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+        } else if (needEmptyFence[g]) {
+            VkResult r = dev->radv[g].vkQueueSubmit(q->real[g], 0, nullptr, realFence[g]);
+            if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+        }
     }
     return res;
 }
@@ -732,17 +880,21 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit2KHR(
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueWaitIdle(VkQueue queue) {
     auto* q = reinterpret_cast<CfQueue*>(queue);
     std::lock_guard<std::mutex> lock(q->submitMutex);
+    uint64_t s0 = q->submitSerial[0].load(std::memory_order_acquire);
+    uint64_t s1 = q->submitSerial[1].load(std::memory_order_acquire);
     VkResult r0 = q->dev->radv[0].vkQueueWaitIdle(q->real[0]);
     VkResult r1 = q->dev->radv[1].vkQueueWaitIdle(q->real[1]);
+    cf_advance_queue_completed_serial(q, 0, s0);
+    cf_advance_queue_completed_serial(q, 1, s1);
+    q->hasUnfencedWork[0] = false;
+    q->hasUnfencedWork[1] = false;
     return (r0 != VK_SUCCESS) ? r0 : r1;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkDeviceWaitIdle(VkDevice device) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
-    VkResult r0 = dev->radv[0].vkDeviceWaitIdle(dev->real[0]);
-    VkResult r1 = dev->radv[1].vkDeviceWaitIdle(dev->real[1]);
-    cf_flush_deferred_destroys(dev, true);
-    return (r0 != VK_SUCCESS) ? r0 : r1;
+    cf_drain_all_queues_and_deferred(dev);
+    return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueBindSparse(

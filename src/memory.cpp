@@ -35,10 +35,9 @@ static size_t align_page(VkDeviceSize sz) {
     return (size_t)((sz + ps - 1) & ~(VkDeviceSize)(ps - 1));
 }
 
-static void free_host_alloc(void* ptr, size_t sz, bool isMalloc) {
+static void free_host_alloc(void* ptr, size_t sz, bool /*isMalloc*/) {
     if (!ptr) return;
-    if (isMalloc) std::free(ptr);
-    else munmap(ptr, sz);
+    munmap(ptr, sz);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
@@ -58,30 +57,17 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
 
     CfArena arena;
 
-    // Fast path for HOST_VISIBLE memory: shared userptr RAM (with 2MB THP for >= 2MB rings!)
+    // Fast path for HOST_VISIBLE memory: 100% isolated private mmap() VMA imported independently
+    // onto GPU0 & GPU1 via VK_EXT_external_memory_host (zero dma_resv coupling, zero glibc heap mixing!).
     if (mem->isHostVisible && dev->hasPeer &&
         dev->mode != CfMode::SINGLE &&
         !has_dedicated_alloc(pAllocateInfo->pNext) &&
         dev->radv[0].vkGetMemoryHostPointerPropertiesEXT &&
         dev->radv[1].vkGetMemoryHostPointerPropertiesEXT) {
 
-        constexpr size_t TWO_MB = 2 * 1024 * 1024;
-        size_t alignedSz = align_page(pAllocateInfo->allocationSize);
-        void* hostPtr = nullptr;
-        bool isMalloc = false;
-
-        if (alignedSz >= TWO_MB) {
-            size_t thpSz = (alignedSz + TWO_MB - 1) & ~(TWO_MB - 1);
-            if (posix_memalign(&hostPtr, TWO_MB, thpSz) == 0 && hostPtr) {
-                madvise(hostPtr, thpSz, MADV_HUGEPAGE);
-                alignedSz = thpSz;
-                isMalloc = true;
-            }
-        }
-        if (!hostPtr) {
-            void* mp = mmap(nullptr, alignedSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (mp != MAP_FAILED) hostPtr = mp;
-        }
+        size_t alignedSz = align_page(std::max<VkDeviceSize>(pAllocateInfo->allocationSize, 4096));
+        void* mpPtr = mmap(nullptr, alignedSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* hostPtr = (mpPtr != MAP_FAILED) ? mpPtr : nullptr;
 
         if (hostPtr) {
             bool ok = true;
@@ -115,7 +101,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
                 mai.allocationSize = alignedSz;
                 mai.memoryTypeIndex = mtype;
 
-                if (dev->radv[g].vkAllocateMemory(dev->real[g], &mai, pAllocator, &tmpMem[g]) != VK_SUCCESS) {
+                VkResult ar = dev->radv[g].vkAllocateMemory(dev->real[g], &mai, pAllocator, &tmpMem[g]);
+                if (ar != VK_SUCCESS) {
                     ok = false; break;
                 }
                 tmpType[g] = mtype;
@@ -128,30 +115,49 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
                 mem->realMemTypeIndex[1] = tmpType[1];
                 mem->hostAllocPtr = hostPtr;
                 mem->hostAllocSize = alignedSz;
-                mem->hostAllocIsMalloc = isMalloc;
+                mem->hostAllocIsMalloc = false;
                 mem->isUserptrShared = true;
                 *pMemory = reinterpret_cast<VkDeviceMemory>(mem);
-                CF_LOG("Alloc HOST_VISIBLE userptr shared size=%llu (aligned=%zu thp=%d t0=%u t1=%u)",
-                       (unsigned long long)mem->size, alignedSz, isMalloc ? 1 : 0, tmpType[0], tmpType[1]);
+                CF_LOG("Alloc HOST_VISIBLE userptr shared size=%llu (aligned=%zu t0=%u t1=%u)",
+                       (unsigned long long)mem->size, alignedSz, tmpType[0], tmpType[1]);
                 return VK_SUCCESS;
             }
             for (int g = 0; g < 2; ++g) {
                 if (tmpMem[g]) dev->radv[g].vkFreeMemory(dev->real[g], tmpMem[g], pAllocator);
             }
-            free_host_alloc(hostPtr, alignedSz, isMalloc);
+            free_host_alloc(hostPtr, alignedSz, false);
         }
     }
 
     // Standard path: DEVICE_LOCAL independent dual-VRAM allocation, OR shadow-synced fallback for HOST_VISIBLE!
-    for (int g = 0; g < 2; ++g) {
-        const VkMemoryAllocateInfo* unwrapped = cf_unwrap_VkMemoryAllocateInfo(arena, pAllocateInfo, g);
-        VkResult r = dev->radv[g].vkAllocateMemory(dev->real[g], unwrapped, pAllocator, &mem->real[g]);
-        if (r != VK_SUCCESS) {
-            if (g == 1) dev->radv[0].vkFreeMemory(dev->real[0], mem->real[0], pAllocator);
-            delete mem;
-            return r;
+    // If deferred frees are holding VRAM and a 3 GiB D500 reports OOM, drain deferred queue once and retry!
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        VkResult failRes = VK_SUCCESS;
+        for (int g = 0; g < 2; ++g) {
+            const VkMemoryAllocateInfo* unwrapped = cf_unwrap_VkMemoryAllocateInfo(arena, pAllocateInfo, g);
+            VkResult r = dev->radv[g].vkAllocateMemory(dev->real[g], unwrapped, pAllocator, &mem->real[g]);
+            if (r != VK_SUCCESS) {
+                if (g == 1 && mem->real[0]) {
+                    dev->radv[0].vkFreeMemory(dev->real[0], mem->real[0], pAllocator);
+                    mem->real[0] = VK_NULL_HANDLE;
+                }
+                failRes = r;
+                break;
+            }
+            mem->realMemTypeIndex[g] = unwrapped->memoryTypeIndex;
         }
-        mem->realMemTypeIndex[g] = unwrapped->memoryTypeIndex;
+        if (failRes == VK_SUCCESS) break;
+        bool hasDeferred = false;
+        if (attempt == 0 && (failRes == VK_ERROR_OUT_OF_DEVICE_MEMORY || failRes == VK_ERROR_OUT_OF_HOST_MEMORY)) {
+            std::lock_guard<std::mutex> dl(dev->deferMutex);
+            hasDeferred = (dev->totalDeferredBytes > 0 || !dev->pendingDeferFns.empty() || !dev->activeDeferBatches.empty());
+        }
+        if (hasDeferred) {
+            cf_drain_all_queues_and_deferred(dev);
+            continue;
+        }
+        delete mem;
+        return failRes;
     }
 
     if (mem->isHostVisible && !mem->isUserptrShared && dev->mode != CfMode::SINGLE) {
@@ -168,19 +174,38 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
 
 // =============================================================================
 // Hardware Fence-Tracked Non-Stalling Deferred Destruction!
-// Lock order invariant: q->submitMutex -> dev->deferMutex (NEVER reversed!)
+// Lock order invariant: dev->mutex (snapshot only) -> q->submitMutex -> dev->deferMutex
 // =============================================================================
 
-static constexpr size_t kDeferHighWaterBytes = 192ull * 1024ull * 1024ull; // 192 MB VRAM cap
+static constexpr size_t kDeferHighWaterBytes = 64ull * 1024ull * 1024ull; // 64 MB cap (safe for 3 GiB D500!)
+static constexpr size_t kDeferHighWaterCount = 2048;
+
+void cf_advance_queue_completed_serial(CfQueue* q, int g, uint64_t ser) {
+    if (!q || ser == 0 || g < 0 || g > 1) return;
+    uint64_t cur = q->completedSerial[g].load(std::memory_order_acquire);
+    while (ser > cur && !q->completedSerial[g].compare_exchange_weak(cur, ser, std::memory_order_release, std::memory_order_acquire)) {
+    }
+}
 
 void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld) {
-    std::lock_guard<std::mutex> lock(dev->deferMutex);
-    dev->pendingDeferFns.push_back(std::move(fn));
-    dev->pendingDeferBytes += bytesHeld;
-    dev->totalDeferredBytes += bytesHeld;
+    bool hitCountCap = false;
+    {
+        std::lock_guard<std::mutex> lock(dev->deferMutex);
+        dev->pendingDeferFns.push_back(std::move(fn));
+        dev->pendingDeferBytes += bytesHeld;
+        dev->totalDeferredBytes += bytesHeld;
+        hitCountCap = (dev->pendingDeferFns.size() >= kDeferHighWaterCount);
+    }
+    if (hitCountCap && dev->primaryQueue) {
+        std::unique_lock<std::mutex> ql(dev->primaryQueue->submitMutex, std::try_to_lock);
+        if (ql.owns_lock()) {
+            cf_seal_and_sweep_deferred(dev, dev->primaryQueue, false);
+        }
+    }
 }
 
 void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll) {
+    // Caller MUST hold qLocked->submitMutex (if qLocked != nullptr)!
     // 1. Seal pending destroys behind empty hardware fence signals on BOTH GPUs!
     std::vector<std::function<void()>> toSealFns;
     size_t toSealBytes = 0;
@@ -201,6 +226,7 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
     }
 
     if (needSeal && qLocked) {
+        uint64_t ser[2] = {0, 0};
         for (int g = 0; g < 2; ++g) {
             if (!pair.f[g]) {
                 VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -209,73 +235,113 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
                 dev->radv[g].vkResetFences(dev->real[g], 1, &pair.f[g]);
             }
             // Empty submit: hardware signals fence ONLY after ALL prior work on q->real[g] completes!
+            ser[g] = qLocked->submitSerial[g].load(std::memory_order_acquire);
             dev->radv[g].vkQueueSubmit(qLocked->real[g], 0, nullptr, pair.f[g]);
         }
         std::lock_guard<std::mutex> lock(dev->deferMutex);
         CfDevice::DeferredBatch batch;
         batch.fence[0] = pair.f[0];
         batch.fence[1] = pair.f[1];
+        batch.queue = qLocked;
+        batch.serial[0] = ser[0];
+        batch.serial[1] = ser[1];
         batch.bytesHeld = toSealBytes;
         batch.fns = std::move(toSealFns);
         dev->activeDeferBatches.push_back(std::move(batch));
     } else if (needSeal) {
-        // No queue exists yet -> safe to destroy immediately
         for (auto& fn : toSealFns) fn();
         std::lock_guard<std::mutex> lock(dev->deferMutex);
         dev->totalDeferredBytes = (dev->totalDeferredBytes >= toSealBytes) ? (dev->totalDeferredBytes - toSealBytes) : 0;
     }
 
     // 2. Non-blockingly sweep any sealed batches whose BOTH GPU fences are signaled!
-    std::vector<std::function<void()>> readyFns;
-    bool overCap = false;
-    CfDevice::DeferFencePair oldestWait{};
-    {
+    auto sweep_ready = [&](std::vector<std::function<void()>>& outFns) {
         std::lock_guard<std::mutex> lock(dev->deferMutex);
         auto it = dev->activeDeferBatches.begin();
         while (it != dev->activeDeferBatches.end()) {
             bool done0 = forceDrainAll || (dev->radv[0].vkGetFenceStatus(dev->real[0], it->fence[0]) == VK_SUCCESS);
             bool done1 = forceDrainAll || (dev->radv[1].vkGetFenceStatus(dev->real[1], it->fence[1]) == VK_SUCCESS);
+            if (done0 && it->queue) cf_advance_queue_completed_serial(it->queue, 0, it->serial[0]);
+            if (done1 && it->queue) cf_advance_queue_completed_serial(it->queue, 1, it->serial[1]);
             if (done0 && done1) {
-                for (auto& fn : it->fns) readyFns.push_back(std::move(fn));
+                for (auto& fn : it->fns) outFns.push_back(std::move(fn));
                 dev->totalDeferredBytes = (dev->totalDeferredBytes >= it->bytesHeld) ? (dev->totalDeferredBytes - it->bytesHeld) : 0;
                 dev->freeDeferFences.push_back({{it->fence[0], it->fence[1]}});
                 it = dev->activeDeferBatches.erase(it);
             } else {
-                // Batches are FIFO-ordered on the same queues; stop at first in-flight batch
                 break;
             }
         }
-        if (!forceDrainAll && dev->totalDeferredBytes > kDeferHighWaterBytes && !dev->activeDeferBatches.empty()) {
-            overCap = true;
-            oldestWait = {{dev->activeDeferBatches.front().fence[0], dev->activeDeferBatches.front().fence[1]}};
-        }
-    }
+    };
 
+    std::vector<std::function<void()>> readyFns;
+    sweep_ready(readyFns);
     for (auto& fn : readyFns) fn();
     readyFns.clear();
 
-    // 3. If deferred VRAM/RAM exceeds 192 MB (e.g., giant map unload), wait ONLY on oldest batch!
-    if (overCap) {
-        dev->radv[0].vkWaitForFences(dev->real[0], 1, &oldestWait.f[0], VK_TRUE, UINT64_MAX);
-        dev->radv[1].vkWaitForFences(dev->real[1], 1, &oldestWait.f[1], VK_TRUE, UINT64_MAX);
+    // 3. If deferred VRAM/RAM exceeds 64 MB cap (e.g., giant map unload), wait cleanly on oldest
+    //    batch(es) until back under cap! Safe because qLocked->submitMutex serializes activeDeferBatches!
+    while (!forceDrainAll) {
+        CfDevice::DeferFencePair oldestWait{};
+        bool overCap = false;
         {
             std::lock_guard<std::mutex> lock(dev->deferMutex);
-            auto it = dev->activeDeferBatches.begin();
-            while (it != dev->activeDeferBatches.end()) {
-                bool done0 = (dev->radv[0].vkGetFenceStatus(dev->real[0], it->fence[0]) == VK_SUCCESS);
-                bool done1 = (dev->radv[1].vkGetFenceStatus(dev->real[1], it->fence[1]) == VK_SUCCESS);
-                if (done0 && done1) {
-                    for (auto& fn : it->fns) readyFns.push_back(std::move(fn));
-                    dev->totalDeferredBytes = (dev->totalDeferredBytes >= it->bytesHeld) ? (dev->totalDeferredBytes - it->bytesHeld) : 0;
-                    dev->freeDeferFences.push_back({{it->fence[0], it->fence[1]}});
-                    it = dev->activeDeferBatches.erase(it);
-                } else {
-                    break;
-                }
+            if (dev->totalDeferredBytes > kDeferHighWaterBytes && !dev->activeDeferBatches.empty()) {
+                overCap = true;
+                oldestWait = {{dev->activeDeferBatches.front().fence[0], dev->activeDeferBatches.front().fence[1]}};
             }
         }
+        if (!overCap) break;
+        dev->radv[0].vkWaitForFences(dev->real[0], 1, &oldestWait.f[0], VK_TRUE, UINT64_MAX);
+        dev->radv[1].vkWaitForFences(dev->real[1], 1, &oldestWait.f[1], VK_TRUE, UINT64_MAX);
+        sweep_ready(readyFns);
         for (auto& fn : readyFns) fn();
+        readyFns.clear();
     }
+}
+
+void cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_t ser1) {
+    if (!dev || !q || dev->mode == CfMode::SINGLE || !dev->hasPeer) return;
+    bool need0 = (ser0 > 0) && (q->completedSerial[0].load(std::memory_order_acquire) < ser0);
+    bool need1 = (ser1 > 0) && (q->completedSerial[1].load(std::memory_order_acquire) < ser1);
+    if (!need0 && !need1) return; // 1-nanosecond lock-free fast path!
+
+    std::lock_guard<std::mutex> ql(q->submitMutex);
+    // First sweep any already-completed deferred fences (zero GPU stall if hardware already finished!)
+    cf_seal_and_sweep_deferred(dev, q, false);
+
+    uint64_t needed[2] = {ser0, ser1};
+    for (int g = 0; g < 2; ++g) {
+        if (needed[g] > 0 && q->completedSerial[g].load(std::memory_order_acquire) < needed[g]) {
+            uint64_t curSub = q->submitSerial[g].load(std::memory_order_acquire);
+            dev->radv[g].vkQueueWaitIdle(q->real[g]);
+            cf_advance_queue_completed_serial(q, g, curSub);
+            q->hasUnfencedWork[g] = false;
+        }
+    }
+}
+
+void cf_drain_all_queues_and_deferred(CfDevice* dev) {
+    if (!dev) return;
+    std::vector<CfQueue*> qs;
+    {
+        std::lock_guard<std::mutex> dl(dev->mutex);
+        qs = dev->queues;
+    }
+    std::vector<std::unique_lock<std::mutex>> qLocks;
+    qLocks.reserve(qs.size());
+    for (auto* q : qs) qLocks.emplace_back(q->submitMutex);
+
+    if (dev->radv[0].vkDeviceWaitIdle) dev->radv[0].vkDeviceWaitIdle(dev->real[0]);
+    if (dev->radv[1].vkDeviceWaitIdle) dev->radv[1].vkDeviceWaitIdle(dev->real[1]);
+
+    for (auto* q : qs) {
+        for (int g = 0; g < 2; ++g) {
+            cf_advance_queue_completed_serial(q, g, q->submitSerial[g].load(std::memory_order_acquire));
+            q->hasUnfencedWork[g] = false;
+        }
+    }
+    cf_flush_deferred_destroys(dev, true);
 }
 
 void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll) {
@@ -361,9 +427,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
 
     // Custom allocator or SINGLE mode: immediate free (drain if dual-GPU + custom allocator)
     if (dev->mode != CfMode::SINGLE && dev->hasPeer) {
-        dev->radv[0].vkDeviceWaitIdle(dev->real[0]);
-        dev->radv[1].vkDeviceWaitIdle(dev->real[1]);
-        cf_flush_deferred_destroys(dev, true);
+        cf_drain_all_queues_and_deferred(dev);
     }
     if (mem->mappedPtr1) {
         dev->radv[1].vkUnmapMemory(dev->real[1], mem->real[1]);

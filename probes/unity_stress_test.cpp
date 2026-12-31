@@ -1,0 +1,550 @@
+#define VK_USE_PLATFORM_XCB_KHR
+#include <vulkan/vulkan.h>
+#include <xcb/xcb.h>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <thread>
+#include <vector>
+#include <algorithm>
+
+#define VK_CHECK(expr) do { \
+    VkResult _r = (expr); \
+    if (_r != VK_SUCCESS && _r != VK_SUBOPTIMAL_KHR) { \
+        fprintf(stderr, "[unity-stress] VK_CHECK fail line %d: %s -> %d\n", __LINE__, #expr, (int)_r); \
+        std::exit(1); \
+    } \
+} while(0)
+
+struct FrameUBO { float time; float aspect; uint32_t iters; uint32_t frameIndex; };
+
+static std::vector<uint32_t> read_spv(const char* path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    size_t sz = (size_t)f.tellg(); f.seekg(0);
+    std::vector<uint32_t> d((sz + 3) / 4); f.read((char*)d.data(), sz); return d;
+}
+
+static uint32_t find_mem(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bits, VkMemoryPropertyFlags req) {
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+        if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & req) == req) return i;
+    return UINT32_MAX;
+}
+
+int main() {
+    const uint32_t FRAMES = 300;
+    const uint32_t RING = 3;
+
+    int scrIdx = 0;
+    xcb_connection_t* conn = xcb_connect(nullptr, &scrIdx);
+    const xcb_setup_t* setup = xcb_get_setup(conn);
+    xcb_screen_iterator_t sit = xcb_setup_roots_iterator(setup);
+    for (int i = 0; i < scrIdx; ++i) xcb_screen_next(&sit);
+    xcb_screen_t* screen = sit.data;
+    xcb_window_t win = xcb_generate_id(conn);
+    uint32_t vals[2] = {screen->black_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+    xcb_create_window(conn, XCB_COPY_FROM_PARENT, win, screen->root, 0, 0, 1280, 720, 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, vals);
+    xcb_map_window(conn, win); xcb_flush(conn);
+
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "unity-stress"; app.apiVersion = VK_API_VERSION_1_2;
+    const char* iexts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_XCB_SURFACE_EXTENSION_NAME};
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app; ici.enabledExtensionCount = 2; ici.ppEnabledExtensionNames = iexts;
+    VkInstance inst; VK_CHECK(vkCreateInstance(&ici, nullptr, &inst));
+
+    VkXcbSurfaceCreateInfoKHR ssci{VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR};
+    ssci.connection = conn; ssci.window = win;
+    VkSurfaceKHR surf; VK_CHECK(vkCreateXcbSurfaceKHR(inst, &ssci, nullptr, &surf));
+
+    uint32_t pdCnt = 1; VkPhysicalDevice pd;
+    VK_CHECK(vkEnumeratePhysicalDevices(inst, &pdCnt, &pd));
+    VkPhysicalDeviceProperties props{}; vkGetPhysicalDeviceProperties(pd, &props);
+    VkPhysicalDeviceMemoryProperties mp{}; vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    printf("[unity-stress] Device: %s\n", props.deviceName);
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueCount = 1; qci.pQueuePriorities = &prio;
+    const char* dexts[] = {
+        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+        VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME,
+        VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+        VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
+    };
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = 4; dci.ppEnabledExtensionNames = dexts;
+    VkDevice dev; VK_CHECK(vkCreateDevice(pd, &dci, nullptr, &dev));
+    VkQueue q; vkGetDeviceQueue(dev, 0, 0, &q);
+
+    auto pfnCreateRP2 = (PFN_vkCreateRenderPass2KHR)vkGetDeviceProcAddr(dev, "vkCreateRenderPass2KHR");
+    auto pfnBeginRP2  = (PFN_vkCmdBeginRenderPass2KHR)vkGetDeviceProcAddr(dev, "vkCmdBeginRenderPass2KHR");
+    auto pfnEndRP2    = (PFN_vkCmdEndRenderPass2KHR)vkGetDeviceProcAddr(dev, "vkCmdEndRenderPass2KHR");
+
+    // Shaders from cf-bench
+    auto vsCode = read_spv("build/shader.vert.spv");
+    auto fsCode = read_spv("build/shader.frag.spv");
+    if (vsCode.empty() || fsCode.empty()) { fprintf(stderr, "Missing shaders!\n"); return 1; }
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    VkShaderModule vs, fs;
+    smci.codeSize = vsCode.size() * 4; smci.pCode = vsCode.data();
+    VK_CHECK(vkCreateShaderModule(dev, &smci, nullptr, &vs));
+    smci.codeSize = fsCode.size() * 4; smci.pCode = fsCode.data();
+    VK_CHECK(vkCreateShaderModule(dev, &smci, nullptr, &fs));
+
+    VkDescriptorSetLayoutBinding uboBind{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dslci.bindingCount = 1; dslci.pBindings = &uboBind;
+    VkDescriptorSetLayout dsl; VK_CHECK(vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl));
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
+    VkPipelineLayout pipeLayout; VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &pipeLayout));
+
+    // RenderPass 1 (sRGB, LOAD_OP_CLEAR -> PRESENT_SRC_KHR) using RenderPass2KHR
+    VkAttachmentDescription2 att1{VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2};
+    att1.format = VK_FORMAT_B8G8R8A8_SRGB; att1.samples = VK_SAMPLE_COUNT_1_BIT;
+    att1.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; att1.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att1.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; att1.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att1.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; att1.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkAttachmentReference2 ref1{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT};
+    VkSubpassDescription2 sub1{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2};
+    sub1.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sub1.colorAttachmentCount = 1; sub1.pColorAttachments = &ref1;
+    VkRenderPassCreateInfo2 rpci1{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
+    rpci1.attachmentCount = 1; rpci1.pAttachments = &att1; rpci1.subpassCount = 1; rpci1.pSubpasses = &sub1;
+    VkRenderPass rpMain; VK_CHECK(pfnCreateRP2(dev, &rpci1, nullptr, &rpMain));
+
+    // RenderPass 2 (UNORM, LOAD_OP_LOAD, initial=PRESENT_SRC_KHR -> final=PRESENT_SRC_KHR: Steam Overlay pass!)
+    VkAttachmentDescription2 att2 = att1;
+    att2.format = VK_FORMAT_B8G8R8A8_UNORM;
+    att2.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    att2.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    att2.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkRenderPassCreateInfo2 rpci2 = rpci1; rpci2.pAttachments = &att2;
+    VkRenderPass rpOverlay; VK_CHECK(pfnCreateRP2(dev, &rpci2, nullptr, &rpOverlay));
+
+    auto make_pipeline = [&](VkRenderPass rp) -> VkPipeline {
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = vs; stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = fs; stages[1].pName = "main";
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = 1; vp.scissorCount = 1;
+        VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dyn.dynamicStateCount = 2; dyn.pDynamicStates = dynStates;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{}; cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1; cb.pAttachments = &cba;
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gpci.stageCount = 2; gpci.pStages = stages; gpci.pVertexInputState = &vi; gpci.pInputAssemblyState = &ia;
+        gpci.pViewportState = &vp; gpci.pRasterizationState = &rs; gpci.pMultisampleState = &ms;
+        gpci.pColorBlendState = &cb; gpci.pDynamicState = &dyn; gpci.layout = pipeLayout; gpci.renderPass = rp;
+        VkPipeline p = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &p));
+        return p;
+    };
+    VkPipeline pipeMain = make_pipeline(rpMain);
+
+    // Swapchain helper supporting Unity's exact MUTABLE_FORMAT + ImageFormatList + 3x recreation!
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    uint32_t W = 1280, H = 720;
+    std::vector<VkImage> scImgs;
+    std::vector<VkImageView> srgbViews, unormViews;
+    std::vector<VkFramebuffer> mainFbs, overlayFbs;
+
+    auto recreate_swapchain = [&]() {
+        VkSurfaceCapabilitiesKHR caps{}; vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps);
+        W = (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.width > 0) ? caps.currentExtent.width : 1280;
+        H = (caps.currentExtent.height != UINT32_MAX && caps.currentExtent.height > 0) ? caps.currentExtent.height : 720;
+
+        VkFormat fmts[2] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
+        VkImageFormatListCreateInfo fl{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+        fl.viewFormatCount = 2; fl.pViewFormats = fmts;
+
+        VkSwapchainCreateInfoKHR swci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, &fl};
+        swci.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+        swci.surface = surf;
+        swci.minImageCount = std::max(4u, caps.minImageCount);
+        swci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        swci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        swci.imageExtent = {W, H};
+        swci.imageArrayLayers = 1;
+        swci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        swci.preTransform = caps.currentTransform;
+        swci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        swci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        swci.clipped = VK_TRUE;
+        swci.oldSwapchain = sc;
+
+        VkSwapchainKHR newSc = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateSwapchainKHR(dev, &swci, nullptr, &newSc));
+        if (sc) {
+            for (auto fb : mainFbs) vkDestroyFramebuffer(dev, fb, nullptr);
+            for (auto fb : overlayFbs) vkDestroyFramebuffer(dev, fb, nullptr);
+            for (auto iv : srgbViews) vkDestroyImageView(dev, iv, nullptr);
+            for (auto iv : unormViews) vkDestroyImageView(dev, iv, nullptr);
+            vkDestroySwapchainKHR(dev, sc, nullptr);
+        }
+        sc = newSc;
+        uint32_t cnt = 0; vkGetSwapchainImagesKHR(dev, sc, &cnt, nullptr);
+        scImgs.resize(cnt); vkGetSwapchainImagesKHR(dev, sc, &cnt, scImgs.data());
+        srgbViews.resize(cnt); unormViews.resize(cnt);
+        mainFbs.resize(cnt); overlayFbs.resize(cnt);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            ivci.image = scImgs[i]; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            ivci.format = VK_FORMAT_B8G8R8A8_SRGB;
+            VK_CHECK(vkCreateImageView(dev, &ivci, nullptr, &srgbViews[i]));
+            ivci.format = VK_FORMAT_B8G8R8A8_UNORM;
+            VK_CHECK(vkCreateImageView(dev, &ivci, nullptr, &unormViews[i]));
+            VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            fbci.width = W; fbci.height = H; fbci.layers = 1; fbci.attachmentCount = 1;
+            fbci.renderPass = rpMain; fbci.pAttachments = &srgbViews[i];
+            VK_CHECK(vkCreateFramebuffer(dev, &fbci, nullptr, &mainFbs[i]));
+            fbci.renderPass = rpOverlay; fbci.pAttachments = &unormViews[i];
+            VK_CHECK(vkCreateFramebuffer(dev, &fbci, nullptr, &overlayFbs[i]));
+        }
+    };
+    recreate_swapchain();
+
+    // Shared VRAM destination buffer & non-RT texture for broadcast + mid-frame upload mirrors!
+    VkBuffer vramDstBuf; VkDeviceMemory vramDstMem;
+    {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = 4 * 1024 * 1024; bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &vramDstBuf));
+        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, vramDstBuf, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &vramDstMem));
+        VK_CHECK(vkBindBufferMemory(dev, vramDstBuf, vramDstMem, 0));
+    }
+    VkImage uploadTex; VkDeviceMemory uploadTexMem;
+    {
+        VkImageCreateInfo imci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        imci.imageType = VK_IMAGE_TYPE_2D; imci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        imci.extent = {512, 512, 1}; imci.mipLevels = 1; imci.arrayLayers = 1;
+        imci.samples = VK_SAMPLE_COUNT_1_BIT; imci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        imci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VK_CHECK(vkCreateImage(dev, &imci, nullptr, &uploadTex));
+        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(dev, uploadTex, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &uploadTexMem));
+        VK_CHECK(vkBindImageMemory(dev, uploadTex, uploadTexMem, 0));
+    }
+
+    // 3-frame-in-flight Unity ring!
+    struct FrameSlot {
+        VkCommandPool mainPool, secPool;
+        VkDescriptorPool descPool;
+        VkFence fence;
+        VkSemaphore acqSem, uploadDoneSem, midDoneSem, renderDoneSem;
+        VkBuffer stagingBuf, uboBuf;
+        VkDeviceMemory stagingMem, uboMem;
+        void* stagingPtr;
+        FrameUBO* uboPtr;
+    };
+    FrameSlot slots[RING]{};
+    for (uint32_t i = 0; i < RING; ++i) {
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        VK_CHECK(vkCreateCommandPool(dev, &pci, nullptr, &slots[i].mainPool));
+        VK_CHECK(vkCreateCommandPool(dev, &pci, nullptr, &slots[i].secPool));
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16};
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpci.maxSets = 16; dpci.poolSizeCount = 1; dpci.pPoolSizes = &ps;
+        VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &slots[i].descPool));
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        VK_CHECK(vkCreateFence(dev, &fci, nullptr, &slots[i].fence));
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &slots[i].acqSem));
+        VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &slots[i].uploadDoneSem));
+        VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &slots[i].midDoneSem));
+        VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &slots[i].renderDoneSem));
+
+        // Persistent 8MB HOST_VISIBLE staging ring (overwritten every 3 frames after vkWaitForFences!)
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = 8 * 1024 * 1024; bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &slots[i].stagingBuf));
+        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, slots[i].stagingBuf, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &slots[i].stagingMem));
+        VK_CHECK(vkBindBufferMemory(dev, slots[i].stagingBuf, slots[i].stagingMem, 0));
+        VK_CHECK(vkMapMemory(dev, slots[i].stagingMem, 0, VK_WHOLE_SIZE, 0, &slots[i].stagingPtr));
+
+        bci.size = 256; bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &slots[i].uboBuf));
+        vkGetBufferMemoryRequirements(dev, slots[i].uboBuf, &mr);
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &slots[i].uboMem));
+        VK_CHECK(vkBindBufferMemory(dev, slots[i].uboBuf, slots[i].uboMem, 0));
+        VK_CHECK(vkMapMemory(dev, slots[i].uboMem, 0, VK_WHOLE_SIZE, 0, (void**)&slots[i].uboPtr));
+    }
+
+    // Background Asset-Unload Storm + Multi-Thread PSO Compilation Storm (Unity Job.Workers + GC!)
+    std::atomic<bool> stopWorkers{false};
+    std::atomic<uint64_t> gcAllocs{0}, psoCompiles{0};
+
+    std::thread gcThread([&]() {
+        while (!stopWorkers.load(std::memory_order_relaxed)) {
+            // Hammer HOST_VISIBLE + DEVICE_LOCAL alloc/free + glibc malloc/free simultaneously!
+            void* heapJunk = std::malloc(3 * 1024 * 1024);
+            if (heapJunk) std::memset(heapJunk, 0x5A, 64 * 1024);
+
+            VkBuffer b; VkDeviceMemory m;
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bci.size = 4 * 1024 * 1024;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            if (vkCreateBuffer(dev, &bci, nullptr, &b) == VK_SUCCESS) {
+                VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, b, &mr);
+                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                mai.allocationSize = mr.size;
+                bool hostVis = ((gcAllocs.load() & 1) == 0);
+                mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits,
+                    hostVis ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                            : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                if (vkAllocateMemory(dev, &mai, nullptr, &m) == VK_SUCCESS) {
+                    vkBindBufferMemory(dev, b, m, 0);
+                    if (hostVis) {
+                        void* p = nullptr;
+                        if (vkMapMemory(dev, m, 0, 4096, 0, &p) == VK_SUCCESS) {
+                            std::memset(p, 0xA5, 4096);
+                            vkUnmapMemory(dev, m);
+                        }
+                    }
+                    vkDestroyBuffer(dev, b, nullptr);
+                    vkFreeMemory(dev, m, nullptr);
+                    gcAllocs.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    vkDestroyBuffer(dev, b, nullptr);
+                }
+            }
+            // Also churn fences & semaphores!
+            VkFence tf; VkSemaphore ts;
+            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            if (vkCreateFence(dev, &fci, nullptr, &tf) == VK_SUCCESS) vkDestroyFence(dev, tf, nullptr);
+            if (vkCreateSemaphore(dev, &sci, nullptr, &ts) == VK_SUCCESS) vkDestroySemaphore(dev, ts, nullptr);
+
+            std::free(heapJunk);
+        }
+    });
+
+    std::vector<std::thread> psoThreads;
+    for (int t = 0; t < 3; ++t) {
+        psoThreads.emplace_back([&]() {
+            while (!stopWorkers.load(std::memory_order_relaxed)) {
+                VkPipeline p = make_pipeline(rpMain);
+                vkDestroyPipeline(dev, p, nullptr);
+                psoCompiles.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t f = 0; f < FRAMES; ++f) {
+        // 3x mid-flight swapchain recreation (exact Combat Master boot sequence!)
+        if (f == 60 || f == 120 || f == 180) {
+            recreate_swapchain();
+        }
+
+        FrameSlot& sl = slots[f % RING];
+        VK_CHECK(vkWaitForFences(dev, 1, &sl.fence, VK_TRUE, UINT64_MAX));
+        VK_CHECK(vkResetFences(dev, 1, &sl.fence));
+
+        // Immediately reset CommandPools + DescriptorPool + overwrite staging RAM!
+        // Under v2.0.1 this caused INSTANT peer-GPU IB / descriptor / staging use-after-free!
+        VK_CHECK(vkResetCommandPool(dev, sl.mainPool, 0));
+        VK_CHECK(vkResetCommandPool(dev, sl.secPool, 0));
+        VK_CHECK(vkResetDescriptorPool(dev, sl.descPool, 0));
+        std::memset(sl.stagingPtr, (int)(f & 0xFF), 2 * 1024 * 1024);
+
+        sl.uboPtr->time = f * 0.016f;
+        sl.uboPtr->aspect = (float)W / (float)H;
+        sl.uboPtr->iters = 32; // Heavy enough to keep GPU0/GPU1 overlapping!
+        sl.uboPtr->frameIndex = f;
+
+        VkDescriptorSet ds;
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dsai.descriptorPool = sl.descPool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
+        VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &ds));
+        VkDescriptorBufferInfo dbi{sl.uboBuf, 0, sizeof(FrameUBO)};
+        VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wds.dstSet = ds; wds.dstBinding = 0; wds.descriptorCount = 1;
+        wds.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wds.pBufferInfo = &dbi;
+        vkUpdateDescriptorSets(dev, 1, &wds, 0, nullptr);
+
+        uint32_t imgIdx = 0;
+        VkResult ar = vkAcquireNextImageKHR(dev, sc, UINT64_MAX, sl.acqSem, VK_NULL_HANDLE, &imgIdx);
+        if (ar == VK_ERROR_OUT_OF_DATE_KHR) { recreate_swapchain(); continue; }
+        VK_CHECK(ar);
+
+        // Allocate 3 primary CBs + 1 secondary CB from this frame's pools!
+        VkCommandBuffer cbs[3];
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cbai.commandPool = sl.mainPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 3;
+        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, cbs));
+
+        VkCommandBuffer secCb;
+        cbai.commandPool = sl.secPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY; cbai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &secCb));
+
+        // CB 0: Pure transfer broadcast CB (NO fence on submit!) -> hits BOTH GPU0 and GPU1!
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK_CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+        VkBufferCopy bc{0, 0, 2 * 1024 * 1024};
+        vkCmdCopyBuffer(cbs[0], sl.stagingBuf, vramDstBuf, 1, &bc);
+        VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        ib.srcAccessMask = 0; ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ib.image = uploadTex; ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cbs[0], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+        VkBufferImageCopy bic{}; bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bic.imageExtent = {512, 512, 1};
+        vkCmdCopyBufferToImage(cbs[0], sl.stagingBuf, uploadTex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vkCmdPipelineBarrier(cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+        VK_CHECK(vkEndCommandBuffer(cbs[0]));
+
+        // Secondary CB (Unity Native Jobs pattern!)
+        VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+        inh.renderPass = rpMain; inh.subpass = 0; inh.framebuffer = mainFbs[imgIdx];
+        VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        sbi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        sbi.pInheritanceInfo = &inh;
+        VK_CHECK(vkBeginCommandBuffer(secCb, &sbi));
+        VkViewport vp{0, 0, (float)W, (float)H, 0.0f, 1.0f};
+        VkRect2D scRect{{0, 0}, {W, H}};
+        vkCmdSetViewport(secCb, 0, 1, &vp);
+        vkCmdSetScissor(secCb, 0, 1, &scRect);
+        vkCmdBindPipeline(secCb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeMain);
+        vkCmdBindDescriptorSets(secCb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &ds, 0, nullptr);
+        vkCmdDraw(secCb, 3, 1, 0, 0);
+        VK_CHECK(vkEndCommandBuffer(secCb));
+
+        // CB 1: RenderPass2KHR targeting swapchain sRGB FB + mid-frame upload mirror + secondary CB execution!
+        VK_CHECK(vkBeginCommandBuffer(cbs[1], &bi));
+        // Mid-frame upload BEFORE swapchain pass (triggers lazy uploadCb mirror!)
+        VkBufferCopy bc2{0, 2 * 1024 * 1024, 1024 * 1024};
+        vkCmdCopyBuffer(cbs[1], sl.stagingBuf, vramDstBuf, 1, &bc2);
+        VkClearValue cv{}; cv.color.float32[0] = 0.2f; cv.color.float32[1] = 0.3f; cv.color.float32[2] = 0.4f; cv.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rpb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rpb.renderPass = rpMain; rpb.framebuffer = mainFbs[imgIdx];
+        rpb.renderArea = {{0, 0}, {W, H}}; rpb.clearValueCount = 1; rpb.pClearValues = &cv;
+        VkSubpassBeginInfo subBi{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO};
+        subBi.contents = VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+        pfnBeginRP2(cbs[1], &rpb, &subBi);
+        vkCmdExecuteCommands(cbs[1], 1, &secCb);
+        VkSubpassEndInfo subEi{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+        pfnEndRP2(cbs[1], &subEi);
+        VK_CHECK(vkEndCommandBuffer(cbs[1]));
+
+        // CB 2: Second pass on swapchain with LOAD_OP_LOAD (Steam Overlay pattern!)
+        VK_CHECK(vkBeginCommandBuffer(cbs[2], &bi));
+        VkRenderPassBeginInfo rpb2{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rpb2.renderPass = rpOverlay; rpb2.framebuffer = overlayFbs[imgIdx];
+        rpb2.renderArea = {{0, 0}, {W, H}};
+        VkSubpassBeginInfo subBi2{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO};
+        subBi2.contents = VK_SUBPASS_CONTENTS_INLINE;
+        pfnBeginRP2(cbs[2], &rpb2, &subBi2);
+        pfnEndRP2(cbs[2], &subEi);
+        VK_CHECK(vkEndCommandBuffer(cbs[2]));
+
+        // Submit 1 (NO FENCE!): Broadcast transfer CB -> hits BOTH GPU0 & GPU1!
+        VkSubmitInfo si0{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si0.commandBufferCount = 1; si0.pCommandBuffers = &cbs[0];
+        si0.signalSemaphoreCount = 1; si0.pSignalSemaphores = &sl.uploadDoneSem;
+        VK_CHECK(vkQueueSubmit(q, 1, &si0, VK_NULL_HANDLE));
+
+        // Submit 2 (NO FENCE!): Main render pass + mid-frame upload mirror!
+        VkSemaphore w2[2] = {sl.acqSem, sl.uploadDoneSem};
+        VkPipelineStageFlags st2[2] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT};
+        VkSubmitInfo si1{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si1.waitSemaphoreCount = 2; si1.pWaitSemaphores = w2; si1.pWaitDstStageMask = st2;
+        si1.commandBufferCount = 1; si1.pCommandBuffers = &cbs[1];
+        si1.signalSemaphoreCount = 1; si1.pSignalSemaphores = &sl.midDoneSem;
+        VK_CHECK(vkQueueSubmit(q, 1, &si1, VK_NULL_HANDLE));
+
+        // Submit 3 (WITH frameFence!): Overlay pass on target GPU only!
+        VkPipelineStageFlags st3 = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkSubmitInfo si2{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si2.waitSemaphoreCount = 1; si2.pWaitSemaphores = &sl.midDoneSem; si2.pWaitDstStageMask = &st3;
+        si2.commandBufferCount = 1; si2.pCommandBuffers = &cbs[2];
+        si2.signalSemaphoreCount = 1; si2.pSignalSemaphores = &sl.renderDoneSem;
+        VK_CHECK(vkQueueSubmit(q, 1, &si2, sl.fence));
+
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &sl.renderDoneSem;
+        pi.swapchainCount = 1; pi.pSwapchains = &sc; pi.pImageIndices = &imgIdx;
+        VkResult pr = vkQueuePresentKHR(q, &pi);
+        if (pr == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();
+        else VK_CHECK(pr);
+    }
+
+    stopWorkers.store(true);
+    gcThread.join();
+    for (auto& t : psoThreads) t.join();
+    vkDeviceWaitIdle(dev);
+
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("[unity-stress] PASSED %u frames in %.2fs (%.1f FPS) | 3x swapchain recreates | GC alloc/free=%llu | parallel PSO compiles=%llu\n",
+           FRAMES, sec, FRAMES / sec, (unsigned long long)gcAllocs.load(), (unsigned long long)psoCompiles.load());
+
+    for (uint32_t i = 0; i < RING; ++i) {
+        vkDestroyCommandPool(dev, slots[i].mainPool, nullptr);
+        vkDestroyCommandPool(dev, slots[i].secPool, nullptr);
+        vkDestroyDescriptorPool(dev, slots[i].descPool, nullptr);
+        vkDestroyFence(dev, slots[i].fence, nullptr);
+        vkDestroySemaphore(dev, slots[i].acqSem, nullptr);
+        vkDestroySemaphore(dev, slots[i].uploadDoneSem, nullptr);
+        vkDestroySemaphore(dev, slots[i].midDoneSem, nullptr);
+        vkDestroySemaphore(dev, slots[i].renderDoneSem, nullptr);
+        vkDestroyBuffer(dev, slots[i].stagingBuf, nullptr);
+        vkFreeMemory(dev, slots[i].stagingMem, nullptr);
+        vkDestroyBuffer(dev, slots[i].uboBuf, nullptr);
+        vkFreeMemory(dev, slots[i].uboMem, nullptr);
+    }
+    vkDestroyImage(dev, uploadTex, nullptr);
+    vkFreeMemory(dev, uploadTexMem, nullptr);
+    vkDestroyBuffer(dev, vramDstBuf, nullptr);
+    vkFreeMemory(dev, vramDstMem, nullptr);
+    for (auto fb : mainFbs) vkDestroyFramebuffer(dev, fb, nullptr);
+    for (auto fb : overlayFbs) vkDestroyFramebuffer(dev, fb, nullptr);
+    for (auto iv : srgbViews) vkDestroyImageView(dev, iv, nullptr);
+    for (auto iv : unormViews) vkDestroyImageView(dev, iv, nullptr);
+    vkDestroySwapchainKHR(dev, sc, nullptr);
+    vkDestroyPipeline(dev, pipeMain, nullptr);
+    vkDestroyRenderPass(dev, rpOverlay, nullptr);
+    vkDestroyRenderPass(dev, rpMain, nullptr);
+    vkDestroyPipelineLayout(dev, pipeLayout, nullptr);
+    vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+    vkDestroyShaderModule(dev, vs, nullptr);
+    vkDestroyShaderModule(dev, fs, nullptr);
+    vkDestroyDevice(dev, nullptr);
+    vkDestroySurfaceKHR(inst, surf, nullptr);
+    vkDestroyInstance(inst, nullptr);
+    xcb_destroy_window(conn, win);
+    xcb_disconnect(conn);
+    return 0;
+}

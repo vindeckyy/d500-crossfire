@@ -564,10 +564,15 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateGraphicsPipelines(
     auto* arr1 = build_unwrapped(1);
 
     VkResult r0 = VK_SUCCESS, r1 = VK_SUCCESS;
-    cf_run_parallel_gpu1(dev,
-        [&]() { r1 = dev->radv[1].vkCreateGraphicsPipelines(dev->real[1], pc1, createInfoCount, arr1, pAllocator, raw1.data()); },
-        [&]() { r0 = dev->radv[0].vkCreateGraphicsPipelines(dev->real[0], pc0, createInfoCount, arr0, pAllocator, raw0.data()); }
-    );
+    if (!pAllocator) {
+        cf_run_parallel_gpu1(dev,
+            [&]() { r1 = dev->radv[1].vkCreateGraphicsPipelines(dev->real[1], pc1, createInfoCount, arr1, nullptr, raw1.data()); },
+            [&]() { r0 = dev->radv[0].vkCreateGraphicsPipelines(dev->real[0], pc0, createInfoCount, arr0, nullptr, raw0.data()); }
+        );
+    } else {
+        r0 = dev->radv[0].vkCreateGraphicsPipelines(dev->real[0], pc0, createInfoCount, arr0, pAllocator, raw0.data());
+        r1 = dev->radv[1].vkCreateGraphicsPipelines(dev->real[1], pc1, createInfoCount, arr1, pAllocator, raw1.data());
+    }
 
     for (uint32_t i = 0; i < createInfoCount; ++i) {
         if (raw0[i] != VK_NULL_HANDLE && raw1[i] != VK_NULL_HANDLE) {
@@ -604,10 +609,15 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateComputePipelines(
     VkPipelineCache pc0 = cf_unwrap_handle(pipelineCache, 0);
     VkPipelineCache pc1 = cf_unwrap_handle(pipelineCache, 1);
     VkResult r0 = VK_SUCCESS, r1 = VK_SUCCESS;
-    cf_run_parallel_gpu1(dev,
-        [&]() { r1 = dev->radv[1].vkCreateComputePipelines(dev->real[1], pc1, createInfoCount, arr1, pAllocator, raw1.data()); },
-        [&]() { r0 = dev->radv[0].vkCreateComputePipelines(dev->real[0], pc0, createInfoCount, arr0, pAllocator, raw0.data()); }
-    );
+    if (!pAllocator) {
+        cf_run_parallel_gpu1(dev,
+            [&]() { r1 = dev->radv[1].vkCreateComputePipelines(dev->real[1], pc1, createInfoCount, arr1, nullptr, raw1.data()); },
+            [&]() { r0 = dev->radv[0].vkCreateComputePipelines(dev->real[0], pc0, createInfoCount, arr0, nullptr, raw0.data()); }
+        );
+    } else {
+        r0 = dev->radv[0].vkCreateComputePipelines(dev->real[0], pc0, createInfoCount, arr0, pAllocator, raw0.data());
+        r1 = dev->radv[1].vkCreateComputePipelines(dev->real[1], pc1, createInfoCount, arr1, pAllocator, raw1.data());
+    }
 
     for (uint32_t i = 0; i < createInfoCount; ++i) {
         if (raw0[i] && raw1[i]) {
@@ -692,6 +702,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetDescriptorPool(
     VkDevice device, VkDescriptorPool descriptorPool, VkDescriptorPoolResetFlags flags) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* dp = reinterpret_cast<CfDescriptorPool*>(descriptorPool);
+    cf_wait_queue_serial_done(dev, dp->lastQueue.load(std::memory_order_acquire),
+                              dp->lastSubmitSerial[0].load(std::memory_order_acquire),
+                              dp->lastSubmitSerial[1].load(std::memory_order_acquire));
     VkResult res = VK_SUCCESS;
     for (int g = 0; g < 2; ++g) {
         VkResult r = dev->radv[g].vkResetDescriptorPool(dev->real[g], dp->real[g], flags);
@@ -739,6 +752,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkFreeDescriptorSets(
     uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* dp = reinterpret_cast<CfDescriptorPool*>(descriptorPool);
+    cf_wait_queue_serial_done(dev, dp->lastQueue.load(std::memory_order_acquire),
+                              dp->lastSubmitSerial[0].load(std::memory_order_acquire),
+                              dp->lastSubmitSerial[1].load(std::memory_order_acquire));
     CfArena arena;
     VkDescriptorSet* raw0 = arena.alloc<VkDescriptorSet>(descriptorSetCount);
     VkDescriptorSet* raw1 = arena.alloc<VkDescriptorSet>(descriptorSetCount);
@@ -858,6 +874,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDescriptorUpdateTemplate(
     if (!tplH) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* tpl = reinterpret_cast<CfDescriptorUpdateTemplate*>(tplH);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
+        cf_defer_destroy(dev, [dev, tpl]() {
+            for (int g = 0; g < 2; ++g)
+                if (tpl->real[g]) dev->radv[g].vkDestroyDescriptorUpdateTemplate(dev->real[g], tpl->real[g], nullptr);
+            delete tpl;
+        });
+        return;
+    }
     for (int g = 0; g < 2; ++g) {
         if (tpl->real[g]) dev->radv[g].vkDestroyDescriptorUpdateTemplate(dev->real[g], tpl->real[g], pAllocator);
     }
