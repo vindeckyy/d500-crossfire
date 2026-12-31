@@ -941,11 +941,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImage2KHR(
 }
 
 void cf_report_telemetry_if_due(CfDevice* dev) {
-    if (!cf_get_config().stats) return;
+    const auto& cfg = cf_get_config();
     auto now = std::chrono::steady_clock::now();
     auto& t = dev->telemetry;
     double dt = std::chrono::duration<double>(now - t.lastReport).count();
-    if (dt < 1.0) return;
+    // Always report, slowly. A title that dies silently otherwise leaves no frame
+    // rate on record at all, which is why "FPS is low" stayed unquantified for so
+    // long. STATS=1 keeps the detailed 1 Hz breakdown instead of this one line.
+    if (dt < (cfg.stats ? 1.0 : 10.0)) return;
 
     uint64_t tot = t.totalFrames.load(std::memory_order_relaxed);
     uint64_t g0  = t.gpu0Frames.load(std::memory_order_relaxed);
@@ -954,6 +957,18 @@ void cf_report_telemetry_if_due(CfDevice* dev) {
 
     double fps = (tot - t.lastTotalFrames) / dt;
     double ms = fps > 0.0 ? (1000.0 / fps) : 0.0;
+    if (!cfg.stats) {
+        CF_INFO("FPS [%s] %.1f (%.2f ms/frame) | GPU0=%llu GPU1=%llu",
+                cf_mode_name(dev->mode), fps, ms,
+                (unsigned long long)(g0 - t.lastGpu0Frames),
+                (unsigned long long)(g1 - t.lastGpu1Frames));
+        t.lastReport = now;
+        t.lastTotalFrames = tot;
+        t.lastGpu0Frames = g0;
+        t.lastGpu1Frames = g1;
+        t.lastSfrFrames = sfr;
+        return;
+    }
     CF_INFO("STATS [%s] %.1f FPS (%.2f ms) | frames: GPU0=%llu GPU1=%llu SFR=%llu | broadcasts=%llu uploads=%llu hazards=%llu(synced=%llu)",
             cf_mode_name(dev->mode), fps, ms,
             (unsigned long long)(g0 - t.lastGpu0Frames),

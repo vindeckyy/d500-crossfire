@@ -450,7 +450,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDevice(
         const auto& cfg = cf_get_config();
         dev->mode = cfg.mode;
         dev->hasPeer = pd->hasPeer;
-        dev->trackHazards = (cfg.hazard_sync || cfg.stats);
+        // Telemetry must be observational: enabling STATS used to also force
+        // hazard tracking on, which changes the cross-GPU sync path and costs
+        // frame time - i.e. measuring the thing perturbed the thing measured.
+        dev->trackHazards = cfg.hazard_sync;
         dev->singleGpuRecord = cfg.single_gpu_record;
     }
 
