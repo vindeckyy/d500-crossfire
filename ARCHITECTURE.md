@@ -1,4 +1,4 @@
-# D500-CrossFire (`d500-crossfire`) — Virtual Dual-GPU Vulkan ICD v2.0 Architecture
+# D500-CrossFire (`d500-crossfire`) — Virtual Dual-GPU Vulkan ICD v2.2 Architecture
 
 ## 1. Objective & Empirical Hardware Discoveries
 
@@ -27,9 +27,33 @@ Because both FirePro D500s are identical Tahiti LE silicon running the exact sam
    - **Bit-exactness**: `0` pixel mismatches across `586×1030`, `1366×768`, `1920×1080` (1× & 10× blend), and `2560×1440`, for both full AFR and SFR half-frame copies, including `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` sRGB/UNORM aliasing.
 5. If run on mismatched GPUs or an unsupported format, `swapchain.cpp` automatically falls back to the 2-copy 2MB-THP buffer path.
 
+> **Status in v2.2 — read this before quoting the numbers above.** The
+> direct-to-userptr peer path described in Discovery #2 is **disabled on these
+> GPUs**. `try_create_direct_optimal_peer()` returns early for device IDs
+> `0x6780..0x679f` (both FirePro D500s are `0x679e`) unless forced, and the
+> shipping profile also sets `D500_CF_DIRECT_PEER=0`. The reason is recorded at
+> that guard: Tahiti's CB/CMASK metadata issues sub-cacheline read-modify-writes
+> into coherent-snooped PCIe system memory, which hits PCIe completion timeouts
+> and trips the Apple SMC `MSSD=-2` reset. Forcing it reproduces the reboot loop.
+>
+> What actually ships is the VRAM-render + 2-copy path, so the figures above are
+> *not* the achievable envelope. Re-measured in v2.2 on the same box
+> (`GPU1 render=31.02 copy=3.61 gap=3.58` ms at 1080p, GPU-bound):
+> - GPU1's frame readback is a flat **3.5 ms** at 1080p (8.3 MB → **2.4 GB/s**),
+>   consistent with the `1.93 GB/s` measured here and independent of render load.
+> - Host→VRAM reads still run at **9.4 GB/s**, confirming the ~4× asymmetry.
+> - A `VK_EXT_external_memory_dma_buf` staging buffer changed the copy only
+>   3.97 → 3.53 ms with **no** frame-rate change, so the ceiling is not the
+>   forced-`HOST_CACHED` userptr mapping: it is the platform's GPU→RAM write rate.
+> - Consequence: AFR sits at **96–97% of the structural maximum** set by that
+>   transfer (56.3 FPS measured vs 58 implied at GPU-bound load; 204 vs 213 at
+>   light load). SFR's headroom is gated behind the same transfer.
+>
+> The honest reachable envelope is documented in README section **1b**.
+
 ---
 
-## 2. v2.0 CPU, Streaming & Load-Balancing Optimizations
+## 2. v2.0+ CPU, Streaming & Load-Balancing Optimizations
 
 ### Single-GPU AFR Command Recording & Lazy `uploadCb`
 - On `ONE_TIME_SUBMIT` primary command buffers in AFR mode, `cf_vkCmdBeginRenderPass`, `cf_vkCmdBeginRendering`, `cf_vkCmdDispatch*`, and swapchain blit/copy hooks lock `cb->activeRecordGpu = cb->recordedForGpu = targetGpu`.
@@ -89,7 +113,7 @@ Real engines (such as Unity) assume single-GPU FIFO completion: once Frame $N$'s
 
 ## 4. Honest Compatibility Boundaries
 
-Transparent multi-GPU rendering delivers **1.71×–1.95× real FPS** on GPU-bound Vulkan, DXVK (DX8–11), Unity, and Zink (OpenGL) workloads, while respecting physical API boundaries:
+Transparent multi-GPU rendering delivers **1.19×–1.72× measured real FPS** on the stable Tahiti profile (GPU-bound and light loads respectively), while respecting physical API boundaries. The `~1.95×` figure quoted in earlier revisions was only reachable on the direct zero-copy peer path, which is disabled here for hardware stability — see the Status note in Discovery #2:
 
 1. **Temporal Inter-Frame Dependencies (TAA, FSR/XeSS, SSR/SSAO history, auto-exposure, GPU ping-pong particles):**
    - Frame $N$ reads render targets written in Frame $N-1$. Under AFR, GPU1 holds Frame $N-1$ while GPU0 holds Frame $N-2$.
@@ -100,3 +124,8 @@ Transparent multi-GPU rendering delivers **1.71×–1.95× real FPS** on GPU-bou
    - Raw 64-bit GPU virtual addresses passed into shaders differ across two independent DRM devices without kernel VA-pinning. This ICD cleanly advertises `bufferDeviceAddress = VK_FALSE`.
 4. **CPU-Bound / VSync-Capped Games:**
    - Multi-GPU scales GPU-bound throughput; CPU-limited or VSync-locked workloads run cooler/quieter rather than exceeding the CPU/VSync cap.
+   - Measured on a real title (*Combat Master*): the main thread sat at ~60–68% of one core with both GPUs near 45%. When GPU, CPU and main thread are *all* well under 100% simultaneously, the game is frame-capped, and no amount of dual-GPU scaling will raise it.
+5. **The cross-GPU frame handoff is the throughput ceiling (~3.5 ms at 1080p):**
+   - GPU1 must read its finished frame back to system RAM for GPU0 to present it. GPU→RAM writes run at ~2.4 GB/s on this platform while reads hit ~9.4 GB/s, so 8.3 MB costs a flat 3.5 ms per odd frame regardless of render load — 37% of GPU1's frame period at light load.
+   - This is not tunable: an uncached allocation is not offered for host-pointer imports, and a dma-buf staging buffer changed it only 3.97 → 3.53 ms with no frame-rate effect.
+   - It is why AFR lands at 96–97% of its structural maximum and why SFR, which halves the transfer but pays a per-frame merge, ends up slower.

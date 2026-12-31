@@ -6,7 +6,7 @@ It performs **real hardware dual-GPU rendering** — **Alternate Frame Rendering
 
 ---
 
-## v2.1 Architecture Highlights
+## v2.2 Architecture Highlights
 
 - **Pipelined AFR Pure-VRAM Peer Swapchain (Tahiti Hardware-Hardened Default)**: On GCN 1.0 Tahiti + Xeon E5 PCIe, peer GPU1 renders odd frames at full 240 GB/s in local GDDR5 VRAM (`D500_CF_DIRECT_PEER=0`, avoiding Tahiti CB/CMASK snooped-PCIe bus deadlocks) and pipelines its DMA copy-out concurrently behind GPU0's offscreen 3D passes (`D500_CF_OVERLAP_COPY=1`), with opt-in Direct-to-Userptr `OPTIMAL` available for non-Tahiti dual-RADV setups.
 - **Single-GPU AFR Command Recording + Companion `uploadCb` + Mipmap/Secondary Replay**: On `ONE_TIME_SUBMIT` primary command buffers in AFR, locks swapchain command recording to the active target GPU, mirrors mid-frame buffer/texture uploads plus non-RT `vkCmdBlitImage`/`vkCmdCopyImage` mipmap chains and barriers onto `uploadCb[peer]`, and replays `RENDER_PASS_CONTINUE_BIT` secondary-CB queries/events cleanly outside render passes.
@@ -176,7 +176,7 @@ export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
 export NODEVICE_SELECT=1
 export MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1
 export D500_CF_MODE=afr
-export D500_CF_PACE=0
+export D500_CF_PACE=1
 export D500_CF_STATS=0
 ```
 
@@ -187,6 +187,7 @@ export D500_CF_STATS=0
 | Variable | Default | Description |
 |---|---|---|
 | `D500_CF_MODE` | `afr` | `afr` (Alternate Frame Rendering — highest FPS), `sfr` (Split Frame Rendering), or `single` (GPU0 baseline) |
+| `D500_CF_FORCE_ALL` | `0` | `1` disables the utility-process bypass so *every* process gets the fused dual-GPU device, including lightweight utility processes that would otherwise stay single-GPU and never contend for the peer queues, PCIe DMA or GART while a game is running. |
 | `D500_CF_DIRECT_PEER` | `0` | `0` renders peer frames in local VRAM. Direct host-backed rendering is disabled by default on Tahiti. |
 | `D500_CF_OVERLAP_COPY` | `1` | `1` defers the odd-frame GPU0 copy and WSI present until the next `vkQueuePresentKHR` (or blocking acquire) so GPU1's DMA copy-out overlaps GPU0's next frame. |
 | `D500_CF_ASYNC_SUBMIT` | `0` | `0` submits paired RADV batches sequentially (hardware-guarded on GCN 1.0 Tahiti to avoid concurrent dual-GPU `DRM_IOCTL_AMDGPU_CS` on shared `USERPTR` pages); `1` enables parallel worker submission on non-Tahiti GPUs. |
@@ -195,11 +196,16 @@ export D500_CF_STATS=0
 | `D500_CF_SINGLE_RECORD` | `1` | `1` enables single-GPU AFR command recording on `ONE_TIME_SUBMIT` primary CBs; `0` forces dual recording |
 | `D500_CF_SFR_DYNAMIC` | `1` | `1` auto-balances SFR horizontal split using GPU0/GPU1 hardware timestamps; `0` uses static `D500_CF_SPLIT` |
 | `D500_CF_SPLIT` | `0.5` | Initial/static horizontal split ratio for SFR (`0.1`–`0.9`; setting it disables auto-balance unless `D500_CF_SFR_DYNAMIC=1`) |
-| `D500_CF_MIN_IMAGES` | `5` *(AFR)* | Minimum swapchain image count requested in AFR mode (`2`–`8`, clamped to surface `maxImageCount`) |
-| `D500_CF_PACE` | `0` | `1` enables Catalyst-style AFR frame pacing (releases submit mutex during sleep); `0` maximizes unlocked FPS |
+| `D500_CF_MIN_IMAGES` | `5` | Minimum swapchain image count, requested in **both** dual-GPU modes (`2`–`8`, clamped to `maxImageCount`). This was gated on AFR until v2.1.4, so SFR silently ran at the app's 3 images and blocked **4.06 ms/frame** in `vkAcquireNextImageKHR` waiting for the compositor to release one. |
+| `D500_CF_PACE` | `1` | `1` presents AFR frames in submission order (releases the submit mutex during the sleep). Better on **every** axis, not just smoothness: measured p50 31.4 → 17.3 ms at equal-or-higher FPS. `0` restores the deferred odd present. |
+| `D500_CF_PACE_FACTOR` | `0.48` | Pacer target spacing as a fraction of the even-frame period (`0.20`–`1.00`). Lower gives a lower median but a worse tail (`0.40` → p50 14.3 / p99 21.4 vs `0.48` → p50 17.2 / p99 18.6). `1.00` collapses AFR to 49 FPS. |
+| `D500_CF_AFR_WEIGHT` | `0.5` | Share of AFR frames rendered by GPU0. `0.5` is exact alternation. Lowering it is monotonically **worse** (0.45 → 184, 0.40 → 169, 0.25 → 135 FPS) because each GPU1 frame's handoff must land on the immediately following GPU0 present. Diagnostic only. |
+| `D500_CF_DESC_REUSE_WAIT` | `1` | Waits for descriptor-pool reuse before `vkUpdateDescriptorSets` rewrites descriptor memory. Reset/Free always did this; updates did not, which let a streaming title recycle a set the GPU was still fetching. Measured **free** (56.34 vs 56.31 FPS). |
+| `D500_CF_XFER_UNCACHED` | `1` | Prefers a non-cached host memory type for the staging buffer. Falls back to the cached type because RADV offers no uncached type for host-pointer imports (logged as `memoryType 5 flags=0xe (CACHED)`). |
+| `D500_CF_XFER_DMABUF` | `0` | `1` uses a `VK_EXT_external_memory_dma_buf` staging buffer instead of imported host pages. Faster copy (3.97 → 3.53 ms) but **no** frame-rate change, so it stays off. Falls back to userptr on any failure. |
 | `D500_CF_PRESENT_MODE` | *(app default)* | Override swapchain present mode: `immediate`, `mailbox`, or `fifo` |
 | `D500_CF_HAZARD_SYNC` | `0` | `1` copies dirty inter-frame render targets across PCIe when cross-GPU reads are detected |
-| `D500_CF_STATS` | `0` (`1` in wrapper) | `1` logs 1 Hz telemetry (FPS, GPU0/GPU1/SFR frame counts, uploads, hazards) to stderr |
+| `D500_CF_STATS` | `0` (`1` in wrapper) | `1` logs the full 1 Hz breakdown (FPS, GPU0/GPU1 counts, per-GPU render/copy/idle-gap, CPU acquire/present cost). **A one-line `FPS [mode] N (M ms/frame)` report is logged every 10 s regardless**, so a frame rate always reaches the log. Since v2.1.9 this no longer implies `D500_CF_HAZARD_SYNC`. |
 | `D500_CF_DUMP_FRAME` | `-1` | Frame index to dump from GPU0's real swapchain image to `D500_CF_DUMP_PATH` (PPM) |
 | `D500_CF_RADV_PATH` | *(auto)* | Explicit override path to `libvulkan_radeon.so` |
 | `D500_CF_DEBUG` | `0` | `1` enables verbose ICD debug logging (including dynamic SFR split adjustments) |
@@ -214,6 +220,8 @@ Transparent multi-GPU rendering delivers strong real FPS gains on GPU-bound Vulk
 - **Cross-seam screen-space post-FX in SFR**: Full-screen blur/bloom/DOF sampling across `y = splitY` can create a visible midline seam; vertex and shadow work runs on both GPUs.
 - **DX12 (`VKD3D-Proton`) / `VK_KHR_buffer_device_address`**: Raw 64-bit GPU virtual addresses passed into shaders differ across two independent DRM devices without kernel/driver VA-pinning. This ICD cleanly advertises `bufferDeviceAddress = VK_FALSE`.
 - **Wayland / Hyprland fullscreen VSync**: If `render:direct_scanout = 1` with `allow_tearing = false`, fullscreen games may still sync to the monitor's DRM CRTC refresh rate until direct scanout is disabled or tearing is enabled.
+- **Cross-GPU frame handoff is the hard ceiling (~3.5 ms/frame @ 1080p)**: GPU1's finished frame must come back through system RAM for GPU0 to present it. GPU→RAM writes measure ~2.4 GB/s here versus ~9.4 GB/s for reads, so 8.3 MB costs 3.5 ms per odd frame independent of render load. Not tunable: uncached host-pointer memory is not offered, and a dma-buf staging buffer changed it only 3.97 → 3.53 ms with no FPS effect. AFR accordingly sits at 96–97% of its structural maximum.
+- **Frame-capped or CPU-bound titles will not benefit**: if the GPU, the CPU and the game's main thread are all well under 100% at once, the title is capping itself and dual-GPU scaling cannot lift it. Measured on *Combat Master*: ~45% per GPU, main thread ~60–68% of one core.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `amdgpu` `dma_resv` & PCIe bandwidth probe evidence, and synchronization model.
 
@@ -222,7 +230,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 ## Repository Structure
 
 ```
-├── ARCHITECTURE.md           # Full v2.0 architecture, hardware probe findings & safety model
+├── ARCHITECTURE.md           # Full v2.2 architecture, hardware probe findings & safety model
 ├── CMakeLists.txt            # Self-contained CMake build (auto-fetches Vulkan-Headers if needed)
 ├── d500_crossfire_icd.json.in# Template for generated 64-bit ICD manifest
 ├── radeon_icd_i386.json      # 32-bit RADV fallback manifest
