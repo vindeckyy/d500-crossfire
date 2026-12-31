@@ -43,6 +43,36 @@ It performs **real hardware dual-GPU rendering** — **Alternate Frame Rendering
 | CrossFire-VK v1.0 `SFR` (2-copy) | 139.53 | 7.17 | 7.17 | 7.53 | 0.83× | baseline |
 | **CrossFire-VK v2.0 `SFR` (Dynamic + Direct)** | **295.59** | **3.38** | **3.34** | **3.67** | **1.76×** | **+111.8% (+156.1 FPS)** |
 
+### 1b. Stability-vs-throughput on Tahiti (GCN 1.0): what is actually reachable
+
+The `SFR`/`AFR` numbers above were taken on the **direct zero-copy peer path**
+(`Direct-OPTIMAL-Userptr`). That path is deliberately **disabled on Tahiti** and
+cannot be used in a stable configuration:
+
+- `try_create_direct_optimal_peer()` returns early for device IDs `0x6780..0x679f`
+  (both FirePro D500s are `0x679e`) unless forced, and `D500_CF_DIRECT_PEER=0`
+  disables it outright.
+- The reason is documented at that guard: Tahiti's CB/CMASK metadata issues
+  sub-cacheline read-modify-writes into coherent-snooped PCIe system memory,
+  which hits PCIe completion timeouts and trips the Apple SMC `MSSD=-2` reset.
+
+So the shipping configuration runs the **VRAM-render + userptr-DMA fallback**
+(one extra full-frame copy). Expect roughly these numbers, measured here with
+`cf-bench --fullscreen` at 1920×1080:
+
+| workload | single GPU | AFR (default) | SFR |
+|---|---:|---:|---:|
+| GPU-bound (`--iters 128`) | 32.7 FPS / 30.6 ms | **56.1 FPS / p50 17.3 ms** | 50.2 FPS / p50 19.8 ms |
+| light (`--iters 24`) | 168.5 FPS | **199–200 FPS** | 135 FPS |
+
+Forcing the direct path (`D500_CF_DIRECT_PEER=1` plus the Tahiti force flag) will
+reproduce the higher figures in the tables above, but it is the configuration
+that hard-reboots this machine.
+
+`D500_CF_PACE` defaults to **1** (present AFR frames in submission order). It is
+marginally *faster* than the deferred odd present and cuts median frame time
+roughly in half (p50 31.4 ms -> 17.3 ms), so leave it on.
+
 ### 2. 2560×1440 (1440p) Transfer & AFR Scaling (`clever_xfer_probe`, 14.75 MB/frame)
 | Workload | Single D500 | v1.0 AFR (2-copy) | **v2.0 AFR (Direct-OPTIMAL-THP)** | Speedup vs Single | Gain vs v1.0 |
 |---|---:|---:|---:|---:|---:|
