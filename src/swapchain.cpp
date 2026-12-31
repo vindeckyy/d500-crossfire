@@ -942,7 +942,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
             uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;
             dev->currentAfrGpu.store((int)(fnum & 1ULL), std::memory_order_relaxed);
         }
-        cf_seal_and_sweep_deferred(dev, q, false);
+        if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
+            cf_seal_and_sweep_deferred(dev, q, false);
+        }
         cf_report_telemetry_if_due(dev);
         return r;
     }
@@ -1076,7 +1078,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;
         dev->currentAfrGpu.store((int)(fnum & 1ULL), std::memory_order_relaxed);
     }
-    cf_seal_and_sweep_deferred(dev, q, false);
+    if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
+        cf_seal_and_sweep_deferred(dev, q, false);
+    }
     dev->lastPresentTime = std::chrono::steady_clock::now();
     dev->hasLastPresent = true;
     cf_report_telemetry_if_due(dev);

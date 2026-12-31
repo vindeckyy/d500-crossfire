@@ -134,8 +134,8 @@ export D500_CF_STATS=0
 
 | Variable | Default | Description |
 |---|---|---|
-| `D500_CF_MODE` | `afr` | `afr` (Alternate Frame Rendering), `sfr` (Split Frame Rendering), or `single` (GPU0 baseline) |
-| `D500_CF_DIRECT_PEER` | `0` | `0` renders peer frames in local GDDR5 VRAM + sequential userptr DMA (eliminates snooped PCIe ROP/CMASK stress); `1` uses Direct-to-Userptr `OPTIMAL` peer images |
+| `D500_CF_MODE` | `afr` | `afr` (Alternate Frame Rendering — highest FPS), `sfr` (Split Frame Rendering), or `single` (GPU0 baseline) |
+| `D500_CF_DIRECT_PEER` | `1` | `1` uses zero-copy-out Direct-to-Userptr `OPTIMAL` peer images (max FPS); `0` uses VRAM-Render + Userptr-DMA |
 | `D500_CF_THP` | `0` | `0` uses 4KB-page `MADV_DONTFORK` userptr VMAs (prevents `khugepaged` PTE collapse on GCN 1.0); `1` enables 2MB THP |
 | `D500_CF_SINGLE_RECORD` | `1` | `1` enables single-GPU AFR command recording on `ONE_TIME_SUBMIT` primary CBs; `0` forces dual recording |
 | `D500_CF_SFR_DYNAMIC` | `1` | `1` auto-balances SFR horizontal split using GPU0/GPU1 hardware timestamps; `0` uses static `D500_CF_SPLIT` |
