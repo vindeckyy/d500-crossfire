@@ -586,8 +586,108 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyFramebuffer(
 }
 
 // =============================================================================
-// Graphics & Compute Pipelines (with SFR static-scissor dynamic injection!)
+// DescriptorSetLayout, PipelineLayout & Graphics/Compute Pipelines
 // =============================================================================
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDescriptorSetLayout(
+    VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDescriptorSetLayout* pSetLayout) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* dsl = new CfDescriptorSetLayout();
+    constexpr VkShaderStageFlags kPreRasterStages =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT |
+        VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+    if (pCreateInfo && pCreateInfo->pBindings) {
+        for (uint32_t i = 0; i < pCreateInfo->bindingCount; ++i) {
+            const auto& b = pCreateInfo->pBindings[i];
+            if ((b.stageFlags & kPreRasterStages) &&
+                (b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                 b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+                 b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                 b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)) {
+                dsl->hasPreRasterStorage = true;
+                break;
+            }
+        }
+    }
+    CfArena arena;
+    for (int g = 0; g < 2; ++g) {
+        const auto* u = cf_unwrap_VkDescriptorSetLayoutCreateInfo(arena, pCreateInfo, g);
+        VkResult r = dev->radv[g].vkCreateDescriptorSetLayout(dev->real[g], u, pAllocator, &dsl->real[g]);
+        if (r != VK_SUCCESS) {
+            if (g == 1) dev->radv[0].vkDestroyDescriptorSetLayout(dev->real[0], dsl->real[0], pAllocator);
+            delete dsl;
+            return r;
+        }
+    }
+    *pSetLayout = reinterpret_cast<VkDescriptorSetLayout>(dsl);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDescriptorSetLayout(
+    VkDevice device, VkDescriptorSetLayout descriptorSetLayout, const VkAllocationCallbacks* pAllocator) {
+    if (!descriptorSetLayout) return;
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* dsl = reinterpret_cast<CfDescriptorSetLayout*>(descriptorSetLayout);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
+        cf_defer_destroy(dev, [dev, dsl]() {
+            for (int g = 0; g < 2; ++g)
+                if (dsl->real[g]) dev->radv[g].vkDestroyDescriptorSetLayout(dev->real[g], dsl->real[g], nullptr);
+            delete dsl;
+        });
+        return;
+    }
+    for (int g = 0; g < 2; ++g)
+        if (dsl->real[g]) dev->radv[g].vkDestroyDescriptorSetLayout(dev->real[g], dsl->real[g], pAllocator);
+    delete dsl;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreatePipelineLayout(
+    VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* pl = new CfPipelineLayout();
+    if (pCreateInfo && pCreateInfo->pSetLayouts) {
+        for (uint32_t i = 0; i < pCreateInfo->setLayoutCount; ++i) {
+            const auto* dsl = reinterpret_cast<const CfDescriptorSetLayout*>(pCreateInfo->pSetLayouts[i]);
+            if (dsl && dsl->hasPreRasterStorage) {
+                pl->hasPreRasterStorage = true;
+                break;
+            }
+        }
+    }
+    CfArena arena;
+    for (int g = 0; g < 2; ++g) {
+        const auto* u = cf_unwrap_VkPipelineLayoutCreateInfo(arena, pCreateInfo, g);
+        VkResult r = dev->radv[g].vkCreatePipelineLayout(dev->real[g], u, pAllocator, &pl->real[g]);
+        if (r != VK_SUCCESS) {
+            if (g == 1) dev->radv[0].vkDestroyPipelineLayout(dev->real[0], pl->real[0], pAllocator);
+            delete pl;
+            return r;
+        }
+    }
+    *pPipelineLayout = reinterpret_cast<VkPipelineLayout>(pl);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkDestroyPipelineLayout(
+    VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks* pAllocator) {
+    if (!pipelineLayout) return;
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* pl = reinterpret_cast<CfPipelineLayout*>(pipelineLayout);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
+        cf_defer_destroy(dev, [dev, pl]() {
+            for (int g = 0; g < 2; ++g)
+                if (pl->real[g]) dev->radv[g].vkDestroyPipelineLayout(dev->real[g], pl->real[g], nullptr);
+            delete pl;
+        });
+        return;
+    }
+    for (int g = 0; g < 2; ++g)
+        if (pl->real[g]) dev->radv[g].vkDestroyPipelineLayout(dev->real[g], pl->real[g], pAllocator);
+    delete pl;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateGraphicsPipelines(
     VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
@@ -604,6 +704,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateGraphicsPipelines(
     for (uint32_t i = 0; i < createInfoCount; ++i) {
         wraps[i] = new CfPipeline();
         wraps[i]->isGraphics = true;
+        const auto& ci = pCreateInfos[i];
+        const auto* pl = reinterpret_cast<const CfPipelineLayout*>(ci.layout);
+        const bool rastDiscard = ci.pRasterizationState && ci.pRasterizationState->rasterizerDiscardEnable;
+        const uint32_t scCnt = ci.pViewportState ? ci.pViewportState->scissorCount : 0;
+        wraps[i]->canCullEmptySfrScissor = (!rastDiscard && scCnt == 1 && (!pl || !pl->hasPreRasterStorage));
     }
 
     auto build_unwrapped = [&](int g) {

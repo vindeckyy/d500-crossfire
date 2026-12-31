@@ -655,6 +655,139 @@ void eventHostStatus() {
     st[1] = VK_EVENT_SET;
     CHECK(ICD(vkGetEventStatus)(x.device, reinterpret_cast<VkEvent>(&ev)) == VK_EVENT_SET);
 }
+
+void sfrScissorCulling() {
+    Fixture x;
+    x.dev.mode = CfMode::SFR;
+    x.dev.sfrScissorCull = true;
+    x.draw.activeRecordGpu = -1;
+    x.draw.recordedForGpu = -1;
+
+    CfSwapchain sc;
+    sc.extent = {1920, 1080};
+    sc.sfrSplitY = 540;
+    sc.slots.resize(1);
+    sc.slots[0].frameSplitY = 540;
+
+    CfRenderPass rp;
+    CfFramebuffer fb;
+    fb.width = 1920;
+    fb.height = 1080;
+    fb.isSwapchain = true;
+    fb.swapchain = &sc;
+    fb.swapchainImageIndex = 0;
+
+    CfPipeline cullablePipe;
+    cullablePipe.isGraphics = true;
+    cullablePipe.canCullEmptySfrScissor = true;
+
+    CfPipeline nonCullPipe;
+    nonCullPipe.isGraphics = true;
+    nonCullPipe.canCullEmptySfrScissor = false;
+
+    static int draws[2]{}, scissors[2]{};
+    static VkRect2D lastScissor[2]{};
+    draws[0] = draws[1] = scissors[0] = scissors[1] = 0;
+    for (int g = 0; g < 2; ++g) {
+        auto& r = x.dev.radv[g];
+        x.draw.real[g] = reinterpret_cast<VkCommandBuffer>(uintptr_t(g + 1));
+        rp.real[g] = reinterpret_cast<VkRenderPass>(uintptr_t(g + 1));
+        fb.real[g] = reinterpret_cast<VkFramebuffer>(uintptr_t(g + 1));
+        cullablePipe.real[g] = reinterpret_cast<VkPipeline>(uintptr_t(g + 10));
+        nonCullPipe.real[g] = reinterpret_cast<VkPipeline>(uintptr_t(g + 20));
+        r.vkCmdBeginRenderPass = [](VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents) {};
+        r.vkCmdEndRenderPass = [](VkCommandBuffer) {};
+        r.vkCmdBindPipeline = [](VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {};
+        r.vkCmdSetScissor = [](VkCommandBuffer cb, uint32_t, uint32_t, const VkRect2D* pRects) {
+            int gIdx = (int)(reinterpret_cast<uintptr_t>(cb) - 1);
+            ++scissors[gIdx];
+            lastScissor[gIdx] = pRects[0];
+        };
+        r.vkCmdDraw = [](VkCommandBuffer cb, uint32_t, uint32_t, uint32_t, uint32_t) {
+            int gIdx = (int)(reinterpret_cast<uintptr_t>(cb) - 1);
+            ++draws[gIdx];
+        };
+    }
+
+    VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rpbi.renderPass = reinterpret_cast<VkRenderPass>(&rp);
+    rpbi.framebuffer = reinterpret_cast<VkFramebuffer>(&fb);
+    rpbi.renderArea = {{0, 0}, {1920, 1080}};
+    ICD(vkCmdBeginRenderPass)(x.cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    ICD(vkCmdBindPipeline)(x.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, reinterpret_cast<VkPipeline>(&cullablePipe));
+
+    // 1. Top-half draw (y=10..50 < 540): executes ONLY on GPU0!
+    VkRect2D topRect{{0, 10}, {100, 40}};
+    ICD(vkCmdSetScissor)(x.cb, 0, 1, &topRect);
+    ICD(vkCmdDraw)(x.cb, 3, 1, 0, 0);
+    CHECK(draws[0] == 1 && draws[1] == 0);
+    CHECK(scissors[0] == 1 && scissors[1] == 0);
+
+    // 2. Bottom-half draw (y=600..700 >= 540): executes ONLY on GPU1!
+    VkRect2D botRect{{0, 600}, {100, 100}};
+    ICD(vkCmdSetScissor)(x.cb, 0, 1, &botRect);
+    ICD(vkCmdDraw)(x.cb, 3, 1, 0, 0);
+    CHECK(draws[0] == 1 && draws[1] == 1);
+    CHECK(scissors[0] == 1 && scissors[1] == 1);
+
+    // 3. Binding a non-cullable pipeline (e.g. pre-raster storage write) while GPU0's empty scissor
+    //    is deferred must lazily flush GPU0's 0-height scissor BEFORE executing the unculled draw!
+    ICD(vkCmdBindPipeline)(x.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, reinterpret_cast<VkPipeline>(&nonCullPipe));
+    ICD(vkCmdDraw)(x.cb, 3, 1, 0, 0);
+    CHECK(draws[0] == 2 && draws[1] == 2);
+    CHECK(scissors[0] == 2 && lastScissor[0].extent.height == 0);
+
+    ICD(vkCmdEndRenderPass)(x.cb);
+}
+
+void vramPoolRecycle() {
+    Fixture x;
+    CfPhysicalDevice pd{};
+    pd.memProps[0].memoryTypeCount = 1;
+    pd.memProps[0].memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    pd.memProps[1] = pd.memProps[0];
+    x.dev.physDev = &pd;
+    x.dev.mode = CfMode::AFR;
+
+    static int nativeAllocs[2]{}, nativeFrees[2]{};
+    nativeAllocs[0] = nativeAllocs[1] = nativeFrees[0] = nativeFrees[1] = 0;
+    for (int g = 0; g < 2; ++g) {
+        x.dev.radv[g].vkAllocateMemory = [](VkDevice d, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+            int gIdx = (d == reinterpret_cast<VkDevice>(uintptr_t(1))) ? 0 : 1;
+            (void)gIdx;
+            static uintptr_t nextId = 0x1000;
+            *out = reinterpret_cast<VkDeviceMemory>(nextId++);
+            ++nativeAllocs[0];
+            return VK_SUCCESS;
+        };
+        x.dev.radv[g].vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+            ++nativeFrees[0];
+        };
+    }
+
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = 1024 * 1024;
+    mai.memoryTypeIndex = 0;
+    VkDeviceMemory m1 = VK_NULL_HANDLE, m2 = VK_NULL_HANDLE;
+    CHECK(ICD(vkAllocateMemory)(x.device, &mai, nullptr, &m1) == VK_SUCCESS);
+    CHECK(nativeAllocs[0] == 2); // 1 per GPU
+
+    // Free m1 -> deferred -> drain retires it into vramPool without calling native vkFreeMemory!
+    ICD(vkFreeMemory)(x.device, m1, nullptr);
+    cf_flush_deferred_destroys(&x.dev, true);
+    CHECK(nativeFrees[0] == 0);
+    CHECK(x.dev.vramPool.size() == 1);
+
+    // Re-allocate same size class -> 0 native allocations (hits vramPool)!
+    CHECK(ICD(vkAllocateMemory)(x.device, &mai, nullptr, &m2) == VK_SUCCESS);
+    CHECK(nativeAllocs[0] == 2);
+    CHECK(x.dev.vramPool.empty());
+
+    ICD(vkFreeMemory)(x.device, m2, nullptr);
+    cf_flush_deferred_destroys(&x.dev, true);
+    cf_trim_vram_pool(&x.dev, 0);
+    CHECK(nativeFrees[0] == 2);
+}
 }
 
 int main() {
@@ -683,6 +816,8 @@ int main() {
     renderPassSecondaryCompanion();
     mipgenUploadMirror();
     eventHostStatus();
+    sfrScissorCulling();
+    vramPoolRecycle();
     printf("Queue synchronization: %d failed checks\n", failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

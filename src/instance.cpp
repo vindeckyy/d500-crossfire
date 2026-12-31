@@ -131,7 +131,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateInstance(
         struct Cand {
             VkPhysicalDevice pd;
             VkPhysicalDeviceProperties props;
+            uint32_t pciDomain;
             uint32_t pciBus;
+            uint32_t pciDevice;
+            uint32_t pciFunc;
             bool isDisplay;
         };
         std::vector<Cand> cands;
@@ -143,7 +146,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateInstance(
             if (inst->radv.vkGetPhysicalDeviceProperties2) {
                 inst->radv.vkGetPhysicalDeviceProperties2(pd, &p2);
                 c.props = p2.properties;
+                c.pciDomain = pci.pciDomain;
                 c.pciBus = pci.pciBus;
+                c.pciDevice = pci.pciDevice;
+                c.pciFunc = pci.pciFunction;
             } else if (inst->radv.vkGetPhysicalDeviceProperties) {
                 inst->radv.vkGetPhysicalDeviceProperties(pd, &c.props);
             }
@@ -165,16 +171,25 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateInstance(
         cpd->inst = inst;
         cpd->real[0] = cands[0].pd;
         cpd->props[0] = cands[0].props;
+        cpd->pciDomain[0] = cands[0].pciDomain;
         cpd->pciBus[0] = cands[0].pciBus;
+        cpd->pciDevice[0] = cands[0].pciDevice;
+        cpd->pciFunc[0] = cands[0].pciFunc;
         if (cands.size() >= 2) {
             cpd->real[1] = cands[1].pd;
             cpd->props[1] = cands[1].props;
+            cpd->pciDomain[1] = cands[1].pciDomain;
             cpd->pciBus[1] = cands[1].pciBus;
+            cpd->pciDevice[1] = cands[1].pciDevice;
+            cpd->pciFunc[1] = cands[1].pciFunc;
             cpd->hasPeer = true;
         } else {
             cpd->real[1] = cands[0].pd;
             cpd->props[1] = cands[0].props;
+            cpd->pciDomain[1] = cands[0].pciDomain;
             cpd->pciBus[1] = cands[0].pciBus;
+            cpd->pciDevice[1] = cands[0].pciDevice;
+            cpd->pciFunc[1] = cands[0].pciFunc;
             cpd->hasPeer = false;
         }
         inst->radv.vkGetPhysicalDeviceMemoryProperties(cpd->real[0], &cpd->memProps[0]);
@@ -400,6 +415,10 @@ static void stop_queue_peer_worker(CfQueue* q) {
 
 static void destroy_native_devices(CfDevice* dev, const VkAllocationCallbacks* pAllocator) {
     for (auto* q : dev->queues) stop_queue_peer_worker(q);
+    if (dev->sdma) {
+        cf_sdma_destroy(dev->sdma);
+        dev->sdma = nullptr;
+    }
     for (int g = 0; g < 2; ++g) {
         if (dev->hazardFence[g]) dev->radv[g].vkDestroyFence(dev->real[g], dev->hazardFence[g], nullptr);
         if (dev->hazardSem[g]) dev->radv[g].vkDestroySemaphore(dev->real[g], dev->hazardSem[g], nullptr);
@@ -438,6 +457,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDevice(
     }
     const char* internalExts[] = {
         VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
         VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
         VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
         VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
@@ -467,6 +488,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDevice(
         // frame time - i.e. measuring the thing perturbed the thing measured.
         dev->trackHazards = cfg.hazard_sync;
         dev->singleGpuRecord = cfg.single_gpu_record;
+        dev->sfrScissorCull = cfg.sfr_scissor_cull;
     }
 
     for (int g = 0; g < 2; ++g) {
@@ -511,6 +533,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDevice(
         r = dev->radv[g].vkCreateFence(dev->real[g], &fci, nullptr, &dev->hazardFence[g]);
         if (r != VK_SUCCESS) return fail(r);
     }
+
+    // Initialize dedicated dual-GPU hardware async SDMA engine (GFX6 si_dma) when supported
+    dev->sdma = cf_sdma_create(dev);
 
     // Start persistent peer PSO compilation worker thread in dual-GPU modes
     if (dev->hasPeer && dev->mode != CfMode::SINGLE) {
@@ -580,6 +605,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDevice(VkDevice device, const VkAllocatio
     if (cf_drain_all_queues_and_deferred(dev) != VK_SUCCESS)
         cf_flush_deferred_destroys(dev, true);
     cf_trim_userptr_pool(dev, 0);
+    cf_trim_vram_pool(dev, 0);
     cf_destroy_defer_fences(dev);
     destroy_native_devices(dev, pAllocator);
 }

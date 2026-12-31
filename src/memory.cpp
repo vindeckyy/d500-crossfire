@@ -84,6 +84,8 @@ static size_t align_page(VkDeviceSize sz) {
 static constexpr size_t kMinUserptrPoolBucket = 16ull * 1024ull;
 static constexpr size_t kMaxUserptrEntryBytes = 64ull * 1024ull * 1024ull;
 static constexpr size_t kMaxUserptrPoolBytes  = 384ull * 1024ull * 1024ull;
+static constexpr size_t kMaxVramEntryBytes    = 32ull * 1024ull * 1024ull;
+static constexpr size_t kMaxVramPoolBytes     = 192ull * 1024ull * 1024ull;
 
 static size_t round_userptr_pool_size(size_t alignedSz) {
     if (alignedSz <= kMinUserptrPoolBucket) return kMinUserptrPoolBucket;
@@ -133,6 +135,32 @@ void cf_trim_userptr_pool(CfDevice* dev, size_t targetMaxBytes) {
     }
     for (auto& e : evicted) {
         destroy_userptr_pool_entry(dev, e);
+    }
+}
+
+static void destroy_vram_pool_entry(CfDevice* dev, CfDevice::VramPoolEntry& e) {
+    for (int g = 0; g < 2; ++g) {
+        if (e.real[g]) {
+            dev->radv[g].vkFreeMemory(dev->real[g], e.real[g], nullptr);
+            e.real[g] = VK_NULL_HANDLE;
+        }
+    }
+}
+
+void cf_trim_vram_pool(CfDevice* dev, size_t targetMaxBytes) {
+    if (!dev) return;
+    std::vector<CfDevice::VramPoolEntry> evicted;
+    {
+        std::lock_guard<std::mutex> lk(dev->vramPoolMutex);
+        while (dev->vramPoolBytes > targetMaxBytes && !dev->vramPool.empty()) {
+            auto e = dev->vramPool.front();
+            dev->vramPool.pop_front();
+            dev->vramPoolBytes = (dev->vramPoolBytes >= e.allocSize) ? (dev->vramPoolBytes - e.allocSize) : 0;
+            evicted.push_back(e);
+        }
+    }
+    for (auto& e : evicted) {
+        destroy_vram_pool_entry(dev, e);
     }
 }
 
@@ -190,7 +218,6 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
                 }
             }
             if (found) {
-                std::memset(hit.hostPtr, 0, hit.hostSize);
                 mem->real[0] = hit.real[0];
                 mem->real[1] = hit.real[1];
                 mem->realMemTypeIndex[0] = hit.realMemTypeIndex[0];
@@ -274,12 +301,19 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
                         std::lock_guard<std::mutex> dl(dev->deferMutex);
                         hasDeferred = (dev->totalDeferredBytes > 0 || !dev->pendingDeferFns.empty() || !dev->activeDeferBatches.empty());
                     }
-                    std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
-                    if (dev->userptrPoolBytes > 0) hasDeferred = true;
+                    {
+                        std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
+                        if (dev->userptrPoolBytes > 0) hasDeferred = true;
+                    }
+                    {
+                        std::lock_guard<std::mutex> vlk(dev->vramPoolMutex);
+                        if (dev->vramPoolBytes > 0) hasDeferred = true;
+                    }
                 }
                 if (hasDeferred) {
                     cf_drain_all_queues_and_deferred(dev);
                     cf_trim_userptr_pool(dev, 0);
+                    cf_trim_vram_pool(dev, 0);
                     continue;
                 }
                 break;
@@ -309,12 +343,57 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
         }
     }
 
+    // Fast O(1) 0-syscall reuse for plain non-dedicated DEVICE_LOCAL VRAM slabs!
+    const bool eligibleVramPool = (!mem->isHostVisible && dev->hasPeer && dev->mode != CfMode::SINGLE &&
+                                   !pAllocator && pAllocateInfo->pNext == nullptr);
+    size_t vramPoolRoundedSz = 0;
+    if (eligibleVramPool) {
+        size_t rawVramAligned = align_page(std::max<VkDeviceSize>(pAllocateInfo->allocationSize, 4096));
+        if (rawVramAligned <= kMaxVramEntryBytes) {
+            vramPoolRoundedSz = round_userptr_pool_size(rawVramAligned);
+            CfDevice::VramPoolEntry hit{};
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> vlk(dev->vramPoolMutex);
+                for (size_t i = dev->vramPool.size(); i > 0; --i) {
+                    const auto& cand = dev->vramPool[i - 1];
+                    if (cand.allocSize == vramPoolRoundedSz &&
+                        cand.appMemTypeIndex == pAllocateInfo->memoryTypeIndex) {
+                        hit = cand;
+                        dev->vramPool.erase(dev->vramPool.begin() + (ptrdiff_t)(i - 1));
+                        dev->vramPoolBytes = (dev->vramPoolBytes >= hit.allocSize)
+                            ? (dev->vramPoolBytes - hit.allocSize) : 0;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (found) {
+                mem->real[0] = hit.real[0];
+                mem->real[1] = hit.real[1];
+                mem->realMemTypeIndex[0] = hit.realMemTypeIndex[0];
+                mem->realMemTypeIndex[1] = hit.realMemTypeIndex[1];
+                mem->hostAllocSize = hit.allocSize;
+                *pMemory = reinterpret_cast<VkDeviceMemory>(mem);
+                return VK_SUCCESS;
+            }
+        }
+    }
+
     // Standard path: DEVICE_LOCAL independent dual-VRAM allocation, OR shadow-synced fallback for HOST_VISIBLE!
     // If deferred frees are holding VRAM and a 3 GiB D500 reports OOM, drain deferred queue once and retry!
     for (int attempt = 0; attempt < 2; ++attempt) {
         VkResult failRes = VK_SUCCESS;
         for (int g = 0; g < 2; ++g) {
-            const VkMemoryAllocateInfo* unwrapped = cf_unwrap_VkMemoryAllocateInfo(arena, pAllocateInfo, g);
+            VkMemoryAllocateInfo vramMai;
+            const VkMemoryAllocateInfo* unwrapped = nullptr;
+            if (vramPoolRoundedSz > 0) {
+                vramMai = *pAllocateInfo;
+                vramMai.allocationSize = vramPoolRoundedSz;
+                unwrapped = &vramMai;
+            } else {
+                unwrapped = cf_unwrap_VkMemoryAllocateInfo(arena, pAllocateInfo, g);
+            }
             VkResult r = dev->radv[g].vkAllocateMemory(dev->real[g], unwrapped, pAllocator, &mem->real[g]);
             if (r != VK_SUCCESS) {
                 if (g == 1 && mem->real[0]) {
@@ -326,19 +405,30 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
             }
             mem->realMemTypeIndex[g] = unwrapped->memoryTypeIndex;
         }
-        if (failRes == VK_SUCCESS) break;
+        if (failRes == VK_SUCCESS) {
+            if (vramPoolRoundedSz > 0) mem->hostAllocSize = vramPoolRoundedSz;
+            break;
+        }
         bool hasDeferred = false;
         if (attempt == 0 && (failRes == VK_ERROR_OUT_OF_DEVICE_MEMORY || failRes == VK_ERROR_OUT_OF_HOST_MEMORY)) {
             {
                 std::lock_guard<std::mutex> dl(dev->deferMutex);
                 hasDeferred = (dev->totalDeferredBytes > 0 || !dev->pendingDeferFns.empty() || !dev->activeDeferBatches.empty());
             }
-            std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
-            if (dev->userptrPoolBytes > 0) hasDeferred = true;
+            {
+                std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
+                if (dev->userptrPoolBytes > 0) hasDeferred = true;
+            }
+            {
+                std::lock_guard<std::mutex> vlk(dev->vramPoolMutex);
+                if (dev->vramPoolBytes > 0) hasDeferred = true;
+            }
         }
         if (hasDeferred) {
+            vramPoolRoundedSz = 0; // On OOM retry, allocate exact requested size without pool rounding
             cf_drain_all_queues_and_deferred(dev);
             cf_trim_userptr_pool(dev, 0);
+            cf_trim_vram_pool(dev, 0);
             continue;
         }
         delete mem;
@@ -674,6 +764,43 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
                     destroy_userptr_pool_entry(dev, old);
                 }
                 if (!mem->hostAllocPtr) {
+                    delete mem;
+                    return;
+                }
+            }
+            // Recycle plain fence-retired DEVICE_LOCAL VRAM slabs in vramPool!
+            if (!mem->isHostVisible && !mem->isUserptrShared && !mem->hostAllocPtr &&
+                mem->hostAllocSize > 0 && mem->hostAllocSize <= kMaxVramEntryBytes &&
+                mem->real[0] && mem->real[1] && !dev->lost.load()) {
+                std::vector<CfDevice::VramPoolEntry> evicted;
+                bool pooled = false;
+                {
+                    std::lock_guard<std::mutex> vlk(dev->vramPoolMutex);
+                    while (dev->vramPoolBytes + mem->hostAllocSize > kMaxVramPoolBytes &&
+                           !dev->vramPool.empty()) {
+                        auto old = dev->vramPool.front();
+                        dev->vramPool.pop_front();
+                        dev->vramPoolBytes = (dev->vramPoolBytes >= old.allocSize)
+                            ? (dev->vramPoolBytes - old.allocSize) : 0;
+                        evicted.push_back(old);
+                    }
+                    if (dev->vramPoolBytes + mem->hostAllocSize <= kMaxVramPoolBytes) {
+                        CfDevice::VramPoolEntry ve{};
+                        ve.real[0] = mem->real[0];
+                        ve.real[1] = mem->real[1];
+                        ve.allocSize = mem->hostAllocSize;
+                        ve.appMemTypeIndex = mem->appMemTypeIndex;
+                        ve.realMemTypeIndex[0] = mem->realMemTypeIndex[0];
+                        ve.realMemTypeIndex[1] = mem->realMemTypeIndex[1];
+                        dev->vramPool.push_back(ve);
+                        dev->vramPoolBytes += mem->hostAllocSize;
+                        mem->real[0] = VK_NULL_HANDLE;
+                        mem->real[1] = VK_NULL_HANDLE;
+                        pooled = true;
+                    }
+                }
+                for (auto& old : evicted) destroy_vram_pool_entry(dev, old);
+                if (pooled) {
                     delete mem;
                     return;
                 }

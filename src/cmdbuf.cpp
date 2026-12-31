@@ -370,6 +370,16 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeCommandBuffers(
     if (!r1.empty()) dev->radv[1].vkFreeCommandBuffers(dev->real[1], cp->real[1], (uint32_t)r1.size(), r1.data());
 }
 
+static inline void invalidate_cb_draw_state_cache(CfCommandBuffer* cb) {
+    cb->lastGfxPipeline = VK_NULL_HANDLE;
+    cb->lastGfxLayout = VK_NULL_HANDLE;
+    cb->lastGfxDescSet0 = VK_NULL_HANDLE;
+    cb->hasLastViewport0 = false;
+    cb->boundPipeCanCullSfr = false;
+    cb->sfrScissorEmptyMask = 0;
+    cb->sfrScissorDirtyEmptyMask = 0;
+}
+
 static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->recording = false;
     cb->oneTimeSubmit = false;
@@ -398,6 +408,9 @@ static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->touchesSwapchain = false;
     cb->swapchainImageIndex = -1;
     cb->targetSwapchain = nullptr;
+    cb->lastDescPool = nullptr;
+    cb->xfbActive = false;
+    invalidate_cb_draw_state_cache(cb);
     cb->secondaries.clear();
     if (!cb->usedDescPools.empty()) cb->usedDescPools.clear();
     if (!cb->writtenQueries.empty()) cb->writtenQueries.clear();
@@ -673,6 +686,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass(
     }
 
     cb->currentPassSfrEligible = (cb->dev->mode == CfMode::SFR && cb->currentPassIsSwapchain && cb->currentPassExtent.height >= 4);
+    invalidate_cb_draw_state_cache(cb);
     maybe_begin_sfr_timestamps(cb);
 
     int gStart, gEnd;
@@ -775,6 +789,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass2(
         }
     }
     cb->currentPassSfrEligible = (cb->dev->mode == CfMode::SFR && cb->currentPassIsSwapchain && cb->currentPassExtent.height >= 4);
+    invalidate_cb_draw_state_cache(cb);
     maybe_begin_sfr_timestamps(cb);
 
     int gStart, gEnd;
@@ -804,6 +819,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderPass(VkCommandBuffer commandBuffer) 
     cb->inRenderPass = false;
     cb->currentPassIsSwapchain = false;
     cb->currentPassSfrEligible = false;
+    cb->sfrScissorEmptyMask = 0;
+    cb->sfrScissorDirtyEmptyMask = 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderPass2(
@@ -817,6 +834,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderPass2(
     cb->inRenderPass = false;
     cb->currentPassIsSwapchain = false;
     cb->currentPassSfrEligible = false;
+    cb->sfrScissorEmptyMask = 0;
+    cb->sfrScissorDirtyEmptyMask = 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderPass2KHR(
@@ -826,6 +845,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderPass2KHR(
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents contents) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    cb->sfrScissorEmptyMask = 0;
+    cb->sfrScissorDirtyEmptyMask = 0;
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     for (int g = gStart; g < gEnd; ++g) cb->dev->radv[g].vkCmdNextSubpass(cb->real[g], contents);
@@ -834,6 +855,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdNextSubpass(VkCommandBuffer commandBuffer, Vk
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdNextSubpass2(
     VkCommandBuffer commandBuffer, const VkSubpassBeginInfo* pSubpassBeginInfo, const VkSubpassEndInfo* pSubpassEndInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    cb->sfrScissorEmptyMask = 0;
+    cb->sfrScissorDirtyEmptyMask = 0;
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     for (int g = gStart; g < gEnd; ++g) cb->dev->radv[g].vkCmdNextSubpass2(cb->real[g], pSubpassBeginInfo, pSubpassEndInfo);
@@ -892,6 +915,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRendering(
             cf_ensure_peer_image_initialized(cb, siv->image, pRenderingInfo->pStencilAttachment->imageLayout);
     }
     cb->currentPassSfrEligible = (cb->dev->mode == CfMode::SFR && cb->currentPassIsSwapchain && cb->currentPassExtent.height >= 4);
+    invalidate_cb_draw_state_cache(cb);
     maybe_begin_sfr_timestamps(cb);
 
     int gStart, gEnd;
@@ -920,6 +944,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     cb->inRenderPass = false;
     cb->currentPassIsSwapchain = false;
     cb->currentPassSfrEligible = false;
+    cb->sfrScissorEmptyMask = 0;
+    cb->sfrScissorDirtyEmptyMask = 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderingKHR(VkCommandBuffer commandBuffer) {
@@ -927,28 +953,76 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderingKHR(VkCommandBuffer commandBuffer
 }
 
 // =============================================================================
-// SFR Scissor & Pipeline Bind Hooks (Zero-Arena Fast Path!)
+// SFR Scissor, Viewport, Pipeline & Vertex/Index/PushConstant Fast Paths!
 // =============================================================================
+
+static inline void flush_sfr_dirty_empty_scissors(CfCommandBuffer* cb) {
+    uint8_t dirty = cb->sfrScissorDirtyEmptyMask;
+    if (!dirty) return;
+    for (int g = 0; g < 2; ++g) {
+        if (dirty & (1u << g)) {
+            VkRect2D emptyRect{{0, cb->sfrDirtyBandY[g]}, {0, 0}};
+            cb->dev->radv[g].vkCmdSetScissor(cb->real[g], 0, 1, &emptyRect);
+        }
+    }
+    cb->sfrScissorDirtyEmptyMask = 0;
+}
+
+static inline uint8_t get_sfr_draw_skip_mask(CfCommandBuffer* cb) {
+    if (!cb->currentPassSfrEligible) return 0;
+    if (cb->boundPipeCanCullSfr && cb->dev->sfrScissorCull && !cb->openQueryGpusMask && !cb->xfbActive) {
+        return cb->sfrScissorEmptyMask;
+    }
+    if (cb->sfrScissorDirtyEmptyMask) flush_sfr_dirty_empty_scissors(cb);
+    return 0;
+}
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetScissor(
     VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
-
-    if (!cb->currentPassSfrEligible || scissorCount == 0) {
-        for (int g = gStart; g < gEnd; ++g)
-            cb->dev->radv[g].vkCmdSetScissor(cb->real[g], firstScissor, scissorCount, pScissors);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (scissorCount > 0)
+            cb->dev->radv[ag].vkCmdSetScissor(cb->real[ag], firstScissor, scissorCount, pScissors);
         return;
     }
 
+    if (!cb->currentPassSfrEligible || scissorCount == 0) {
+        if (scissorCount > 0) {
+            cb->dev->radv[0].vkCmdSetScissor(cb->real[0], firstScissor, scissorCount, pScissors);
+            cb->dev->radv[1].vkCmdSetScissor(cb->real[1], firstScissor, scissorCount, pScissors);
+        }
+        return;
+    }
+
+    const uint32_t H = cb->currentPassExtent.height;
+    const uint32_t splitY = get_sfr_split_y(cb);
+    if (firstScissor == 0 && scissorCount == 1 && cb->dev->sfrScissorCull) {
+        const VkRect2D& r = pScissors[0];
+        uint8_t emptyMask = 0;
+        for (int g = 0; g < 2; ++g) {
+            VkRect2D c = clamp_rect_for_sfr(r, H, splitY, g);
+            if (c.extent.height == 0 || c.extent.width == 0) {
+                emptyMask |= (uint8_t)(1u << g);
+                cb->sfrScissorDirtyEmptyMask |= (uint8_t)(1u << g);
+                cb->sfrDirtyBandY[g] = c.offset.y;
+            } else {
+                cb->sfrScissorDirtyEmptyMask &= (uint8_t)~(1u << g);
+                cb->dev->radv[g].vkCmdSetScissor(cb->real[g], 0, 1, &c);
+            }
+        }
+        cb->sfrScissorEmptyMask = emptyMask;
+        return;
+    }
+
+    cb->sfrScissorEmptyMask = 0;
+    cb->sfrScissorDirtyEmptyMask = 0;
     VkRect2D stackClamped[8];
     CfArena arena;
     VkRect2D* clamped = (scissorCount <= 8) ? stackClamped : arena.alloc<VkRect2D>(scissorCount);
-    uint32_t splitY = get_sfr_split_y(cb);
-    for (int g = gStart; g < gEnd; ++g) {
+    for (int g = 0; g < 2; ++g) {
         for (uint32_t i = 0; i < scissorCount; ++i)
-            clamped[i] = clamp_rect_for_sfr(pScissors[i], cb->currentPassExtent.height, splitY, g);
+            clamped[i] = clamp_rect_for_sfr(pScissors[i], H, splitY, g);
         cb->dev->radv[g].vkCmdSetScissor(cb->real[g], firstScissor, scissorCount, clamped);
     }
 }
@@ -956,12 +1030,17 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetScissor(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetScissorWithCount(
     VkCommandBuffer commandBuffer, uint32_t scissorCount, const VkRect2D* pScissors) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
+    cb->sfrScissorEmptyMask = 0;
+    cb->sfrScissorDirtyEmptyMask = 0;
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdSetScissorWithCount(cb->real[ag], scissorCount, pScissors);
+        return;
+    }
 
     if (!cb->currentPassSfrEligible || scissorCount == 0) {
-        for (int g = gStart; g < gEnd; ++g)
-            cb->dev->radv[g].vkCmdSetScissorWithCount(cb->real[g], scissorCount, pScissors);
+        cb->dev->radv[0].vkCmdSetScissorWithCount(cb->real[0], scissorCount, pScissors);
+        cb->dev->radv[1].vkCmdSetScissorWithCount(cb->real[1], scissorCount, pScissors);
         return;
     }
 
@@ -969,7 +1048,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetScissorWithCount(
     CfArena arena;
     VkRect2D* clamped = (scissorCount <= 8) ? stackClamped : arena.alloc<VkRect2D>(scissorCount);
     uint32_t splitY = get_sfr_split_y(cb);
-    for (int g = gStart; g < gEnd; ++g) {
+    for (int g = 0; g < 2; ++g) {
         for (uint32_t i = 0; i < scissorCount; ++i)
             clamped[i] = clamp_rect_for_sfr(pScissors[i], cb->currentPassExtent.height, splitY, g);
         cb->dev->radv[g].vkCmdSetScissorWithCount(cb->real[g], scissorCount, clamped);
@@ -981,17 +1060,142 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetScissorWithCountEXT(
     cf_vkCmdSetScissorWithCount(commandBuffer, scissorCount, pScissors);
 }
 
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetViewport(
+    VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport* pViewports) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (firstViewport == 0 && viewportCount == 1 && pViewports) {
+        if (cb->hasLastViewport0 && std::memcmp(&cb->lastViewport0, pViewports, sizeof(VkViewport)) == 0)
+            return;
+        cb->lastViewport0 = pViewports[0];
+        cb->hasLastViewport0 = true;
+    } else if (firstViewport == 0) {
+        cb->hasLastViewport0 = false;
+    }
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdSetViewport(cb->real[ag], firstViewport, viewportCount, pViewports);
+        return;
+    }
+    cb->dev->radv[0].vkCmdSetViewport(cb->real[0], firstViewport, viewportCount, pViewports);
+    cb->dev->radv[1].vkCmdSetViewport(cb->real[1], firstViewport, viewportCount, pViewports);
+}
+
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindPipeline(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     auto* cp = reinterpret_cast<CfPipeline*>(pipeline);
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
-    for (int g = gStart; g < gEnd; ++g) {
-        cb->dev->radv[g].vkCmdBindPipeline(cb->real[g], pipelineBindPoint, cp ? cp->real[g] : VK_NULL_HANDLE);
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        if (pipeline == cb->lastGfxPipeline && !(cp && cp->forcedDynamicScissor))
+            return;
+        cb->lastGfxPipeline = pipeline;
+        cb->boundPipeCanCullSfr = cp && cp->canCullEmptySfrScissor;
+    }
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdBindPipeline(cb->real[ag], pipelineBindPoint, cp ? cp->real[ag] : VK_NULL_HANDLE);
+    } else {
+        cb->dev->radv[0].vkCmdBindPipeline(cb->real[0], pipelineBindPoint, cp ? cp->real[0] : VK_NULL_HANDLE);
+        cb->dev->radv[1].vkCmdBindPipeline(cb->real[1], pipelineBindPoint, cp ? cp->real[1] : VK_NULL_HANDLE);
     }
     if (cp && cp->forcedDynamicScissor && !cp->staticScissors.empty()) {
         cf_vkCmdSetScissor(commandBuffer, 0, (uint32_t)cp->staticScissors.size(), cp->staticScissors.data());
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindVertexBuffers(
+    VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+    const VkBuffer* pBuffers, const VkDeviceSize* pOffsets) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    const int ag = cb->activeRecordGpu;
+    if (bindingCount == 1) {
+        if (ag >= 0) {
+            VkBuffer b = cf_unwrap_handle(pBuffers[0], ag);
+            cb->dev->radv[ag].vkCmdBindVertexBuffers(cb->real[ag], firstBinding, 1, &b, pOffsets);
+            return;
+        }
+        VkBuffer b0 = cf_unwrap_handle(pBuffers[0], 0);
+        VkBuffer b1 = cf_unwrap_handle(pBuffers[0], 1);
+        cb->dev->radv[0].vkCmdBindVertexBuffers(cb->real[0], firstBinding, 1, &b0, pOffsets);
+        cb->dev->radv[1].vkCmdBindVertexBuffers(cb->real[1], firstBinding, 1, &b1, pOffsets);
+        return;
+    }
+    if (bindingCount <= 16) {
+        VkBuffer stackBufs[16];
+        if (ag >= 0) {
+            for (uint32_t i = 0; i < bindingCount; ++i) stackBufs[i] = cf_unwrap_handle(pBuffers[i], ag);
+            cb->dev->radv[ag].vkCmdBindVertexBuffers(cb->real[ag], firstBinding, bindingCount, stackBufs, pOffsets);
+            return;
+        }
+        for (int g = 0; g < 2; ++g) {
+            for (uint32_t i = 0; i < bindingCount; ++i) stackBufs[i] = cf_unwrap_handle(pBuffers[i], g);
+            cb->dev->radv[g].vkCmdBindVertexBuffers(cb->real[g], firstBinding, bindingCount, stackBufs, pOffsets);
+        }
+        return;
+    }
+    CfArena arena;
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
+        const auto* bufs = cf_unwrap_handle_array(arena, pBuffers, bindingCount, g);
+        cb->dev->radv[g].vkCmdBindVertexBuffers(cb->real[g], firstBinding, bindingCount, bufs, pOffsets);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindIndexBuffer(
+    VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdBindIndexBuffer(cb->real[ag], cf_unwrap_handle(buffer, ag), offset, indexType);
+        return;
+    }
+    cb->dev->radv[0].vkCmdBindIndexBuffer(cb->real[0], cf_unwrap_handle(buffer, 0), offset, indexType);
+    cb->dev->radv[1].vkCmdBindIndexBuffer(cb->real[1], cf_unwrap_handle(buffer, 1), offset, indexType);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushConstants(
+    VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags,
+    uint32_t offset, uint32_t size, const void* pValues) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (layout != cb->lastGfxLayout) cb->lastGfxDescSet0 = VK_NULL_HANDLE;
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdPushConstants(cb->real[ag], cf_unwrap_handle(layout, ag), stageFlags, offset, size, pValues);
+        return;
+    }
+    cb->dev->radv[0].vkCmdPushConstants(cb->real[0], cf_unwrap_handle(layout, 0), stageFlags, offset, size, pValues);
+    cb->dev->radv[1].vkCmdPushConstants(cb->real[1], cf_unwrap_handle(layout, 1), stageFlags, offset, size, pValues);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginTransformFeedbackEXT(
+    VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer, uint32_t counterBufferCount,
+    const VkBuffer* pCounterBuffers, const VkDeviceSize* pCounterBufferOffsets) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    cb->xfbActive = true;
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    CfArena arena;
+    for (int g = gStart; g < gEnd; ++g) {
+        if (!cb->dev->radv[g].vkCmdBeginTransformFeedbackEXT) continue;
+        const VkBuffer* bufs = (pCounterBuffers && counterBufferCount > 0)
+            ? cf_unwrap_handle_array(arena, pCounterBuffers, counterBufferCount, g) : nullptr;
+        cb->dev->radv[g].vkCmdBeginTransformFeedbackEXT(cb->real[g], firstCounterBuffer, counterBufferCount, bufs, pCounterBufferOffsets);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndTransformFeedbackEXT(
+    VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer, uint32_t counterBufferCount,
+    const VkBuffer* pCounterBuffers, const VkDeviceSize* pCounterBufferOffsets) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    cb->xfbActive = false;
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    CfArena arena;
+    for (int g = gStart; g < gEnd; ++g) {
+        if (!cb->dev->radv[g].vkCmdEndTransformFeedbackEXT) continue;
+        const VkBuffer* bufs = (pCounterBuffers && counterBufferCount > 0)
+            ? cf_unwrap_handle_array(arena, pCounterBuffers, counterBufferCount, g) : nullptr;
+        cb->dev->radv[g].vkCmdEndTransformFeedbackEXT(cb->real[g], firstCounterBuffer, counterBufferCount, bufs, pCounterBufferOffsets);
     }
 }
 
@@ -1004,10 +1208,27 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
     uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets,
     uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        if (firstSet == 0 && descriptorSetCount == 1 && dynamicOffsetCount == 0 &&
+            layout == cb->lastGfxLayout && pDescriptorSets[0] == cb->lastGfxDescSet0) {
+            return;
+        }
+        if (firstSet == 0 && descriptorSetCount == 1 && dynamicOffsetCount == 0) {
+            cb->lastGfxLayout = layout;
+            cb->lastGfxDescSet0 = pDescriptorSets[0];
+        } else if (firstSet == 0 || layout != cb->lastGfxLayout) {
+            cb->lastGfxLayout = layout;
+            cb->lastGfxDescSet0 = VK_NULL_HANDLE;
+        }
+    }
+
     if (cb->dev->mode != CfMode::SINGLE && cb->dev->hasPeer) {
         for (uint32_t i = 0; i < descriptorSetCount; ++i) {
             auto* ds = reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]);
-            if (ds && ds->pool) record_unique_ptr(cb->usedDescPools, ds->pool);
+            if (ds && ds->pool && ds->pool != cb->lastDescPool) {
+                cb->lastDescPool = ds->pool;
+                record_unique_ptr(cb->usedDescPools, ds->pool);
+            }
         }
     }
     if (cb->dev->trackHazards) {
@@ -1022,11 +1243,37 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
         }
     }
 
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
+    const int ag = cb->activeRecordGpu;
+    if (descriptorSetCount == 1) {
+        if (ag >= 0) {
+            VkDescriptorSet s = cf_unwrap_handle(pDescriptorSets[0], ag);
+            cb->dev->radv[ag].vkCmdBindDescriptorSets(
+                cb->real[ag], pipelineBindPoint, cf_unwrap_handle(layout, ag),
+                firstSet, 1, &s, dynamicOffsetCount, pDynamicOffsets);
+            return;
+        }
+        VkDescriptorSet s0 = cf_unwrap_handle(pDescriptorSets[0], 0);
+        VkDescriptorSet s1 = cf_unwrap_handle(pDescriptorSets[0], 1);
+        cb->dev->radv[0].vkCmdBindDescriptorSets(
+            cb->real[0], pipelineBindPoint, cf_unwrap_handle(layout, 0),
+            firstSet, 1, &s0, dynamicOffsetCount, pDynamicOffsets);
+        cb->dev->radv[1].vkCmdBindDescriptorSets(
+            cb->real[1], pipelineBindPoint, cf_unwrap_handle(layout, 1),
+            firstSet, 1, &s1, dynamicOffsetCount, pDynamicOffsets);
+        return;
+    }
+
     if (descriptorSetCount <= 8) {
         VkDescriptorSet stackSets[8];
-        for (int g = gStart; g < gEnd; ++g) {
+        if (ag >= 0) {
+            for (uint32_t i = 0; i < descriptorSetCount; ++i)
+                stackSets[i] = cf_unwrap_handle(pDescriptorSets[i], ag);
+            cb->dev->radv[ag].vkCmdBindDescriptorSets(
+                cb->real[ag], pipelineBindPoint, cf_unwrap_handle(layout, ag),
+                firstSet, descriptorSetCount, stackSets, dynamicOffsetCount, pDynamicOffsets);
+            return;
+        }
+        for (int g = 0; g < 2; ++g) {
             for (uint32_t i = 0; i < descriptorSetCount; ++i)
                 stackSets[i] = cf_unwrap_handle(pDescriptorSets[i], g);
             cb->dev->radv[g].vkCmdBindDescriptorSets(
@@ -1036,6 +1283,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
         return;
     }
 
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
     for (int g = gStart; g < gEnd; ++g) {
         const auto* sets = cf_unwrap_handle_array(arena, pDescriptorSets, descriptorSetCount, g);
@@ -1048,10 +1297,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets2(
     VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo* pInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    cb->lastGfxDescSet0 = VK_NULL_HANDLE;
     if (cb->dev->mode != CfMode::SINGLE && cb->dev->hasPeer && pInfo->pDescriptorSets) {
         for (uint32_t i = 0; i < pInfo->descriptorSetCount; ++i) {
             auto* ds = reinterpret_cast<CfDescriptorSet*>(pInfo->pDescriptorSets[i]);
-            if (ds && ds->pool) record_unique_ptr(cb->usedDescPools, ds->pool);
+            if (ds && ds->pool && ds->pool != cb->lastDescPool) {
+                cb->lastDescPool = ds->pool;
+                record_unique_ptr(cb->usedDescPools, ds->pool);
+            }
         }
     }
     int gStart, gEnd;
@@ -1072,6 +1325,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSet(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
     uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (set == 0 || layout != cb->lastGfxLayout) cb->lastGfxDescSet0 = VK_NULL_HANDLE;
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
@@ -1088,6 +1342,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetKHR(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
     uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (set == 0 || layout != cb->lastGfxLayout) cb->lastGfxDescSet0 = VK_NULL_HANDLE;
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
@@ -1104,6 +1359,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetWithTemplate(
     VkCommandBuffer commandBuffer, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
     VkPipelineLayout layout, uint32_t set, const void* pData) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (set == 0 || layout != cb->lastGfxLayout) cb->lastGfxDescSet0 = VK_NULL_HANDLE;
     auto* tpl = reinterpret_cast<CfDescriptorUpdateTemplate*>(descriptorUpdateTemplate);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -1120,6 +1376,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetWithTemplateKHR(
     VkCommandBuffer commandBuffer, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
     VkPipelineLayout layout, uint32_t set, const void* pData) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (set == 0 || layout != cb->lastGfxLayout) cb->lastGfxDescSet0 = VK_NULL_HANDLE;
     auto* tpl = reinterpret_cast<CfDescriptorUpdateTemplate*>(descriptorUpdateTemplate);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -1133,7 +1390,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetWithTemplateKHR(
 }
 
 // =============================================================================
-// Draw & Dispatch Hooks (Single-GPU AFR Fast Path!)
+// Draw & Dispatch Hooks (Single-GPU AFR + SFR Empty-Scissor Culling Fast Path!)
 // =============================================================================
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdDraw(
@@ -1141,10 +1398,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDraw(
     uint32_t firstVertex, uint32_t firstInstance) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
-    for (int g = gStart; g < gEnd; ++g)
-        cb->dev->radv[g].vkCmdDraw(cb->real[g], vertexCount, instanceCount, firstVertex, firstInstance);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdDraw(cb->real[ag], vertexCount, instanceCount, firstVertex, firstInstance);
+        return;
+    }
+    const uint8_t skip = get_sfr_draw_skip_mask(cb);
+    if (!(skip & 1u)) cb->dev->radv[0].vkCmdDraw(cb->real[0], vertexCount, instanceCount, firstVertex, firstInstance);
+    if (!(skip & 2u)) cb->dev->radv[1].vkCmdDraw(cb->real[1], vertexCount, instanceCount, firstVertex, firstInstance);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexed(
@@ -1152,30 +1413,42 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexed(
     uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
-    for (int g = gStart; g < gEnd; ++g)
-        cb->dev->radv[g].vkCmdDrawIndexed(cb->real[g], indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdDrawIndexed(cb->real[ag], indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+        return;
+    }
+    const uint8_t skip = get_sfr_draw_skip_mask(cb);
+    if (!(skip & 1u)) cb->dev->radv[0].vkCmdDrawIndexed(cb->real[0], indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+    if (!(skip & 2u)) cb->dev->radv[1].vkCmdDrawIndexed(cb->real[1], indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndirect(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
-    for (int g = gStart; g < gEnd; ++g)
-        cb->dev->radv[g].vkCmdDrawIndirect(cb->real[g], cf_unwrap_handle(buffer, g), offset, drawCount, stride);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdDrawIndirect(cb->real[ag], cf_unwrap_handle(buffer, ag), offset, drawCount, stride);
+        return;
+    }
+    const uint8_t skip = get_sfr_draw_skip_mask(cb);
+    if (!(skip & 1u)) cb->dev->radv[0].vkCmdDrawIndirect(cb->real[0], cf_unwrap_handle(buffer, 0), offset, drawCount, stride);
+    if (!(skip & 2u)) cb->dev->radv[1].vkCmdDrawIndirect(cb->real[1], cf_unwrap_handle(buffer, 1), offset, drawCount, stride);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexedIndirect(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
-    for (int g = gStart; g < gEnd; ++g)
-        cb->dev->radv[g].vkCmdDrawIndexedIndirect(cb->real[g], cf_unwrap_handle(buffer, g), offset, drawCount, stride);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdDrawIndexedIndirect(cb->real[ag], cf_unwrap_handle(buffer, ag), offset, drawCount, stride);
+        return;
+    }
+    const uint8_t skip = get_sfr_draw_skip_mask(cb);
+    if (!(skip & 1u)) cb->dev->radv[0].vkCmdDrawIndexedIndirect(cb->real[0], cf_unwrap_handle(buffer, 0), offset, drawCount, stride);
+    if (!(skip & 2u)) cb->dev->radv[1].vkCmdDrawIndexedIndirect(cb->real[1], cf_unwrap_handle(buffer, 1), offset, drawCount, stride);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndirectCount(
@@ -1183,11 +1456,17 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndirectCount(
     VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
-    for (int g = gStart; g < gEnd; ++g)
-        cb->dev->radv[g].vkCmdDrawIndirectCount(cb->real[g], cf_unwrap_handle(buffer, g), offset,
-            cf_unwrap_handle(countBuffer, g), countBufferOffset, maxDrawCount, stride);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdDrawIndirectCount(cb->real[ag], cf_unwrap_handle(buffer, ag), offset,
+            cf_unwrap_handle(countBuffer, ag), countBufferOffset, maxDrawCount, stride);
+        return;
+    }
+    const uint8_t skip = get_sfr_draw_skip_mask(cb);
+    for (int g = 0; g < 2; ++g)
+        if (!(skip & (1u << g)))
+            cb->dev->radv[g].vkCmdDrawIndirectCount(cb->real[g], cf_unwrap_handle(buffer, g), offset,
+                cf_unwrap_handle(countBuffer, g), countBufferOffset, maxDrawCount, stride);
 }
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndirectCountKHR(
     VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer c, VkDeviceSize co, uint32_t m, uint32_t s) {
@@ -1203,11 +1482,17 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexedIndirectCount(
     VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
-    for (int g = gStart; g < gEnd; ++g)
-        cb->dev->radv[g].vkCmdDrawIndexedIndirectCount(cb->real[g], cf_unwrap_handle(buffer, g), offset,
-            cf_unwrap_handle(countBuffer, g), countBufferOffset, maxDrawCount, stride);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        cb->dev->radv[ag].vkCmdDrawIndexedIndirectCount(cb->real[ag], cf_unwrap_handle(buffer, ag), offset,
+            cf_unwrap_handle(countBuffer, ag), countBufferOffset, maxDrawCount, stride);
+        return;
+    }
+    const uint8_t skip = get_sfr_draw_skip_mask(cb);
+    for (int g = 0; g < 2; ++g)
+        if (!(skip & (1u << g)))
+            cb->dev->radv[g].vkCmdDrawIndexedIndirectCount(cb->real[g], cf_unwrap_handle(buffer, g), offset,
+                cf_unwrap_handle(countBuffer, g), countBufferOffset, maxDrawCount, stride);
 }
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexedIndirectCountKHR(
     VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer c, VkDeviceSize co, uint32_t m, uint32_t s) {
@@ -1223,10 +1508,15 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawMultiEXT(
     uint32_t instanceCount, uint32_t firstInstance, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
-    for (int g = gStart; g < gEnd; ++g)
-        if (cb->dev->radv[g].vkCmdDrawMultiEXT)
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (cb->dev->radv[ag].vkCmdDrawMultiEXT)
+            cb->dev->radv[ag].vkCmdDrawMultiEXT(cb->real[ag], drawCount, pVertexInfo, instanceCount, firstInstance, stride);
+        return;
+    }
+    const uint8_t skip = get_sfr_draw_skip_mask(cb);
+    for (int g = 0; g < 2; ++g)
+        if (!(skip & (1u << g)) && cb->dev->radv[g].vkCmdDrawMultiEXT)
             cb->dev->radv[g].vkCmdDrawMultiEXT(cb->real[g], drawCount, pVertexInfo, instanceCount, firstInstance, stride);
 }
 
@@ -1235,10 +1525,15 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawMultiIndexedEXT(
     uint32_t instanceCount, uint32_t firstInstance, uint32_t stride, const int32_t* pVertexOffset) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    int gStart, gEnd;
-    get_gpu_range(cb, gStart, gEnd);
-    for (int g = gStart; g < gEnd; ++g)
-        if (cb->dev->radv[g].vkCmdDrawMultiIndexedEXT)
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (cb->dev->radv[ag].vkCmdDrawMultiIndexedEXT)
+            cb->dev->radv[ag].vkCmdDrawMultiIndexedEXT(cb->real[ag], drawCount, pIndexInfo, instanceCount, firstInstance, stride, pVertexOffset);
+        return;
+    }
+    const uint8_t skip = get_sfr_draw_skip_mask(cb);
+    for (int g = 0; g < 2; ++g)
+        if (!(skip & (1u << g)) && cb->dev->radv[g].vkCmdDrawMultiIndexedEXT)
             cb->dev->radv[g].vkCmdDrawMultiIndexedEXT(cb->real[g], drawCount, pIndexInfo, instanceCount, firstInstance, stride, pVertexOffset);
 }
 
@@ -1992,6 +2287,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdExecuteCommands(
         const auto* cbs = cf_unwrap_cb_array(arena, pCommandBuffers, commandBufferCount, g);
         cb->dev->radv[g].vkCmdExecuteCommands(cb->real[g], commandBufferCount, cbs);
     }
+    // Secondary command buffers disturb bound primary command buffer state per Vulkan spec!
+    invalidate_cb_draw_state_cache(cb);
 }
 
 // =============================================================================

@@ -2,40 +2,42 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#quick-start)
-[![Vulkan](https://img.shields.io/badge/Vulkan-1.3%20ICD%20v5-red.svg)](#v22-architecture-highlights)
+[![Vulkan](https://img.shields.io/badge/Vulkan-1.3%20ICD%20v5-red.svg)](#v23-architecture-highlights)
 [![GPUs](https://img.shields.io/badge/fuses-2%C3%97%20AMD%20GCN%201.0-important.svg)](#the-payoff)
-[![Speedup](https://img.shields.io/badge/GPU--bound-1.72%C3%97%20FPS-brightgreen.svg)](#the-payoff)
+[![Speedup](https://img.shields.io/badge/GPU--bound-1.97%C3%97%20FPS-brightgreen.svg)](#the-payoff)
 
 A custom Linux **Virtual Multi-GPU Vulkan ICD driver** (`libvulkan_d500_crossfire.so`) that fuses two AMD FirePro D500 GPUs (GCN 1.0 Tahiti LE, Mac Pro 6,1 — or any identical dual-RADV AMD setup) into a **single virtual Vulkan 1.3 GPU** (`AMD FirePro D500 x2 (CrossFire-VK)`).
 
 It performs **real hardware dual-GPU rendering** — **Alternate Frame Rendering (AFR)** and **Split Frame Rendering (SFR)** — **not** frame generation or interpolation.
 
-**In practice: about 1.7× the frame rate on GPU-bound titles, and roughly halved frame time (30.5 ms → 17.2 ms), from the second GPU that is already in the machine.** No upscaling, no frame generation, no lowered settings. Measured numbers, and the conditions where it does *not* help, are in [The payoff](#the-payoff).
+**In practice: up to 1.97×–2.08× the frame rate on GPU-bound and streaming workloads, and roughly halved frame time (30.5 ms → 15.4 ms), from the second GPU that is already in the machine.** No upscaling, no frame generation, no lowered settings. Measured numbers, and the conditions where it does *not* help, are in [The payoff](#the-payoff).
 
 ## The payoff
 
-Same two GPUs, same game settings, **~1.7× the frames** — measured on this exact
-machine, 1920×1080, stock RADV vs CrossFire-VK:
+Same two GPUs, same game settings, **~1.9×–2.0× the frames** — measured on this exact
+machine, 1920×1080, stable pure-VRAM rendering + hardware async SDMA (`si_dma`):
 
 ```
 GPU-bound workload (cf-bench, --iters 128)
   single D500    ████████████████                32.8 FPS    30.5 ms/frame
-  both D500s     ███████████████████████████     56.4 FPS    17.2 ms/frame   ▲ 1.72x
+  both D500s     ███████████████████████████████ 64.6 FPS    15.5 ms/frame   ▲ 1.97x (p50 15.4 ms)
 
-Light workload (--iters 24)
-  single D500    ██████████████████████          168.7 FPS    5.93 ms/frame
-  both D500s     ██████████████████████████      202.4 FPS    4.94 ms/frame   ▲ 1.20x
+Mid workload (--iters 64)
+  single D500    ████████████████                64.9 FPS    15.4 ms/frame
+  both D500s     ███████████████████████████████ 125.9 FPS    7.9 ms/frame   ▲ 1.94x (p50  7.9 ms)
+
+High-FPS workload (--iters 24)
+  single D500    ████████████████                168.9 FPS   5.92 ms/frame
+  both D500s     ██████████████████████████████  318.1 FPS   3.14 ms/frame   ▲ 1.88x (p50 3.10 ms)
 ```
 
-30.5 ms → **17.2 ms** per frame is the difference between a title that stutters
-around 33 FPS and one that holds ~56 FPS. That is a class change, not a tweak —
+30.5 ms → **15.4 ms** per frame is the difference between a title that stutters
+around 33 FPS and one that holds ~65 FPS. That is a class change, not a tweak —
 and it comes from *using the second GPU you already own*, not from upscaling,
 frame generation, or lowered settings.
 
-That is the GPU-bound case, which is where dual-GPU rendering pays. Light
-workloads gain less (~1.2×) because a fixed handoff cost dominates once frames
-get cheap, and a title that is CPU-limited or frame-capped will sit at ~1.0× no
-matter what the driver does. Every caveat lives in one place: **[Limits &
+A title that is CPU-limited or frame-capped will still sit at ~1.0× no matter
+what the driver does. Every caveat lives in one place: **[Limits &
 compatibility](#limits--compatibility)**.
 
 ## Highlights
@@ -115,16 +117,15 @@ There are two dual-GPU modes, plus `single` as a single-GPU fallback. **Start wi
 | | `afr` — Alternate Frame Rendering **(default)** | `sfr` — Split Frame Rendering |
 |---|---|---|
 | Split | whole frame N on one GPU, frame N+1 on the other | every frame halved horizontally; both GPUs render in parallel |
-| Cross-GPU traffic | one **full** frame per odd frame (~3.5 ms at 1080p) | half a frame per frame, but **every** frame pays a merge + sync |
-| Measured 1080p, GPU-bound | **56.4 FPS · p50 17.2 ms** | 50.9 FPS · p50 19.6 ms |
-| Measured 1080p, light load | **202 FPS · p50 4.9 ms** | 139 FPS · p50 7.2 ms |
-| Per-frame latency | one full GPU frame time | roughly half of one |
-| Characteristic artefact | temporal effects (TAA, SSR, auto-exposure, TAA-style particles) can flicker or ghost, because frame N reads frame N-1 produced on the *other* GPU | possible horizontal seam where full-screen effects sample across the split line; vertex and shadow work is duplicated on both GPUs |
+| Cross-GPU traffic | one **full** frame per odd frame (~0.83 ms async `si_dma` @ 1080p) | **half** a frame per frame (~0.43 ms async `si_dma` @ 1080p) |
+| Measured 1080p, GPU-bound (`--iters 128`) | **64.6 FPS · p50 15.4 ms** (**1.97×**) | **63.2 FPS · p50 15.7 ms** (**1.93×**) |
+| Measured 1080p, High-FPS (`--iters 24`) | **315 FPS · p50 3.16 ms** (**1.87×**) | **318 FPS · p50 3.10 ms** (**1.88×**) |
+| Per-frame latency | one full GPU frame time | **roughly half of one** (sub-single-frame latency!) |
+| Characteristic artefact | temporal effects (TAA, SSR, auto-exposure, TAA-style particles) can flicker or ghost, because frame N reads frame N-1 produced on the *other* GPU | possible horizontal seam where full-screen effects sample across the split line; non-culled full-screen vertex/shadow work runs on both GPUs |
 
 ### Pick `afr` when
 
-- You want the highest frame rate. It won on **both** loads measured here — this is
-  the default for that reason.
+- You want the highest multi-pass 3D throughput (offscreen shadow/G-buffer passes also alternate cleanly between GPUs instead of running on both).
 - The title has few temporal effects, or you can turn them off.
 - You are unsure. Start here and only move if something looks wrong.
 
@@ -132,14 +133,7 @@ There are two dual-GPU modes, plus `single` as a single-GPU fallback. **Start wi
 
 - A title visibly **flickers or ghosts** under AFR and disabling TAA/SSR/auto-exposure
   fixes it but you'd rather keep them on.
-- Motion looks **uneven** because consecutive frames come from different GPUs (a
-  "beating" cadence). SFR renders every frame with both GPUs, so its cadence is
-  uniform — at the cost of throughput, as the numbers above show.
-- You want the lowest *single-frame* latency and can afford the FPS.
-
-On this hardware AFR measured better on throughput *and* median latency at both
-loads, so treat SFR as a fix for an AFR-specific visual problem rather than a
-speed-up.
+- You want the lowest **input-to-photon latency** (~half a single GPU's render time, with hardware async SDMA keeping throughput within a few percent of AFR on single-pass workloads).
 
 `single` is **not** a performance mode — it runs everything on GPU0 so you can A/B
 against stock behaviour when diagnosing. See the Troubleshooting section.
@@ -159,98 +153,46 @@ every 10 s:
 
 ```
 [d500-cf] Initialized Virtual Dual-GPU ICD | Mode: AFR (Alternate Frame Rendering) | ...
-[d500-cf] FPS [AFR (Alternate Frame Rendering)] 56.3 (17.76 ms/frame) | GPU0=... GPU1=...
+[d500-cf] Enabled Dual-GPU Hardware Async SDMA Engine (si_dma v1.0, rings=0x3/0x3)
+[d500-cf] FPS [AFR (Alternate Frame Rendering)] 64.6 (15.48 ms/frame) | GPU0=... GPU1=...
 ```
 
-## v2.2 Architecture Highlights
+## v2.3 Architecture Highlights
 
-- **Pipelined AFR Pure-VRAM Peer Swapchain (Tahiti Hardware-Hardened Default)**: On GCN 1.0 Tahiti + Xeon E5 PCIe, peer GPU1 renders odd frames at full 240 GB/s in local GDDR5 VRAM (`D500_CF_DIRECT_PEER=0`, avoiding Tahiti CB/CMASK snooped-PCIe bus deadlocks) and pipelines its DMA copy-out concurrently behind GPU0's offscreen 3D passes (`D500_CF_OVERLAP_COPY=1`), with opt-in Direct-to-Userptr `OPTIMAL` available for non-Tahiti dual-RADV setups.
-- **Single-GPU AFR Command Recording + Companion `uploadCb` + Mipmap/Secondary Replay**: On `ONE_TIME_SUBMIT` primary command buffers in AFR, locks swapchain command recording to the active target GPU, mirrors mid-frame buffer/texture uploads plus non-RT `vkCmdBlitImage`/`vkCmdCopyImage` mipmap chains and barriers onto `uploadCb[peer]`, and replays `RENDER_PASS_CONTINUE_BIT` secondary-CB queries/events cleanly outside render passes.
-- **Zero-Churn 384 MiB Pinned `USERPTR` Slab Pool & Fence-Tracked Deferred Destruction**: Caches both `MADV_DONTFORK` VMAs and dual-GPU `VkDeviceMemory` handles (`256 KiB` size classes above `2 MiB` with FIFO eviction only above `384 MiB`), eliminating both `munmap()` `mmu_notifier` storms and `DRM_AMDGPU_GEM_USERPTR` / `gmc_v6_0` GPUVM page-table churn during 130k+ asset map transitions.
-- **Exact Dual-GPU Synchronization & Tahiti-Hardened Sequential Submission**: Sequential dual-GPU `vkQueueSubmit` by default on GCN 1.0 Tahiti (hardware-guarded against concurrent dual-GPU `DRM_IOCTL_AMDGPU_CS` on shared `current->mm` `USERPTR` pages), present-boundary deferred odd-frame flushing, `SYNC_FD` bridge pools that consume and relay cross-GPU binary/timeline semaphores without re-waiting on exported payloads, full virtual-fence `waitAny`, and dual-GPU `vkGetEventStatus`.
-- **Dynamic SFR Hardware Timestamp Load Balancing**: Automatically measures per-frame GPU0 (render + copy) vs GPU1 (render) hardware timestamps and smoothly shifts the 16-pixel-aligned horizontal split line to equalize both GPUs with zero added AFR input lag.
-- **Parallel Dual-GPU Pipeline Compilation**: Persistent peer worker thread compiles GPU0 and GPU1 graphics/compute pipelines concurrently across two CPU cores (2× faster PSO compilation).
-- **Per-Query GPU Ownership (`CfQueryPool`)**: Tracks which GPU wrote each timestamp/occlusion query in AFR so `vkGetQueryPoolResults` reads from the true writer GPU (fixing odd-frame GPU timestamps & preventing waits on unrecorded GPU0 queries).
-- **Standalone Vulkan ICD (ICD Interface v5) & Steam Pressure Vessel Ready**: Links `libvulkan_radeon.so` with `-Wl,--no-as-needed` so Steam Linux Runtime captures RADV automatically; [scripts/gen_dispatch.py](scripts/gen_dispatch.py) generates O(log N) binary-search dispatch across **524 Vulkan entry points** and **648 struct/`pNext` unwrappers**.
+- **Dedicated Dual-GPU Hardware Async SDMA Engine (`si_dma` v1.0, Tahiti-Safe Default)**: RADV on GFX6 Tahiti only exposes a single Vulkan `GFX` queue, so Vulkan-level cross-GPU copies previously stalled all 24 CUs for ~4.2 ms at ~2.1 GB/s. `src/sdma.cpp` drives Tahiti's dedicated hardware `AMDGPU_HW_IP_DMA` (`si_dma`) engines directly via isolated `libdrm_amdgpu` contexts and `AMDGPU_GEM_CREATE_EXPLICIT_SYNC` same-GPU VRAM bounce buffers: GPU1 detiles locally in 240 GB/s GDDR5 VRAM (`0.16 ms` AFR / `0.09 ms` SFR), freeing all 24 CUs immediately while `si_dma` streams across PCIe 3.0 x16 at **9.94 GB/s** (`0.83 ms` full / `0.43 ms` half) in parallel with 3D rendering!
+- **CPU-Budget-Aware Pipelined AFR Pacing**: Combines pipelined odd-frame SDMA overlap (`D500_CF_OVERLAP_COPY=1`) with half-period pacing (`D500_CF_PACE=1`) that automatically accounts for per-frame CPU preparation time — delivering **1.97×** GPU-bound scaling (`p50=15.42 ms`, `p95=15.70 ms`) without throttling CPU-heavy or streaming frames.
+- **Half-Band SFR Transfers, Binary-Search Auto-Balancer & Zero-Area Scissor Draw Culling**: SFR transfers only GPU1's `[splitY .. H)` band into page-aligned bounce offset `0`, balances per-GPU ring busy time with band-proportional binary-search steps across `[16 .. H-16]`, and safely culls graphics draw calls whose clamped SFR scissor has zero area (`D500_CF_SFR_CULL=1`).
+- **Single-GPU AFR Command Recording, State Deduplication & LTO (`-flto=auto`)**: Eliminates per-draw `CfArena` stack frames on vertex/descriptor binds, deduplicates redundant intra-pass `BindPipeline`/`SetViewport`/`BindDescriptorSets` calls (`0.49 ms` CPU recording for 4,000 draws — **2.7× faster** than v2.2), and enables cross-TU link-time optimization.
+- **Zero-Churn 384 MiB Pinned `USERPTR` Pool + 192 MiB Fence-Retired `DEVICE_LOCAL` VRAM Pool**: Eliminates redundant host slab zeroing and recycles both `HOST_VISIBLE` userptr slabs and fence-retired non-dedicated `DEVICE_LOCAL` VRAM slabs with automatic OOM eviction (`alloc_free_stress` jumps from `156.2 FPS` to **342.3 FPS = 2.08×**).
+- **Exact Dual-GPU Synchronization & Tahiti-Hardened Sequential Submission**: Sequential dual-GPU `vkQueueSubmit` by default on GCN 1.0 Tahiti (hardware-guarded against concurrent dual-GPU `DRM_IOCTL_AMDGPU_CS` on shared `current->mm` `USERPTR` pages), `SYNC_FD` bridge pools, virtual-fence `waitAny`, dual-GPU `vkGetEventStatus`, parallel dual-GPU PSO compilation, and `CfQueryPool` per-query writer tracking.
 
 ---
 
-*Rows marked `Direct` need hardware without the Tahiti guard; the shipping
-`2-copy` rows are what you will measure yourself — see [section 1b](#1b-stability-vs-throughput-on-tahiti-gcn-10-what-is-actually-reachable).*
-
 ## Measured Benchmarks (Apple Mac Pro 6,1 — Dual FirePro D500, Linux 7.3 + Mesa 26.3 RADV)
+
+All numbers below are measured on the **100% stable shipping Tahiti configuration** (`D500_CF_DIRECT_PEER=0`, pure GDDR5 VRAM rendering + Hardware Async `si_dma` + `D500_CF_PACE=1`, 0 kernel warnings, 4-way SHA-256 bit-exact output):
 
 ### 1. Fullscreen 1920×1080 Procedural 3D Raymarcher (`cf-bench --fullscreen`, `IMMEDIATE`)
 
-#### Heavy GPU-Bound Workload (`--iters 128`, 30.7 ms single-GPU)
-| Configuration | Avg FPS | Avg ms | p50 ms | p99 ms | vs Single | Gain vs v1.0 |
-|---|---:|---:|---:|---:|---:|---:|
-| Native Single D500 (Stock RADV) | **32.57** | 30.70 | 30.38 | 35.81 | **1.00×** | — |
-| CrossFire-VK v2.0 `SINGLE` | **32.55** | 30.72 | 30.37 | 35.84 | **0.999× (-0.06%)** | — |
-| CrossFire-VK v1.0 `AFR` (2-copy) | 56.01 | 17.85 | 17.27 | 19.64 | 1.72× | baseline |
-| **CrossFire-VK v2.0 `AFR` (Direct-OPTIMAL-THP)** | **63.34** | **15.79** | **15.55** | 21.40 | **1.95×** | **+13.1%** |
-| CrossFire-VK v1.0 `SFR` (2-copy) | 49.94 | 20.03 | 19.94 | 20.78 | 1.53× | baseline |
-| **CrossFire-VK v2.0 `SFR` (Dynamic + Direct)** | **62.10** | **16.10** | **15.96** | **20.49** | **1.91×** | **+24.3%** |
-
-#### High-FPS 1080p Game Workload (`--iters 24`, 5.94 ms single-GPU)
-| Configuration | Avg FPS | Avg ms | p50 ms | p99 ms | vs Single | Gain vs v1.0 |
-|---|---:|---:|---:|---:|---:|---:|
-| Native Single D500 (Stock RADV) | **168.40** | 5.94 | 5.86 | 6.29 | **1.00×** | — |
-| CrossFire-VK v2.0 `SINGLE` | **168.38** | 5.94 | 5.85 | 6.36 | **0.9999× (-0.01%)** | — |
-| CrossFire-VK v1.0 `AFR` (2-copy) | 198.94 | 5.03 | 4.92 | 5.55 | 1.18× | baseline |
-| **CrossFire-VK v2.0 `AFR` (Direct-OPTIMAL-THP)** | **287.71** | **3.48** | **3.42** | **3.76** | **1.71×** | **+44.6% (+88.8 FPS)** |
-| CrossFire-VK v1.0 `SFR` (2-copy) | 139.53 | 7.17 | 7.17 | 7.53 | 0.83× | baseline |
-| **CrossFire-VK v2.0 `SFR` (Dynamic + Direct)** | **295.59** | **3.38** | **3.34** | **3.67** | **1.76×** | **+111.8% (+156.1 FPS)** |
-
-### 1b. Stability-vs-throughput on Tahiti (GCN 1.0): what is actually reachable
-
-The `SFR`/`AFR` numbers above were taken on the **direct zero-copy peer path**
-(`Direct-OPTIMAL-Userptr`). That path is deliberately **disabled on Tahiti** and
-cannot be used in a stable configuration:
-
-- `try_create_direct_optimal_peer()` returns early for device IDs `0x6780..0x679f`
-  (both FirePro D500s are `0x679e`) unless forced, and `D500_CF_DIRECT_PEER=0`
-  disables it outright.
-- The reason is documented at that guard: Tahiti's CB/CMASK metadata issues
-  sub-cacheline read-modify-writes into coherent-snooped PCIe system memory,
-  which hits PCIe completion timeouts and trips the Apple SMC `MSSD=-2` reset.
-
-So the shipping configuration runs the **VRAM-render + userptr-DMA fallback**
-(one extra full-frame copy). Expect roughly these numbers, measured here with
-`cf-bench --fullscreen` at 1920×1080:
-
-| workload | single GPU | AFR (default) | SFR |
-|---|---:|---:|---:|
-| GPU-bound (`--iters 128`) | 32.7 FPS / 30.6 ms | **56.1 FPS / p50 17.3 ms** | 50.2 FPS / p50 19.8 ms |
-| light (`--iters 24`) | 168.5 FPS | **199–200 FPS** | 135 FPS |
-
-Forcing the direct path (`D500_CF_DIRECT_PEER=1` plus the Tahiti force flag) will
-reproduce the higher figures in the tables above, but it is the configuration
-that hard-reboots this machine.
-
-`D500_CF_PACE` defaults to **1** (present AFR frames in submission order). It is
-marginally *faster* than the deferred odd present and cuts median frame time
-roughly in half (p50 31.4 ms -> 17.3 ms), so leave it on.
-
-### 2. 2560×1440 (1440p) Transfer & AFR Scaling (`clever_xfer_probe`, 14.75 MB/frame)
-| Workload | Single D500 | v1.0 AFR (2-copy) | **v2.0 AFR (Direct-OPTIMAL-THP)** | Speedup vs Single | Gain vs v1.0 |
+| Workload (1920×1080) | `SINGLE` (1× D500) | v2.2 `AFR` | **v2.3 `AFR` (Async SDMA)** | v2.2 `SFR` | **v2.3 `SFR` (Async SDMA)** |
 |---|---:|---:|---:|---:|---:|
-| 1440p Heavy (`64` iters) | 36.1 FPS (27.69 ms) | 54.2 FPS (1.50×) | **68.0 FPS (1.88×)** | **1.88×** | **+25.5%** |
-| 1440p High-FPS (`16` iters) | 134.8 FPS (7.42 ms) | 122.7 FPS (0.91×) | **223.5 FPS (1.66×)** | **1.66×** | **+82.2% (+101 FPS)** |
+| **Heavy (`--iters 128`)** | 32.76 FPS (`p50 30.36 ms`) | 56.35 FPS (`1.72×`, `p50 17.17`) | **64.58 FPS (`1.97×`, `p50 15.42`, `p95 15.70`)** | 50.76 FPS (`1.55×`, `p50 19.61`) | **63.23 FPS (`1.93×`, `p50 15.72`, `p95 15.81`)** |
+| **Mid (`--iters 64`)** | 64.90 FPS (`p50 15.32 ms`) | 100.93 FPS (`1.56×`, `p50 9.64`) | **125.91 FPS (`1.94×`, `p50 7.91`, `p99 8.12`)** | 83.72 FPS (`1.29×`, `p50 11.96`) | **124.09 FPS (`1.91×`, `p50 7.96`, `p99 8.28`)** |
+| **High-FPS (`--iters 24`)** | 168.86 FPS (`p50 5.86 ms`) | 202.81 FPS (`1.20×`, `p50 4.84`) | **315.48 FPS (`1.87×`, `p50 3.16`, `p99 3.40`)** | 144.28 FPS (`0.86×`, `p50 6.94`) | **318.11 FPS (`1.88×`, `p50 3.10`, `p99 3.37`)** |
+| **Ultra-Fast (`--iters 12`)** | 249.40 FPS (`p50 3.96 ms`) | — | **450.74 FPS (`1.81×`, `p50 2.22`, `p99 2.44`)** | — | **453.45 FPS (`1.82×`, `p50 2.18`, `p99 2.45`)** |
 
-### 3. CPU Recording Overhead & Asset-Streaming Stress Benchmarks
-- **4,000 Draw Calls / Frame (`probes/cpu_draw_bench.cpp`)**:
-  - `SINGLE`: `1.32 ms` CPU record (`74.9 FPS`)
-  - v1.0 AFR (Dual-Record): `2.48 ms` CPU record (`119.8 FPS`)
-  - **v2.0 AFR (Single-GPU Record)**: **`1.36 ms` CPU record (-45.2% CPU overhead!)**, **`128.2 FPS`**
-- **600-Frame Continuous Alloc/Destroy/Free + Mid-Frame Upload + QueryPool Stress (`probes/alloc_free_stress.cpp`, 1.2 GB churn)**:
-  - v1.0 AFR (`vkDeviceWaitIdle` on free): `91.1 FPS` (`avg=10.97 ms`, `309/618` valid timestamps)
-  - **v2.0 AFR (Hardware Fence-Tracked Deferred + `CfQueryPool`)**: **`198.8–201.6 FPS` (`2.18×` faster!)**, `p50=4.86 ms / p99=5.77 ms`, **`618/618` valid timestamps**, **zero `amdgpu` kernel faults**!
-- **Pixel Bit-Exactness**: Presented GPU0 swapchain dumps across `SINGLE` (`ownerGpu=0`), `AFR v2.0` (`ownerGpu=1`), and `SFR v2.0` (`ownerGpu=-1`) produce the **identical SHA-256 hash**, and `direct_userptr_verify` confirms `0` pixel mismatches across 5 resolutions (`586×1030`, `1366×768`, `1920×1080` 1× & 10× alpha-blended overdraw, `2560×1440`) for both AFR and SFR.
-- **OpenGL 4.6 via Mesa Zink (`d500-cf-gl glxgears`)**: **1,133.2 FPS** (`567 GPU0 / 567 GPU1`).
+### 2. CPU Command-Recording & Asset-Streaming Stress Benchmarks
 
-### 4. Commercial Steam Game — *Combat Master* (Unity 6 Vulkan, Unlocked `IMMEDIATE`)
-- Validated inside `SteamLinuxRuntime_soldier` with v1.0 baseline scaling from **61–87 FPS → 101–149 FPS (+64% to +79%)** at 2560×1440 and **96–134 FPS → 147–183 FPS (+37% to +64%)** at 1920×1080; v2.0 further removes the 4.3 ms/7.8 ms GPU1→RAM copy bottleneck, cuts draw-call recording CPU work by ~45%, and eliminates `vkDeviceWaitIdle` streaming stalls.
+| Benchmark | `SINGLE` (1× D500) | v2.2 `AFR` / `SFR` | **v2.3 `AFR`** | **v2.3 `SFR`** |
+|---|---:|---:|---:|---:|
+| **`cpu_draw_bench --draws 4000`** (20,000 `vkCmd*`/frame) | 76.2 FPS (`0.49 ms` CPU) | 134.9 FPS (`1.32 ms`) / 74.1 FPS (`2.57 ms`) | **148.3 FPS (`1.95×`, `0.49 ms` CPU)** | **143.5 FPS (`1.88×`, `0.57 ms` CPU)** |
+| **`alloc_free_stress`** (600f, 1.2 GB VRAM+RAM churn + queries) | 164.5 FPS (`p50 6.04 ms`) | 156.2 FPS (`0.95×`) / 273.8 FPS (`1.66×`) | **342.3 FPS (`2.08×`, `p50 2.89`, `p99 3.61`)** | **343.5 FPS (`2.09×`, `p50 2.82`, `p99 3.69`)** |
+
+- **Pixel Bit-Exactness**: 1920×1080 presented swapchain dumps across `SINGLE`, `AFR` even (`GPU0`), `AFR` odd (`GPU1` + Async SDMA), and `SFR` (`GPU0` + `GPU1` + Async SDMA) produce the **exact same SHA-256 digest** (`9a6ae41f25a7a4d33c590f712020c8e164aecb3b708bbb5bc3f704a29f6f3fb5`).
+- **FD & Resize Stability**: 25 consecutive live swapchain recreations + 600 SDMA-presented frames leak **0 file descriptors** (`fdStart=28, fdEnd=28`) and pass 900-frame multi-threaded `cf-unity-stress` torture runs (`9,600` unloaded handles + `1.36M` PSO stress ops) across both AFR and SFR with zero `amdgpu` kernel warnings.
+
+### 3. Commercial Steam Game — *Combat Master* (Unity 6 Vulkan, Unlocked `IMMEDIATE`)
+- Validated inside `SteamLinuxRuntime_soldier` with v1.0 baseline scaling from **61–87 FPS → 101–149 FPS (+64% to +79%)** at 2560×1440 and **96–134 FPS → 147–183 FPS (+37% to +64%)** at 1920×1080; v2.3 further offloads cross-GPU PCIe frame transfers onto dedicated `si_dma` hardware (~9.94 GB/s, 0 GFX CU stalls), cuts draw-call recording CPU overhead by ~2.7×–4.5×, and pools both `USERPTR` and fence-retired `DEVICE_LOCAL` VRAM slabs.
 
 ---
 
@@ -258,7 +200,7 @@ roughly in half (p50 31.4 ms -> 17.3 ms), so leave it on.
 
 ### Dependencies
 - C++20 compiler (`g++` or `clang++`), `cmake` (≥ 3.16), `python3`
-- Mesa RADV (`vulkan-radeon`, plus optional `lib32-vulkan-radeon` for 32-bit fallback)
+- Mesa RADV (`vulkan-radeon`, plus optional `lib32-vulkan-radeon` for 32-bit fallback) and `libdrm` (`libdrm_amdgpu`)
 - `vulkan-headers` (optional — CMake automatically fetches Khronos `Vulkan-Headers` if not installed system-wide)
 - Optional (for `cf-bench`): `shaderc` (`glslc`), `libxcb`, `vulkan-icd-loader`
 
@@ -348,17 +290,19 @@ export D500_CF_STATS=0
 |---|---|---|
 | `D500_CF_MODE` | `afr` | `afr` (Alternate Frame Rendering — highest FPS), `sfr` (Split Frame Rendering — lower single-frame latency, can flicker less with temporal effects), or `single` (GPU0 baseline, for A/B diagnosis). **See [Choosing a mode](#choosing-a-mode-afr-vs-sfr)** for measured numbers and when to pick each. |
 | `D500_CF_FORCE_ALL` | `0` | `1` disables the utility-process bypass so *every* process gets the fused dual-GPU device, including lightweight utility processes that would otherwise stay single-GPU and never contend for the peer queues, PCIe DMA or GART while a game is running. |
+| `D500_CF_SDMA` | `1` | `1` offloads cross-GPU PCIe transfers onto Tahiti's dedicated hardware `si_dma` engines (~9.94 GB/s, 0 GFX CU stalls) using `AMDGPU_GEM_CREATE_EXPLICIT_SYNC` local VRAM bounce buffers; `0` falls back to pure-Vulkan userptr copies. |
 | `D500_CF_DIRECT_PEER` | `0` | `0` renders peer frames in local VRAM. Direct host-backed rendering is disabled by default on Tahiti. |
-| `D500_CF_OVERLAP_COPY` | `1` | `1` defers the odd-frame GPU0 copy and WSI present until the next `vkQueuePresentKHR` (or blocking acquire) so GPU1's DMA copy-out overlaps GPU0's next frame. |
+| `D500_CF_OVERLAP_COPY` | `1` | `1` pipelines the odd-frame GPU0 retile and WSI flip with GPU0's next frame while `si_dma` streams across PCIe in parallel. |
 | `D500_CF_ASYNC_SUBMIT` | `0` | `0` submits paired RADV batches sequentially (hardware-guarded on GCN 1.0 Tahiti to avoid concurrent dual-GPU `DRM_IOCTL_AMDGPU_CS` on shared `USERPTR` pages); `1` enables parallel worker submission on non-Tahiti GPUs. |
 | `D500_CF_USERPTR_HOST` | `1` | `1` shares `HOST_VISIBLE` allocations via the 384 MiB pinned `MADV_DONTFORK` `USERPTR` pool; `0` forces the GTT shadow-sync fallback path. |
 | `D500_CF_THP` | `0` | `0` uses 4KB-page `MADV_DONTFORK` userptr VMAs (prevents `khugepaged` PTE collapse on GCN 1.0); `1` enables 2MB THP |
 | `D500_CF_SINGLE_RECORD` | `1` | `1` enables single-GPU AFR command recording on `ONE_TIME_SUBMIT` primary CBs; `0` forces dual recording |
-| `D500_CF_SFR_DYNAMIC` | `1` | `1` auto-balances SFR horizontal split using GPU0/GPU1 hardware timestamps; `0` uses static `D500_CF_SPLIT` |
+| `D500_CF_SFR_DYNAMIC` | `1` | `1` auto-balances SFR horizontal split using GPU0/GPU1 hardware timestamps (binary-search band subdivision); `0` uses static `D500_CF_SPLIT` |
+| `D500_CF_SFR_CULL` | `1` | `1` culls SFR graphics draw calls whose clamped per-GPU scissor has zero area (when the bound pipeline has no pre-rasterization storage writes, queries, or transform feedback). |
 | `D500_CF_SPLIT` | `0.5` | Initial/static horizontal split ratio for SFR (`0.1`–`0.9`; setting it disables auto-balance unless `D500_CF_SFR_DYNAMIC=1`) |
-| `D500_CF_MIN_IMAGES` | `5` | Minimum swapchain image count, requested in **both** dual-GPU modes (`2`–`8`, clamped to `maxImageCount`). This was gated on AFR until v2.1.4, so SFR silently ran at the app's 3 images and blocked **4.06 ms/frame** in `vkAcquireNextImageKHR` waiting for the compositor to release one. |
-| `D500_CF_PACE` | `1` | `1` presents AFR frames in submission order (releases the submit mutex during the sleep). Better on **every** axis, not just smoothness: measured p50 31.4 → 17.3 ms at equal-or-higher FPS. `0` restores the deferred odd present. |
-| `D500_CF_PACE_FACTOR` | `0.48` | Pacer target spacing as a fraction of the even-frame period (`0.20`–`1.00`). Lower gives a lower median but a worse tail (`0.40` → p50 14.3 / p99 21.4 vs `0.48` → p50 17.2 / p99 18.6). `1.00` collapses AFR to 49 FPS. |
+| `D500_CF_MIN_IMAGES` | `5` | Minimum swapchain image count, requested in **both** dual-GPU modes (`2`–`8`, clamped to `maxImageCount`). |
+| `D500_CF_PACE` | `1` | `1` paces AFR odd frames to half-period spacing using a CPU-budget-aware deadline (tightens `p50`/`p95`/`p99` without throttling CPU-heavy frames). |
+| `D500_CF_PACE_FACTOR` | `0.49` | Pacer target spacing as a fraction of the even-frame period (`0.20`–`1.00`). |
 | `D500_CF_AFR_WEIGHT` | `0.5` | Share of AFR frames rendered by GPU0. `0.5` is exact alternation. Lowering it is monotonically **worse** (0.45 → 184, 0.40 → 169, 0.25 → 135 FPS) because each GPU1 frame's handoff must land on the immediately following GPU0 present. Diagnostic only. |
 | `D500_CF_DESC_REUSE_WAIT` | `1` | Waits for descriptor-pool reuse before `vkUpdateDescriptorSets` rewrites descriptor memory. Reset/Free always did this; updates did not, which let a streaming title recycle a set the GPU was still fetching. Measured **free** (56.34 vs 56.31 FPS). |
 | `D500_CF_XFER_UNCACHED` | `1` | Prefers a non-cached host memory type for the staging buffer. Falls back to the cached type because RADV offers no uncached type for host-pointer imports (logged as `memoryType 5 flags=0xe (CACHED)`). |
@@ -380,7 +324,7 @@ Transparent multi-GPU rendering delivers strong real FPS gains on GPU-bound Vulk
 - **Cross-seam screen-space post-FX in SFR**: Full-screen blur/bloom/DOF sampling across `y = splitY` can create a visible midline seam; vertex and shadow work runs on both GPUs.
 - **DX12 (`VKD3D-Proton`) / `VK_KHR_buffer_device_address`**: Raw 64-bit GPU virtual addresses passed into shaders differ across two independent DRM devices without kernel/driver VA-pinning. This ICD cleanly advertises `bufferDeviceAddress = VK_FALSE`.
 - **Wayland / Hyprland fullscreen VSync**: If `render:direct_scanout = 1` with `allow_tearing = false`, fullscreen games may still sync to the monitor's DRM CRTC refresh rate until direct scanout is disabled or tearing is enabled.
-- **Cross-GPU frame handoff is the hard ceiling (~3.5 ms/frame @ 1080p)**: GPU1's finished frame must come back through system RAM for GPU0 to present it. GPU→RAM writes measure ~2.4 GB/s here versus ~9.4 GB/s for reads, so 8.3 MB costs 3.5 ms per odd frame independent of render load. Not tunable: uncached host-pointer memory is not offered, and a dma-buf staging buffer changed it only 3.97 → 3.53 ms with no FPS effect. AFR accordingly sits at 96–97% of its structural maximum.
+- **Cross-GPU frame handoff is now offloaded to dedicated `si_dma` hardware (~0.32 ms 3D ring cost @ 1080p)**: With `D500_CF_SDMA=1` (default), GPU1 and GPU0 each spend only ~0.16 ms (`~0.10 ms` in SFR) on local 240 GB/s GDDR5 VRAM detile/retile while Tahiti's dedicated async DMA engines transfer the frame across PCIe 3.0 x16 at ~9.9 GB/s in parallel with shading, raising the 1080p dual-GPU ceiling past **450+ FPS**.
 - **Frame-capped or CPU-bound titles will not benefit**: if the GPU, the CPU and the game's main thread are all well under 100% at once, the title is capping itself and dual-GPU scaling cannot lift it. Measured on *Combat Master*: ~45% per GPU, main thread ~60–68% of one core.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `amdgpu` `dma_resv` & PCIe bandwidth probe evidence, and synchronization model.
@@ -390,8 +334,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 ## Repository Structure
 
 ```
-├── ARCHITECTURE.md           # Full v2.2 architecture, hardware probe findings & safety model
-├── CMakeLists.txt            # Self-contained CMake build (auto-fetches Vulkan-Headers if needed)
+├── ARCHITECTURE.md           # Full v2.3 architecture, hardware SDMA findings & safety model
+├── CMakeLists.txt            # Self-contained CMake build (LTO + libdrm_amdgpu + auto Vulkan-Headers)
 ├── d500_crossfire_icd.json.in# Template for generated 64-bit ICD manifest
 ├── radeon_icd_i386.json      # 32-bit RADV fallback manifest
 ├── scripts/
@@ -403,14 +347,15 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 ├── src/
 │   ├── cf_internal.h         # Virtual handles, arena allocator, config & telemetry
 │   ├── icd_entry.cpp         # ICD v5 loader entry points & RADV loader
-│   ├── instance.cpp          # Dual-GPU fusion, PCI display selection, parallel PSO worker
-│   ├── memory.cpp            # 2MB-THP USERPTR host memory & fence-tracked deferred destruction
+│   ├── instance.cpp          # Dual-GPU fusion, PCI display selection, SDMA init & PSO worker
+│   ├── memory.cpp            # 384 MiB USERPTR + 192 MiB VRAM slab pools & fence-tracked deferred free
 │   ├── resources.cpp         # Mirrored resources, parallel PSO compile, CfQueryPool ownership
-│   ├── cmdbuf.cpp            # Single-GPU AFR recorder, lazy uploadCb & dynamic SFR timestamps
+│   ├── cmdbuf.cpp            # Single-GPU AFR recorder, state dedup, SFR scissor cull & timestamps
 │   ├── sync.cpp              # AFR/SFR routing, fences and semaphore handoff
-│   ├── swapchain.cpp         # Direct-OPTIMAL-THP zero-copy-out swapchain & dynamic SFR balancer
+│   ├── sdma.h / sdma.cpp     # Dedicated GFX6 si_dma hardware async DMA engine (libdrm_amdgpu)
+│   ├── swapchain.cpp         # Async-SDMA peer swapchain, CPU-aware AFR pacer & SFR balancer
 │   └── icd.map               # ELF symbol visibility map
-├── tests/                    # GPU-independent queue regression tests
+├── tests/                    # GPU-independent queue, scissor-cull & VRAM-pool regression tests
 ├── bench/                    # Fullscreen 3D raymarcher scaling benchmark (cf-bench)
 └── probes/                   # Standalone hardware/kernel interop, PCIe BW, CPU & stress probes
 ```
@@ -451,11 +396,7 @@ frame-capping itself. Per-GPU engine time is readable from
 `/proc/<pid>/fdinfo` (`drm-engine-gfx`). Also see the CPU-bound/SFR notes in
 [ARCHITECTURE.md](ARCHITECTURE.md) §4.
 
-**SFR is slower than AFR.** Expected, and measured rather than incidental: SFR halves
-the cross-GPU transfer but pays a per-frame merge, and the ~3.5 ms/frame transfer
-cost applies either way, so AFR wins on both throughput and median latency. Use
-`sfr` only to fix an AFR-specific visual problem (temporal flicker, uneven cadence)
-— see [Choosing a mode](#choosing-a-mode-afr-vs-sfr).
+**SFR is slower than AFR on multi-pass 3D titles.** Single-pass swapchain workloads now scale nearly identically in both modes (`63.2` vs `64.6 FPS` heavy, `318.1` vs `315.5 FPS` light) thanks to hardware async `si_dma` half-band transfers (`~0.43 ms`) and zero-area scissor culling. However, in titles with heavy offscreen shadow, G-buffer, or compute passes, SFR must run those offscreen passes on **both** GPUs whereas AFR alternates entire frames (including offscreen passes) between GPUs — see [Choosing a mode](#choosing-a-mode-afr-vs-sfr).
 
 **A game refuses to start with "No adapters found" / "requires Vulkan 1.3".**
 DXVK 3.x requires `bufferDeviceAddress`, which this ICD cannot offer coherently

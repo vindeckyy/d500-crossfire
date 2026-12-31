@@ -77,6 +77,8 @@ const CfConfig& cf_get_config() {
         }
         if (const char* sd = std::getenv("D500_CF_SFR_DYNAMIC"))
             g_config.sfr_dynamic = (std::atoi(sd) != 0);
+        if (const char* sc = std::getenv("D500_CF_SFR_CULL"))
+            g_config.sfr_scissor_cull = (std::atoi(sc) != 0);
         if (const char* aw = std::getenv("D500_CF_AFR_WEIGHT")) {
             float v = std::strtof(aw, nullptr);
             // 0.0 = every frame on GPU1 (GPU1-only renders are not presentable,
@@ -111,6 +113,8 @@ const CfConfig& cf_get_config() {
             g_config.xfer_dmabuf = (std::atoi(xd) != 0);
         if (const char* xu = std::getenv("D500_CF_XFER_UNCACHED"))
             g_config.xfer_uncached = (std::atoi(xu) != 0);
+        if (const char* sdma = std::getenv("D500_CF_SDMA"))
+            g_config.async_sdma = (std::atoi(sdma) != 0);
         if (const char* pf = std::getenv("D500_CF_PACE_FACTOR")) {
             float v = std::strtof(pf, nullptr);
             if (v >= 0.20f && v <= 1.00f) g_config.pace_factor = v;

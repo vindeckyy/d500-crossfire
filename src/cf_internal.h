@@ -6,6 +6,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_icd.h>
 #include "cf_radv_dispatch.h"
+#include "sdma.h"
 
 #include <atomic>
 #include <chrono>
@@ -38,6 +39,7 @@ struct CfConfig {
     CfMode mode = CfMode::AFR;
     float sfr_split = 0.5f;
     bool sfr_dynamic = true;
+    bool sfr_scissor_cull = true;   // Cull draws whose clamped SFR scissor has 0 area on that GPU!
     bool direct_peer_image = false; // MUST default false on Tahiti+Xeon: CB/CMASK over snooped PCIe deadlocks bus!
     bool swapchain_thp = false;     // Disabled by default: prevents khugepaged PTE collapse on GCN 1.0 userptr!
     bool afr_overlap_copy = true;   // Pipelined AFR odd-frame copy: overlaps GPU1 4ms DMA out with GPU0 next-frame render!
@@ -66,11 +68,12 @@ struct CfConfig {
     // device address for a mirrored buffer, which bda_probe measures.
     // bufferDeviceAddressMultiDevice stays permanently false.
     bool bda_enable = false;
+    bool async_sdma = true; // Dedicated GFX6 si_dma hardware async DMA engine (~9.9 GB/s, 0 GFX CU stalls!)
     bool afr_pace = true;
     // Target spacing for the AFR pacer, as a fraction of the measured even-frame
     // period. Too small over-holds the pipeline (costs FPS); too large lets the
     // bursty delivery back in (costs latency). Tuned empirically.
-    float pace_factor = 0.48f;
+    float pace_factor = 0.49f;
     // Prefer an uncached (write-combined) host memory type for the cross-GPU
     // staging buffer. The CPU never touches it; only GPU1 writes and GPU0 reads
     // it over PCIe, so HOST_CACHED only forces cache maintenance on every DMA
@@ -179,6 +182,8 @@ struct CfImage;
 struct CfImageView;
 struct CfFramebuffer;
 struct CfRenderPass;
+struct CfDescriptorSetLayout;
+struct CfPipelineLayout;
 struct CfPipeline;
 struct CfSwapchain;
 struct CfFence;
@@ -196,7 +201,10 @@ struct CfPhysicalDevice {
     CfInstance* inst = nullptr;
     VkPhysicalDeviceMemoryProperties memProps[2]{};
     VkPhysicalDeviceProperties props[2]{};
+    uint32_t pciDomain[2] = {0, 0};
     uint32_t pciBus[2] = {0, 0};
+    uint32_t pciDevice[2] = {0, 0};
+    uint32_t pciFunc[2] = {0, 0};
     bool hasPeer = false;
 };
 
@@ -271,10 +279,12 @@ struct CfDevice {
     std::atomic<bool> lost{false};
     bool trackHazards = false;
     bool singleGpuRecord = true;
+    bool sfrScissorCull = true;
 
     std::mutex mutex;
     std::vector<CfQueue*> queues;
     CfQueue* primaryQueue = nullptr;
+    CfSdmaEngine* sdma = nullptr;
 
     // Internal helper pools for cross-GPU transfers & hazard sync
     VkCommandPool internalPool[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -323,6 +333,18 @@ struct CfDevice {
     std::mutex userptrPoolMutex;
     std::deque<UserptrPoolEntry> userptrPool;
     size_t userptrPoolBytes = 0;
+
+    // Fence-guarded recycled DEVICE_LOCAL VRAM slab pool (eliminates per-frame DRM_AMDGPU_GEM_CREATE +
+    // GEM_VA + zerovram SDMA churn during asset streaming while evicting immediately on OOM!)
+    struct VramPoolEntry {
+        VkDeviceMemory real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        size_t allocSize = 0;
+        uint32_t appMemTypeIndex = 0;
+        uint32_t realMemTypeIndex[2] = {0, 0};
+    };
+    std::mutex vramPoolMutex;
+    std::deque<VramPoolEntry> vramPool;
+    size_t vramPoolBytes = 0;
 
     // Current AFR scheduling state
     std::atomic<uint64_t> frameCounter{0};
@@ -386,6 +408,19 @@ struct CfCommandBuffer {
     bool touchesSwapchain = false;
     int swapchainImageIndex = -1;
     CfSwapchain* targetSwapchain = nullptr;
+
+    // Intra-command-buffer CPU recording caches & safe SFR empty-scissor culling state
+    CfDescriptorPool* lastDescPool = nullptr;
+    VkPipeline lastGfxPipeline = VK_NULL_HANDLE;
+    VkPipelineLayout lastGfxLayout = VK_NULL_HANDLE;
+    VkDescriptorSet lastGfxDescSet0 = VK_NULL_HANDLE;
+    VkViewport lastViewport0{};
+    bool hasLastViewport0 = false;
+    bool boundPipeCanCullSfr = false;
+    bool xfbActive = false;
+    uint8_t sfrScissorEmptyMask = 0;      // bit g = clamped scissor 0 on GPU g has 0 area
+    uint8_t sfrScissorDirtyEmptyMask = 0; // bit g = deferred 0-area scissor not yet flushed to RADV
+    int32_t sfrDirtyBandY[2] = {0, 0};
 
     // Hardware completion tracking for safe peer-GPU reset/reuse
     struct WrittenQueryRange {
@@ -514,10 +549,21 @@ struct CfFramebuffer {
     std::vector<CfImage*> attachments;
 };
 
+struct CfDescriptorSetLayout {
+    VkDescriptorSetLayout real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool hasPreRasterStorage = false;
+};
+
+struct CfPipelineLayout {
+    VkPipelineLayout real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool hasPreRasterStorage = false;
+};
+
 struct CfPipeline {
     VkPipeline real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     bool isGraphics = false;
     bool forcedDynamicScissor = false;
+    bool canCullEmptySfrScissor = false;
     std::vector<VkRect2D> staticScissors;
 };
 
@@ -601,9 +647,10 @@ struct CfSwapchainSlot {
     void* xferHostPtr = nullptr;
     size_t xferHostBytes = 0;
     bool xferHostIsMalloc = false;
-    // Fallback 2-copy transfer buffers (only allocated when directUserptrImage == false)
+    // Fallback 2-copy / Async-SDMA bounce transfer buffers (only allocated when directUserptrImage == false)
     VkBuffer xferBuf[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceMemory xferMem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    CfSdmaSlot sdma{};
 
     VkSemaphore wsiAcquireSem0 = VK_NULL_HANDLE;  // Held on GPU0 until present copy
     bool wsiAcquirePending = false;
@@ -616,8 +663,9 @@ struct CfSwapchainSlot {
     VkCommandBuffer releaseCb1 = VK_NULL_HANDLE;  // GPU1 cache-flush (direct) OR copy-out (fallback)
     VkCommandBuffer copyCb0 = VK_NULL_HANDLE;     // GPU0 copy peerSwapImage0/xferBuf[0] -> realSwapImage0
 
-    uint32_t frameSplitY = 0;        // SFR splitY recorded for the frame in this slot
-    uint32_t recordedCopySplitY = 0; // SFR splitY currently encoded in copyCb0
+    uint32_t frameSplitY = 0;           // SFR splitY recorded for the frame in this slot
+    uint32_t recordedReleaseSplitY = 0; // SFR splitY currently encoded in releaseCb1
+    uint32_t recordedCopySplitY = 0;    // SFR splitY currently encoded in copyCb0
     int ownerGpu = 0; // 0 = GPU0, 1 = GPU1, -1 = SFR (both)
 };
 
@@ -705,6 +753,7 @@ inline CfDescriptorSet::~CfDescriptorSet() {
 
 void cf_sync_all_shadow_memories(CfDevice* dev);
 void cf_trim_userptr_pool(CfDevice* dev, size_t targetMaxBytes);
+void cf_trim_vram_pool(CfDevice* dev, size_t targetMaxBytes);
 void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld = 0);
 void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll);
 void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll);

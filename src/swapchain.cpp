@@ -109,6 +109,85 @@ static void free_thp_host_ram(void* ptr, size_t bytes, bool /*isMalloc*/) {
     munmap(ptr, bytes);
 }
 
+static VkResult record_slot_release_cb1(CfDevice* dev, CfSwapchain* sc, CfSwapchainSlot& slot,
+                                        uint32_t slotIdx, uint32_t splitY) {
+    const bool isSfr = (dev->mode == CfMode::SFR);
+    const uint32_t W = sc->extent.width;
+    const uint32_t H = sc->extent.height;
+    const uint32_t yOff = isSfr ? std::min(splitY, H - 1) : 0;
+    const uint32_t copyH = isSfr ? (H - yOff) : H;
+
+    VkResult r = dev->radv[1].vkResetCommandBuffer(slot.releaseCb1, 0);
+    if (r != VK_SUCCESS) return r;
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    r = dev->radv[1].vkBeginCommandBuffer(slot.releaseCb1, &bi);
+    if (r != VK_SUCCESS) return r;
+
+    const bool tsRelease = ((isSfr || cf_get_config().stats) && sc->sfrQueryPool[1] != VK_NULL_HANDLE);
+    if (tsRelease) {
+        dev->radv[1].vkCmdResetQueryPool(slot.releaseCb1, sc->sfrQueryPool[1], slotIdx * 4 + 2, 2);
+        dev->radv[1].vkCmdWriteTimestamp(slot.releaseCb1, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                         sc->sfrQueryPool[1], slotIdx * 4 + 2);
+    }
+
+    if (slot.directUserptrImage) {
+        VkImageMemoryBarrier flush1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        flush1.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        flush1.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        flush1.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        flush1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        flush1.image = slot.peerSwapImage1;
+        flush1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        dev->radv[1].vkCmdPipelineBarrier(slot.releaseCb1, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                          VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                          0, 0, nullptr, 0, nullptr, 1, &flush1);
+    } else {
+        // Detile peerSwapImage1 -> xferBuf[1] (0.16ms AFR / 0.10ms SFR in local GDDR5 VRAM when SDMA is active!)
+        // In SFR mode, copy ONLY GPU1's bottom band [yOff .. H) into bufferOffset = 0 (page-aligned!).
+        VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b1.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b1.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b1.image = slot.peerSwapImage1;
+        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        dev->radv[1].vkCmdPipelineBarrier(slot.releaseCb1, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
+
+        VkBufferImageCopy bic{};
+        bic.bufferOffset = 0;
+        bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bic.imageOffset = {0, (int32_t)yOff, 0};
+        bic.imageExtent = {W, copyH, 1};
+        dev->radv[1].vkCmdCopyImageToBuffer(slot.releaseCb1, slot.peerSwapImage1,
+                                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.xferBuf[1], 1, &bic);
+
+        b1.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b1.dstAccessMask = 0;
+        b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkBufferMemoryBarrier bb1{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        bb1.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bb1.dstAccessMask = slot.sdma.active ? VK_ACCESS_MEMORY_READ_BIT : VK_ACCESS_HOST_READ_BIT;
+        bb1.buffer = slot.xferBuf[1];
+        bb1.offset = 0;
+        bb1.size = VK_WHOLE_SIZE;
+        dev->radv[1].vkCmdPipelineBarrier(
+            slot.releaseCb1, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            slot.sdma.active ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+                             : (VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT),
+            0, 0, nullptr, 1, &bb1, 1, &b1);
+    }
+
+    if (tsRelease) {
+        dev->radv[1].vkCmdWriteTimestamp(slot.releaseCb1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                         sc->sfrQueryPool[1], slotIdx * 4 + 3);
+    }
+    r = dev->radv[1].vkEndCommandBuffer(slot.releaseCb1);
+    if (r == VK_SUCCESS) slot.recordedReleaseSplitY = yOff;
+    return r;
+}
+
 static VkResult record_slot_copy_cb0(CfDevice* dev, CfSwapchain* sc, CfSwapchainSlot& slot, uint32_t slotIdx, uint32_t splitY) {
     const bool isSfr = (dev->mode == CfMode::SFR);
     const uint32_t W = sc->extent.width;
@@ -122,7 +201,7 @@ static VkResult record_slot_copy_cb0(CfDevice* dev, CfSwapchain* sc, CfSwapchain
     r = dev->radv[0].vkBeginCommandBuffer(slot.copyCb0, &bi);
     if (r != VK_SUCCESS) return r;
 
-    bool tsCopy = (isSfr && sc->sfrQueryPool[0] != VK_NULL_HANDLE);
+    bool tsCopy = ((isSfr || cf_get_config().stats) && sc->sfrQueryPool[0] != VK_NULL_HANDLE);
     if (tsCopy) {
         dev->radv[0].vkCmdResetQueryPool(slot.copyCb0, sc->sfrQueryPool[0], slotIdx * 4 + 2, 2);
         dev->radv[0].vkCmdWriteTimestamp(slot.copyCb0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -191,7 +270,7 @@ static VkResult record_slot_copy_cb0(CfDevice* dev, CfSwapchain* sc, CfSwapchain
             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b0);
 
         VkBufferImageCopy bic{};
-        bic.bufferOffset = (VkDeviceSize)yOff * W * format_bpp(sc->format);
+        bic.bufferOffset = 0; // Matches releaseCb1 & page-aligned SDMA offset 0!
         bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         bic.imageOffset = {0, (int32_t)yOff, 0};
         bic.imageExtent = {W, copyH, 1};
@@ -443,12 +522,13 @@ static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwa
         if (r != VK_SUCCESS) return r;
 
         size_t rawBytes = (size_t)W * H * bpp;
-        const bool dmabufOk = cf_get_config().xfer_dmabuf && cf_create_dmabuf_staging(dev, slot, rawBytes);
-        if (!dmabufOk &&
+        const bool sdmaOk = cf_sdma_init_slot(dev, slot, rawBytes);
+        const bool dmabufOk = !sdmaOk && cf_get_config().xfer_dmabuf && cf_create_dmabuf_staging(dev, slot, rawBytes);
+        if (!sdmaOk && !dmabufOk &&
             !alloc_thp_host_ram(rawBytes, slot.xferHostPtr, slot.xferHostBytes, slot.xferHostIsMalloc))
             return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-        for (int g = 0; g < 2 && !dmabufOk; ++g) {
+        for (int g = 0; g < 2 && !sdmaOk && !dmabufOk; ++g) {
             VkExternalMemoryBufferCreateInfo extB{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
             extB.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
             VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &extB};
@@ -542,70 +622,13 @@ static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwa
     r = dev->radv[0].vkAllocateCommandBuffers(dev->real[0], &cbai, &slot.copyCb0);
     if (r != VK_SUCCESS) return r;
 
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    r = dev->radv[1].vkBeginCommandBuffer(slot.releaseCb1, &bi);
-    if (r != VK_SUCCESS) return r;
-    // Time GPU1's release (the cross-GPU readback) with the spare query pair, so
-    // its cost is measured rather than inferred from a latency difference.
-    const bool tsRelease = (cf_get_config().stats && sc->sfrQueryPool[1] != VK_NULL_HANDLE);
-    if (tsRelease) {
-        dev->radv[1].vkCmdResetQueryPool(slot.releaseCb1, sc->sfrQueryPool[1], idx * 4 + 2, 2);
-        dev->radv[1].vkCmdWriteTimestamp(slot.releaseCb1, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                        sc->sfrQueryPool[1], idx * 4 + 2);
-    }
-    if (slot.directUserptrImage) {
-        // v2.0 Direct-to-Userptr: ZERO PIXEL COPY! Only a 0.07ms CB/L2 cache flush to RAM!
-        VkImageMemoryBarrier flush1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        flush1.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        flush1.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        flush1.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        flush1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        flush1.image = slot.peerSwapImage1;
-        flush1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        dev->radv[1].vkCmdPipelineBarrier(slot.releaseCb1, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                          VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                          0, 0, nullptr, 0, nullptr, 1, &flush1);
-    } else {
-        // Fallback 2-copy: copy peerSwapImage1 -> xferBuf[1]
-        VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b1.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        b1.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        b1.image = slot.peerSwapImage1;
-        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        dev->radv[1].vkCmdPipelineBarrier(slot.releaseCb1, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
-
-        VkBufferImageCopy bic{};
-        bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        bic.imageOffset = {0, 0, 0};
-        bic.imageExtent = {W, H, 1};
-        dev->radv[1].vkCmdCopyImageToBuffer(slot.releaseCb1, slot.peerSwapImage1,
-                                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.xferBuf[1], 1, &bic);
-
-        b1.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        b1.dstAccessMask = 0;
-        b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        b1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        VkBufferMemoryBarrier bb1{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        bb1.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        bb1.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        bb1.buffer = slot.xferBuf[1];
-        bb1.offset = 0;
-        bb1.size = VK_WHOLE_SIZE;
-        dev->radv[1].vkCmdPipelineBarrier(slot.releaseCb1, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                          VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                          0, 0, nullptr, 1, &bb1, 1, &b1);
-    }
-    if (tsRelease) {
-        dev->radv[1].vkCmdWriteTimestamp(slot.releaseCb1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                        sc->sfrQueryPool[1], idx * 4 + 3);
-    }
-    r = dev->radv[1].vkEndCommandBuffer(slot.releaseCb1);
-    if (r != VK_SUCCESS) return r;
-
     slot.frameSplitY = sc->sfrSplitY;
+    if (dev->mode == CfMode::SFR && slot.sdma.active) {
+        uint32_t yOff = std::min(sc->sfrSplitY, H - 1);
+        cf_sdma_update_slot_bytes(dev, slot, (size_t)(H - yOff) * W * bpp);
+    }
+    r = record_slot_release_cb1(dev, sc, slot, idx, sc->sfrSplitY);
+    if (r != VK_SUCCESS) return r;
     return record_slot_copy_cb0(dev, sc, slot, idx, sc->sfrSplitY);
 }
 
@@ -625,15 +648,13 @@ static void update_sfr_dynamic_balance(CfDevice* dev, CfSwapchain* sc, uint32_t 
     if (!sc->sfrQueryPool[0] || !sc->sfrQueryPool[1]) return;
     if (slotIdx >= sc->sfrQueryWritten.size() || !sc->sfrQueryWritten[slotIdx]) return;
 
-    uint64_t q0[4] = {}, q1[2] = {};
+    uint64_t q0[4] = {}, q1[4] = {};
     VkResult r0 = dev->radv[0].vkGetQueryPoolResults(
         dev->real[0], sc->sfrQueryPool[0], slotIdx * 4, 4, sizeof(q0), q0, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
     VkResult r1 = dev->radv[1].vkGetQueryPoolResults(
-        dev->real[1], sc->sfrQueryPool[1], slotIdx * 4, 2, sizeof(q1), q1, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        dev->real[1], sc->sfrQueryPool[1], slotIdx * 4, 4, sizeof(q1), q1, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
     sc->sfrQueryWritten[slotIdx] = false;
     if (r0 != VK_SUCCESS || r1 != VK_SUCCESS) {
-        // Read without WAIT_BIT: VK_NOT_READY here silently disables the whole
-        // dynamic balancer, which is indistinguishable from "already balanced".
         if (cfg.stats || cfg.debug) {
             static std::atomic<uint32_t> nrdy{0};
             if (nrdy.fetch_add(1, std::memory_order_relaxed) < 3)
@@ -646,66 +667,73 @@ static void update_sfr_dynamic_balance(CfDevice* dev, CfSwapchain* sc, uint32_t 
             static std::atomic<uint32_t> zero{0};
             if (zero.fetch_add(1, std::memory_order_relaxed) < 3)
                 CF_INFO("SFR balancer timestamps unusable: q0=[%llu %llu %llu %llu] "
-                        "q1=[%llu %llu] period0=%.4f period1=%.4f",
+                        "q1=[%llu %llu %llu %llu] period0=%.4f period1=%.4f",
                         (unsigned long long)q0[0], (unsigned long long)q0[1],
                         (unsigned long long)q0[2], (unsigned long long)q0[3],
                         (unsigned long long)q1[0], (unsigned long long)q1[1],
+                        (unsigned long long)q1[2], (unsigned long long)q1[3],
                         sc->timestampPeriodNs[0], sc->timestampPeriodNs[1]);
         }
         return;
     }
 
-    double g0RenderMs = (double)(q0[1] - q0[0]) * sc->timestampPeriodNs[0] * 1e-6;
-    double g0CopyMs   = (q0[3] > q0[2]) ? ((double)(q0[3] - q0[2]) * sc->timestampPeriodNs[0] * 1e-6) : 0.0;
-    double g0TotalMs  = g0RenderMs + g0CopyMs;
-    double g1TotalMs  = (double)(q1[1] - q1[0]) * sc->timestampPeriodNs[1] * 1e-6;
-    if (g0TotalMs <= 0.05 || g1TotalMs <= 0.05 || g0TotalMs > 250.0 || g1TotalMs > 250.0) {
+    double g0RenderMs  = (double)(q0[1] - q0[0]) * sc->timestampPeriodNs[0] * 1e-6;
+    double g0CopyMs    = (q0[3] > q0[2]) ? ((double)(q0[3] - q0[2]) * sc->timestampPeriodNs[0] * 1e-6) : 0.0;
+    double g1RenderMs  = (double)(q1[1] - q1[0]) * sc->timestampPeriodNs[1] * 1e-6;
+    double g1ReleaseMs = (q1[3] > q1[2]) ? ((double)(q1[3] - q1[2]) * sc->timestampPeriodNs[1] * 1e-6) : 0.0;
+
+    // With >=2 frames in flight, GPU1 does not execute copyCb0 so it naturally runs ahead of GPU0
+    // by the async SDMA flight time; balancing total ring busy time on GPU0 (render + local VRAM retile)
+    // against GPU1 (render + local VRAM detile) keeps both 3D engines at ~100% utilization!
+    double g0EffectiveMs = g0RenderMs + g0CopyMs;
+    double g1EffectiveMs = g1RenderMs + g1ReleaseMs;
+    if ((g0EffectiveMs + g1EffectiveMs) <= 0.05 || g0EffectiveMs < 0.0 || g1EffectiveMs < 0.0 ||
+        g0EffectiveMs > 500.0 || g1EffectiveMs > 500.0) {
         if (cfg.stats || cfg.debug) {
             static std::atomic<uint32_t> rng{0};
             if (rng.fetch_add(1, std::memory_order_relaxed) < 3)
-                CF_INFO("SFR balancer out of range: g0 render=%.3f copy=%.3f total=%.3f "
-                        "g1=%.3f ms (period=%.4f/%.4f) q0=[%llu %llu %llu %llu] q1=[%llu %llu]",
-                        g0RenderMs, g0CopyMs, g0TotalMs, g1TotalMs,
-                        sc->timestampPeriodNs[0], sc->timestampPeriodNs[1],
-                        (unsigned long long)q0[0], (unsigned long long)q0[1],
-                        (unsigned long long)q0[2], (unsigned long long)q0[3],
-                        (unsigned long long)q1[0], (unsigned long long)q1[1]);
+                CF_INFO("SFR balancer out of range: g0 render=%.3f copy=%.3f | g1 render=%.3f rel=%.3f ms",
+                        g0RenderMs, g0CopyMs, g1RenderMs, g1ReleaseMs);
         }
         return;
     }
 
-    sc->emaGpu0Ms = (sc->emaGpu0Ms == 0.0) ? g0TotalMs : (0.85 * sc->emaGpu0Ms + 0.15 * g0TotalMs);
-    sc->emaGpu1Ms = (sc->emaGpu1Ms == 0.0) ? g1TotalMs : (0.85 * sc->emaGpu1Ms + 0.15 * g1TotalMs);
+    sc->emaGpu0Ms = (sc->emaGpu0Ms == 0.0) ? g0EffectiveMs : (0.75 * sc->emaGpu0Ms + 0.25 * g0EffectiveMs);
+    sc->emaGpu1Ms = (sc->emaGpu1Ms == 0.0) ? g1EffectiveMs : (0.75 * sc->emaGpu1Ms + 0.25 * g1EffectiveMs);
 
-    // Split the per-frame GPU cost into its render and handoff-copy halves.
-    // Which half dominates decides whether to tune the transfer path or the
-    // render distribution, so make it observable rather than guessed at.
     if (cfg.stats) {
         static std::atomic<uint32_t> dbgTick{0};
         if ((dbgTick.fetch_add(1, std::memory_order_relaxed) % 64) == 0)
-            CF_INFO("STATS [%s] GPU0 render=%.2f ms copy=%.2f ms total=%.2f ms | "
-                    "GPU1 render=%.2f ms | splitY=%u/%u",
-                    cf_mode_name(dev->mode), g0RenderMs, g0CopyMs, g0TotalMs,
-                    g1TotalMs, sc->sfrSplitY, sc->extent.height);
+            CF_INFO("STATS [%s] GPU0 render=%.2f copy=%.2f busy=%.2f ms | GPU1 render=%.2f rel=%.2f busy=%.2f ms | splitY=%u/%u",
+                    cf_mode_name(dev->mode), g0RenderMs, g0CopyMs, g0EffectiveMs,
+                    g1RenderMs, g1ReleaseMs, g1EffectiveMs,
+                    sc->sfrSplitY, sc->extent.height);
     }
 
-    if (++sc->sfrFramesSinceAdjust < 16) return;
+    double diffFrac = (sc->emaGpu1Ms - sc->emaGpu0Ms) / (sc->emaGpu0Ms + sc->emaGpu1Ms);
+    const uint64_t adjustInterval = (std::fabs(diffFrac) > 0.20) ? 4 : 8;
+    if (++sc->sfrFramesSinceAdjust < adjustInterval) return;
     sc->sfrFramesSinceAdjust = 0;
 
-    // Proportional step toward equal GPU0 (render+copy) vs GPU1 (render) time
-    double diffFrac = (sc->emaGpu1Ms - sc->emaGpu0Ms) / (sc->emaGpu0Ms + sc->emaGpu1Ms);
-    if (std::fabs(diffFrac) < 0.025) return; // deadband: within 2.5% is optimal
+    if (std::fabs(diffFrac) < 0.020) return; // deadband: within 2.0% is optimal
 
     const uint32_t H = sc->extent.height;
-    int32_t deltaPx = (int32_t)std::round(diffFrac * 0.35 * (double)H);
-    int32_t minY = std::max<int32_t>(16, (int32_t)(H * 0.30f));
-    int32_t maxY = std::min<int32_t>((int32_t)H - 16, (int32_t)(H * 0.70f));
+    if (H < 32) return;
+    // Subdivide the slower GPU's active band (binary-search convergence without edge overshoot!)
+    const double activeSpan = (diffFrac < 0.0) ? (double)sc->sfrSplitY : (double)(H - sc->sfrSplitY);
+    int32_t deltaPx = (int32_t)std::round(diffFrac * 0.50 * activeSpan);
+    int32_t minY = 16;
+    int32_t maxY = (int32_t)H - 16;
     int32_t nextY = std::clamp((int32_t)sc->sfrSplitY + deltaPx, minY, maxY);
-    nextY = (nextY + 8) & ~15; // align to 16-pixel macrotile boundary!
-    if ((uint32_t)nextY != sc->sfrSplitY && nextY >= minY && nextY <= maxY) {
+    nextY = (H >= 128) ? ((nextY + 8) & ~15) : ((nextY + 2) & ~3);
+    nextY = std::clamp(nextY, minY, maxY);
+    if ((uint32_t)nextY != sc->sfrSplitY) {
         sc->sfrSplitY = (uint32_t)nextY;
-        CF_LOG("SFR Auto-Balance: splitY=%u/%u (%.1f%%) [GPU0=%.2fms GPU1=%.2fms]",
-               sc->sfrSplitY, H, 100.0 * sc->sfrSplitY / H, sc->emaGpu0Ms, sc->emaGpu1Ms);
+        // Reset EMA after moving splitY so subsequent adjustments only sample the new split geometry
+        sc->emaGpu0Ms = 0.0;
+        sc->emaGpu1Ms = 0.0;
+        CF_LOG("SFR Auto-Balance: splitY=%u/%u (%.1f%%) [diff=%.1f%%]",
+               sc->sfrSplitY, H, 100.0 * sc->sfrSplitY / H, diffFrac * 100.0);
     }
 }
 
@@ -727,6 +755,7 @@ static void destroy_swapchain_resources(CfDevice* dev, CfSwapchain* sc,
             if (slot.xferBuf[g]) dev->radv[g].vkDestroyBuffer(dev->real[g], slot.xferBuf[g], nullptr);
             if (slot.xferMem[g]) dev->radv[g].vkFreeMemory(dev->real[g], slot.xferMem[g], nullptr);
         }
+        cf_sdma_destroy_slot(dev, slot);
         if (slot.peerSwapImage1) dev->radv[1].vkDestroyImage(dev->real[1], slot.peerSwapImage1, nullptr);
         if (slot.peerSwapMem1) dev->radv[1].vkFreeMemory(dev->real[1], slot.peerSwapMem1, nullptr);
         if (slot.xferHostPtr) free_thp_host_ram(slot.xferHostPtr, slot.xferHostBytes, slot.xferHostIsMalloc);
@@ -855,15 +884,18 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSwapchainKHR(
     if (r != VK_SUCCESS) return fail(r);
     dev->swapchainCount.fetch_add(1);
 
+    const bool sdmaActive = sc->peerReady && !sc->slots.empty() && sc->slots[0].sdma.active;
     CF_INFO("Created Dual-GPU Swapchain %ux%u (%u images, fmt=%d, pm=%d[req=%d], mode=%s, xfer=%s)",
             sc->extent.width, sc->extent.height, imgCount, (int)sc->format,
             (int)ci.presentMode, (int)pCreateInfo->presentMode,
             cf_mode_name(dev->mode),
             !sc->peerReady ? "OFF" :
             (sc->directPeerActive ? (cfg.swapchain_thp ? "Direct-OPTIMAL-THP (Zero-Copy-Out!)" : "Direct-OPTIMAL-Userptr (Zero-Copy-Out!)")
-                                  : (cfg.afr_overlap_copy && dev->mode == CfMode::AFR
-                                     ? "VRAM-Render + Pipelined-Overlap-DMA"
-                                     : "VRAM-Render + Userptr-DMA")));
+                                  : (sdmaActive
+                                     ? "VRAM-Render + Hardware-Async-SDMA (si_dma)"
+                                     : (cfg.afr_overlap_copy && dev->mode == CfMode::AFR
+                                        ? "VRAM-Render + Pipelined-Overlap-DMA"
+                                        : "VRAM-Render + Userptr-DMA"))));
 
     *pSwapchain = reinterpret_cast<VkSwapchainKHR>(sc);
     return VK_SUCCESS;
@@ -1145,6 +1177,8 @@ static void maybe_dump_presented_frame(CfDevice* dev, CfQueue* q, CfSwapchain* s
     dev->radv[0].vkDestroyBuffer(dev->real[0], buf, nullptr);
 }
 
+static void cf_probe_afr_frame_cost(CfDevice* dev, CfSwapchain* sc, uint32_t slotIdx);
+
 VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* q) {
     auto* sc = q->pendingPresent;
     if (!sc) return VK_SUCCESS;
@@ -1189,6 +1223,7 @@ VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* q) {
     pi.pSwapchains = &sc->real[0];
     pi.pImageIndices = &oddIdx;
     VkResult result = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
+    cf_probe_afr_frame_cost(dev, sc, oddIdx);
     if (result == VK_ERROR_DEVICE_LOST) return cf_device_lost(dev, "deferred present", 0, result);
     if (result != VK_SUCCESS) sc->pendingResult.store(result);
     return result;
@@ -1200,6 +1235,7 @@ VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* q) {
 // read issued in the same submission as the write returns VK_NOT_READY, and
 // clearing the flag there would discard the sample permanently.
 static void cf_probe_afr_frame_cost(CfDevice* dev, CfSwapchain* sc, uint32_t slotIdx) {
+    if (dev->mode == CfMode::SFR) return; // SFR timestamps belong to update_sfr_dynamic_balance!
     const auto& cfg = cf_get_config();
     if (!(cfg.stats || cfg.debug)) return;
     if (slotIdx >= sc->sfrQueryWritten.size() || !sc->sfrQueryWritten[slotIdx]) return;
@@ -1373,7 +1409,26 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         }
     }
 
-    // Step 1 on GPU1: DMA copy-out (or cache flush) -> signal SYNC_FD!
+    // Re-record SFR half-frame releaseCb1, SDMA byte range, and copyCb0 ONLY when dynamic splitY changed!
+    // Safe because cf_vkAcquireNextImageKHR already waited on slot.copyDoneFence0 before reusing this slot.
+    if (isSfr) {
+        const uint32_t H = sc->extent.height;
+        const uint32_t yOff = std::min(slot.frameSplitY, H - 1);
+        if (slot.recordedReleaseSplitY != yOff) {
+            VkResult rec1 = record_slot_release_cb1(dev, sc, slot, imgIdx, yOff);
+            if (rec1 != VK_SUCCESS) return cf_device_lost(dev, "record frame release", 1, rec1);
+        }
+        if (slot.sdma.active) {
+            size_t copyBytes = (size_t)(H - yOff) * sc->extent.width * format_bpp(sc->format);
+            cf_sdma_update_slot_bytes(dev, slot, copyBytes);
+        }
+        if (slot.recordedCopySplitY != yOff) {
+            VkResult rec0 = record_slot_copy_cb0(dev, sc, slot, imgIdx, yOff);
+            if (rec0 != VK_SUCCESS) return cf_device_lost(dev, "record frame copy", 0, rec0);
+        }
+    }
+
+    // Step 1 on GPU1: local VRAM detile (when SDMA active) or DMA copy-out -> signal SYNC_FD!
     VkSubmitInfo si1{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si1.waitSemaphoreCount = w1Cnt;
     si1.pWaitSemaphores = w1Cnt ? waits1 : nullptr;
@@ -1384,14 +1439,18 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     si1.pSignalSemaphores = &slot.handoffSem1;
 
     const auto& cfg = cf_get_config();
-    // Submit the release before returning. The copy and WSI present can still
-    // overlap the next frame, but a failed release must reach the application.
     VkResult r1 = dev->radv[1].vkQueueSubmit(q->real[1], 1, &si1, VK_NULL_HANDLE);
     if (r1 != VK_SUCCESS) return cf_device_lost(dev, "submit frame release", 1, r1);
-    VkResult handoff = cf_transfer_signal(dev, q, 1, slot.handoffSem1, slot.handoffSem0);
+    VkResult handoff = slot.sdma.active
+        ? cf_sdma_submit_handoff(dev, q, slot)
+        : cf_transfer_signal(dev, q, 1, slot.handoffSem1, slot.handoffSem0);
     if (handoff != VK_SUCCESS) return handoff;
 
-    if (!isSfr && !sc->directPeerActive && cfg.afr_overlap_copy && !cfg.afr_pace &&
+    // Pipelined AFR overlap: GPU1 detile + dual-GPU async SDMA are already running in hardware!
+    // Deferring the 0.16ms GPU0 local-VRAM retile + WSI flip until after the next Even frame is
+    // submitted prevents GPU0's single GFX ring from stalling on SDMA flight time when maxLag == 2,
+    // while CPU-budget-aware pacing below still spaces frame delivery evenly at T/2!
+    if (!isSfr && !sc->directPeerActive && cfg.afr_overlap_copy && (slot.sdma.active || !cfg.afr_pace) &&
         cfg.dump_frame < 0 && pPresentInfo->pResults == nullptr && sc->slots.size() >= 4) {
         q->pendingPresent = sc;
         sc->pendingOddImgIdx = imgIdx;
@@ -1402,10 +1461,30 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
             cf_seal_and_sweep_deferred(dev, q, false);
         }
+        const bool doPace = cfg.afr_pace && dev->emaEvenPeriodSec > 0.0015 && dev->hasLastPresent;
+        const auto evenT = dev->lastEvenPresentTime;
+        const double evenPeriod = dev->emaEvenPeriodSec;
         dev->lastPresentTime = std::chrono::steady_clock::now();
         dev->hasLastPresent = true;
         cf_report_telemetry_if_due(dev);
-        return dev->lost.load() ? VK_ERROR_DEVICE_LOST : prevOddRes;
+        VkResult outRes = dev->lost.load() ? VK_ERROR_DEVICE_LOST : prevOddRes;
+        lock.unlock();
+
+        if (doPace && outRes >= 0) {
+            auto now = std::chrono::steady_clock::now();
+            double cpuElapsedSec = std::chrono::duration<double>(now - evenT).count();
+            double midSec  = evenPeriod * (double)cfg.pace_factor;
+            double safeSec = evenPeriod - 1.35 * std::max(0.0, cpuElapsedSec);
+            double waitSec = std::min(midSec, safeSec);
+            if (waitSec > cpuElapsedSec + 0.00015) {
+                auto target = evenT + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<double>(waitSec));
+                if (target > now) {
+                    std::this_thread::sleep_until(target);
+                }
+            }
+        }
+        return outRes;
     }
 
     waits0[w0Cnt] = slot.handoffSem0;
@@ -1418,13 +1497,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         slot.wsiAcquirePending = false;
     }
 
-    // Re-record copyCb0 ONLY if dynamic SFR splitY changed since this slot was last recorded
-    if (isSfr && slot.recordedCopySplitY != slot.frameSplitY) {
-        VkResult record = record_slot_copy_cb0(dev, sc, slot, imgIdx, slot.frameSplitY);
-        if (record != VK_SUCCESS) return cf_device_lost(dev, "record frame copy", 0, record);
-    }
-
-    // Step 3 on GPU0: 1-copy peerSwapImage0 -> realSwapImage0 (~1.0ms @ 1080p AFR, ~0.59ms @ 1080p SFR)!
+    // Step 3 on GPU0: retile xferBuf[0] -> realSwapImage0 (0.16ms AFR / 0.11ms SFR in local GDDR5 VRAM!)
     VkResult reset = dev->radv[0].vkResetFences(dev->real[0], 1, &slot.copyDoneFence0);
     if (reset != VK_SUCCESS) return cf_device_lost(dev, "reset copy fence", 0, reset);
     VkSubmitInfo si0{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1439,15 +1512,23 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     if (r0 != VK_SUCCESS) return cf_device_lost(dev, "submit frame copy", 0, r0);
     slot.copyInFlight = true;
 
-    // Optional AFR Frame Pacer: release submitMutex while sleeping so worker submit threads aren't stalled!
-    if (!isSfr && cf_get_config().afr_pace && dev->emaEvenPeriodSec > 0.002 && dev->hasLastPresent) {
-        auto target = dev->lastPresentTime + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(dev->emaEvenPeriodSec * cf_get_config().pace_factor));
+    // CPU-budget-aware AFR Frame Pacer: paces GPU-bound odd frames to exact half-period spacing
+    // without ever encroaching on CPU preparation time for CPU-heavy / streaming frames!
+    if (!isSfr && cfg.afr_pace && dev->emaEvenPeriodSec > 0.0015 && dev->hasLastPresent) {
         auto now = std::chrono::steady_clock::now();
-        if (target > now) {
-            lock.unlock();
-            std::this_thread::sleep_until(target);
-            lock.lock();
+        double cpuElapsedSec = std::chrono::duration<double>(now - dev->lastEvenPresentTime).count();
+        double midSec  = dev->emaEvenPeriodSec * (double)cfg.pace_factor;
+        double safeSec = dev->emaEvenPeriodSec - 1.35 * std::max(0.0, cpuElapsedSec);
+        double waitSec = std::min(midSec, safeSec);
+        if (waitSec > cpuElapsedSec + 0.00015) {
+            auto target = dev->lastEvenPresentTime +
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<double>(waitSec));
+            if (target > now) {
+                lock.unlock();
+                std::this_thread::sleep_until(target);
+                lock.lock();
+            }
         }
     }
 

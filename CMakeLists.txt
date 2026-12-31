@@ -4,6 +4,9 @@ project(d500-crossfire LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
 option(BUILD_BENCH "Build the cf-bench multi-GPU raymarcher benchmark" ON)
 
@@ -31,6 +34,21 @@ if(NOT VK_HEADERS_DIR OR NOT VK_XML_PATH)
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(LIBDRM_AMDGPU QUIET libdrm_amdgpu)
+    pkg_check_modules(LIBDRM QUIET libdrm)
+endif()
+if(NOT LIBDRM_AMDGPU_FOUND)
+    find_library(DRM_AMDGPU_LIB NAMES drm_amdgpu)
+    find_library(DRM_LIB NAMES drm)
+    find_path(DRM_INCLUDE_DIR NAMES amdgpu.h PATH_SUFFIXES libdrm)
+    if(DRM_AMDGPU_LIB AND DRM_LIB AND DRM_INCLUDE_DIR)
+        set(LIBDRM_AMDGPU_FOUND TRUE)
+        set(LIBDRM_AMDGPU_LIBRARIES "${DRM_AMDGPU_LIB}" "${DRM_LIB}")
+        set(LIBDRM_AMDGPU_INCLUDE_DIRS "${DRM_INCLUDE_DIR}")
+    endif()
+endif()
 
 # Regenerate Vulkan dispatch/unwrap tables whenever vk.xml or gen_dispatch.py changes
 set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/gen")
@@ -49,6 +67,7 @@ add_library(vulkan_d500_crossfire SHARED
     src/resources.cpp
     src/cmdbuf.cpp
     src/sync.cpp
+    src/sdma.cpp
     src/swapchain.cpp
     "${GEN_DIR}/cf_mirror_gen.cpp"
 )
@@ -57,10 +76,23 @@ target_include_directories(vulkan_d500_crossfire PRIVATE
     "${VK_HEADERS_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${GEN_DIR}"
+    ${LIBDRM_AMDGPU_INCLUDE_DIRS}
+    ${LIBDRM_INCLUDE_DIRS}
 )
+
+if(LIBDRM_AMDGPU_FOUND)
+    target_compile_definitions(vulkan_d500_crossfire PRIVATE CF_HAVE_AMDGPU_SDMA=1)
+    set(CF_SDMA_LIBS ${LIBDRM_AMDGPU_LIBRARIES} ${LIBDRM_LIBRARIES})
+else()
+    set(CF_SDMA_LIBS "")
+endif()
 
 target_compile_options(vulkan_d500_crossfire PRIVATE
     -O3
+    -DNDEBUG
+    -fno-plt
+    -flto=auto
+    -mtune=ivybridge
     -Wall
     -Wextra
     -Wno-unused-parameter
@@ -70,7 +102,7 @@ target_compile_options(vulkan_d500_crossfire PRIVATE
 
 # Export ONLY the standard Vulkan ICD loader entry points!
 set_target_properties(vulkan_d500_crossfire PROPERTIES
-    LINK_FLAGS "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/icd.map"
+    LINK_FLAGS "-flto=auto -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/icd.map"
 )
 
 # Find libvulkan_radeon.so and link with --no-as-needed so Steam Pressure Vessel
@@ -79,11 +111,12 @@ find_library(RADV_ICD_LIB NAMES vulkan_radeon HINTS /usr/lib /usr/lib64 /usr/lib
 if(RADV_ICD_LIB)
     target_link_libraries(vulkan_d500_crossfire PRIVATE
         -Wl,--no-as-needed "${RADV_ICD_LIB}" -Wl,--as-needed
+        ${CF_SDMA_LIBS}
         dl pthread
     )
 else()
     message(WARNING "libvulkan_radeon.so not found at configure time; relying on runtime dlopen")
-    target_link_libraries(vulkan_d500_crossfire PRIVATE dl pthread)
+    target_link_libraries(vulkan_d500_crossfire PRIVATE ${CF_SDMA_LIBS} dl pthread)
 endif()
 
 # Generate local ICD manifest pointing to the built .so (in build dir; keep source-tree copy only for in-tree build/)
@@ -138,8 +171,10 @@ if(BUILD_TESTING)
     # The shared library only exports loader symbols, so link its objects directly.
     add_executable(cf-sync-test tests/sync_test.cpp $<TARGET_OBJECTS:vulkan_d500_crossfire>)
     add_dependencies(cf-sync-test vulkan_d500_crossfire)
-    target_include_directories(cf-sync-test PRIVATE "${VK_HEADERS_DIR}" src "${GEN_DIR}")
-    target_link_libraries(cf-sync-test PRIVATE dl pthread)
+    target_compile_options(cf-sync-test PRIVATE -O3 -flto=auto)
+    set_target_properties(cf-sync-test PROPERTIES LINK_FLAGS "-flto=auto")
+    target_include_directories(cf-sync-test PRIVATE "${VK_HEADERS_DIR}" src "${GEN_DIR}" ${LIBDRM_AMDGPU_INCLUDE_DIRS} ${LIBDRM_INCLUDE_DIRS})
+    target_link_libraries(cf-sync-test PRIVATE ${CF_SDMA_LIBS} dl pthread)
     add_test(NAME cf-sync COMMAND cf-sync-test)
     set_tests_properties(cf-sync PROPERTIES TIMEOUT 10)
 

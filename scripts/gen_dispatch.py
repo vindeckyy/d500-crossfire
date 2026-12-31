@@ -165,6 +165,10 @@ HAND_WRITTEN = {
     "vkCreateGraphicsPipelines",
     "vkCreateComputePipelines",
     "vkDestroyPipeline",
+    "vkCreateDescriptorSetLayout",
+    "vkDestroyDescriptorSetLayout",
+    "vkCreatePipelineLayout",
+    "vkDestroyPipelineLayout",
     "vkCreateDescriptorPool",
     "vkDestroyDescriptorPool",
     "vkResetDescriptorPool",
@@ -244,7 +248,13 @@ HAND_WRITTEN = {
     "vkCmdSetScissor",
     "vkCmdSetScissorWithCount",
     "vkCmdSetScissorWithCountEXT",
+    "vkCmdSetViewport",
     "vkCmdBindPipeline",
+    "vkCmdBindVertexBuffers",
+    "vkCmdBindIndexBuffer",
+    "vkCmdPushConstants",
+    "vkCmdBeginTransformFeedbackEXT",
+    "vkCmdEndTransformFeedbackEXT",
     "vkCmdBindDescriptorSets",
     "vkCmdBindDescriptorSets2",
     "vkCmdBindDescriptorSets2KHR",
@@ -916,11 +926,19 @@ def main():
                 f.write(f"    auto* cb = reinterpret_cast<CfCommandBuffer*>({p0_name});\n")
                 if needs_arena:
                     f.write(f"    CfArena arena;\n")
+                f.write(f"    const int ag = cb->activeRecordGpu;\n")
+                f.write(f"    if (ag >= 0) {{\n")
+                f.write(f"        const int g = ag;\n")
+                f.write(f"        auto fn = cb->dev->radv[g].{cname};\n")
+                if info["ret"] == "VkResult":
+                    f.write(f"        return fn ? fn({', '.join(args)}) : VK_SUCCESS;\n")
+                else:
+                    f.write(f"        if (fn) fn({', '.join(args)});\n")
+                    f.write(f"        return;\n")
+                f.write(f"    }}\n")
                 if info["ret"] == "VkResult":
                     f.write(f"    VkResult res = VK_SUCCESS;\n")
-                f.write(f"    int gStart = (cb->activeRecordGpu >= 0) ? cb->activeRecordGpu : 0;\n")
-                f.write(f"    int gEnd   = (cb->activeRecordGpu >= 0) ? (cb->activeRecordGpu + 1) : 2;\n")
-                f.write(f"    for (int g = gStart; g < gEnd; ++g) {{\n")
+                f.write(f"    for (int g = 0; g < 2; ++g) {{\n")
                 f.write(f"        auto fn = cb->dev->radv[g].{cname};\n")
                 f.write(f"        if (!fn) continue;\n")
                 if info["ret"] == "VkResult":
