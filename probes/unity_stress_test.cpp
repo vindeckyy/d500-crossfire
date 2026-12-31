@@ -11,6 +11,10 @@
 #include <vector>
 #include <algorithm>
 
+#ifndef CF_BENCH_SPV_DIR
+#define CF_BENCH_SPV_DIR "build"
+#endif
+
 #define VK_CHECK(expr) do { \
     VkResult _r = (expr); \
     if (_r != VK_SUCCESS && _r != VK_SUBOPTIMAL_KHR) { \
@@ -23,6 +27,10 @@ struct FrameUBO { float time; float aspect; uint32_t iters; uint32_t frameIndex;
 
 static std::vector<uint32_t> read_spv(const char* path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f || f.tellg() <= 0) {
+        std::fprintf(stderr, "Cannot read shader %s.\n", path);
+        std::exit(EXIT_FAILURE);
+    }
     size_t sz = (size_t)f.tellg(); f.seekg(0);
     std::vector<uint32_t> d((sz + 3) / 4); f.read((char*)d.data(), sz); return d;
 }
@@ -34,7 +42,12 @@ static uint32_t find_mem(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bi
 }
 
 int main() {
-    const uint32_t FRAMES = 300;
+    uint32_t framesCfg = 300;
+    if (const char* envF = std::getenv("D500_CF_STRESS_FRAMES")) {
+        int v = std::atoi(envF);
+        if (v > 10) framesCfg = (uint32_t)v;
+    }
+    const uint32_t FRAMES = framesCfg;
     const uint32_t RING = 3;
 
     int scrIdx = 0;
@@ -45,7 +58,7 @@ int main() {
     xcb_screen_t* screen = sit.data;
     xcb_window_t win = xcb_generate_id(conn);
     uint32_t vals[2] = {screen->black_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
-    xcb_create_window(conn, XCB_COPY_FROM_PARENT, win, screen->root, 0, 0, 480, 270, 0,
+    xcb_create_window(conn, XCB_COPY_FROM_PARENT, win, screen->root, 0, 0, 160, 90, 0,
                       XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, vals);
     xcb_map_window(conn, win); xcb_flush(conn);
 
@@ -98,8 +111,8 @@ int main() {
     }
 
     // Shaders from cf-bench
-    auto vsCode = read_spv("build/shader.vert.spv");
-    auto fsCode = read_spv("build/shader.frag.spv");
+    auto vsCode = read_spv(CF_BENCH_SPV_DIR "/shader.vert.spv");
+    auto fsCode = read_spv(CF_BENCH_SPV_DIR "/shader.frag.spv");
     if (vsCode.empty() || fsCode.empty()) { fprintf(stderr, "Missing shaders!\n"); return 1; }
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     VkShaderModule vs, fs;
@@ -247,12 +260,15 @@ int main() {
         VK_CHECK(vkBindBufferMemory(dev, vramDstBuf, vramDstMem, 0));
     }
     VkImage uploadTex; VkDeviceMemory uploadTexMem;
+    constexpr uint32_t UPLOAD_MIP_LEVELS = 6; // 512 -> 256 -> 128 -> 64 -> 32 -> 16
     {
         VkImageCreateInfo imci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         imci.imageType = VK_IMAGE_TYPE_2D; imci.format = VK_FORMAT_R8G8B8A8_UNORM;
-        imci.extent = {512, 512, 1}; imci.mipLevels = 1; imci.arrayLayers = 1;
+        imci.extent = {512, 512, 1}; imci.mipLevels = UPLOAD_MIP_LEVELS; imci.arrayLayers = 1;
         imci.samples = VK_SAMPLE_COUNT_1_BIT; imci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        imci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        // Include COLOR_ATTACHMENT_BIT + TRANSFER_SRC_BIT just like Unity's blit-mipmapped textures!
+        imci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         VK_CHECK(vkCreateImage(dev, &imci, nullptr, &uploadTex));
         VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(dev, uploadTex, &mr);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -262,19 +278,19 @@ int main() {
         VK_CHECK(vkBindImageMemory(dev, uploadTex, uploadTexMem, 0));
     }
 
-    // Uninitialized DEVICE_LOCAL indirect draw buffer: tests RADV_DEBUG=zerovram (must draw 0 verts, NEVER hang on VRAM garbage!)
-    VkBuffer uninitIndirectBuf; VkDeviceMemory uninitIndirectMem;
+    // Indirect arguments must be initialized even when RADV does not zero VRAM.
+    VkBuffer indirectBuf; VkDeviceMemory indirectMem;
     {
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = 4096;
-        bci.usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &uninitIndirectBuf));
-        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, uninitIndirectBuf, &mr);
+        bci.usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &indirectBuf));
+        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, indirectBuf, &mr);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = mr.size;
         mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &uninitIndirectMem));
-        VK_CHECK(vkBindBufferMemory(dev, uninitIndirectBuf, uninitIndirectMem, 0));
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &indirectMem));
+        VK_CHECK(vkBindBufferMemory(dev, indirectBuf, indirectMem, 0));
     }
 
     // Offscreen Depth+Stencil (D32_SFLOAT_S8_UINT HTILE) + Color (CMASK) RenderTarget created dynamically
@@ -378,6 +394,7 @@ int main() {
     // 3-frame-in-flight Unity ring!
     struct FrameSlot {
         VkCommandPool mainPool, secPool;
+        VkCommandBuffer cbs[4], secCb;
         VkDescriptorPool descPool;
         VkFence fence;
         VkEvent ev;
@@ -394,6 +411,14 @@ int main() {
         pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
         VK_CHECK(vkCreateCommandPool(dev, &pci, nullptr, &slots[i].mainPool));
         VK_CHECK(vkCreateCommandPool(dev, &pci, nullptr, &slots[i].secPool));
+        // Allocate 4 primary CBs + 1 secondary CB from this frame's pools!
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cbai.commandPool = slots[i].mainPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 4;
+        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, slots[i].cbs));
+
+        cbai.commandPool = slots[i].secPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY; cbai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &slots[i].secCb));
+
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpci.maxSets = 16; dpci.poolSizeCount = 1; dpci.pPoolSizes = &ps;
@@ -444,7 +469,9 @@ int main() {
 
             VkBuffer b; VkDeviceMemory m;
             VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-            bci.size = 4 * 1024 * 1024;
+            // Alternate 16 MiB + 4 KiB Unity slab allocations with 4 MiB blocks to stress 16.25 MiB userptrPool & VRAM frees!
+            uint64_t iter = gcAllocs.load(std::memory_order_relaxed);
+            bci.size = ((iter % 4) == 0) ? (16ull * 1024 * 1024 + 4096) : (4ull * 1024 * 1024);
             bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             if (vkCreateBuffer(dev, &bci, nullptr, &b) == VK_SUCCESS) {
                 VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, b, &mr);
@@ -586,20 +613,25 @@ int main() {
         vkTrimCommandPool(dev, trimPool, 0);
     };
 
+    bool indirectReady = false;
     auto t0 = std::chrono::steady_clock::now();
     for (uint32_t f = 0; f < FRAMES; ++f) {
-        // 3x mid-flight swapchain recreation (exact Combat Master boot sequence!)
-        if (f == 60 || f == 120 || f == 180) {
+        // Periodic mid-flight swapchain recreations & mass map-asset unload storms across long-haul soaks!
+        if (f == 60 || f == 120 || f == 180 || (f > 300 && (f % 600) == 0)) {
             recreate_swapchain();
         }
-        // 2x mid-flight mass map-asset unload + reload storms (exact 5.5-min match transition pattern!)
-        if (f == 95 || f == 215) {
+        if (f == 95 || f == 215 || (f > 300 && (f % 350) == 0)) {
             run_map_unload_storm(slots[f % RING].mainPool);
         }
 
         uint32_t slotIdx = f % RING;
         FrameSlot& sl = slots[slotIdx];
-        VK_CHECK(vkWaitForFences(dev, 1, &sl.fence, VK_TRUE, UINT64_MAX));
+        if (f >= RING) {
+            VkFence ringFences[RING] = {slots[0].fence, slots[1].fence, slots[2].fence};
+            // Exercise waitAll = VK_FALSE (waitAny) across dual-owned AFR fences!
+            VK_CHECK(vkWaitForFences(dev, RING, ringFences, VK_FALSE, 5000000000ull));
+        }
+        VK_CHECK(vkWaitForFences(dev, 1, &sl.fence, VK_TRUE, 5000000000ull));
 
         // Verify strict Vulkan FIFO fence ordering across asymmetric heavy/light AFR frames:
         // If frame f >= RING, waiting on sl.fence (frame f - RING) means any EVEN OLDER fence must also be signaled!
@@ -607,7 +639,7 @@ int main() {
             fifoChecks++;
         }
 
-        // Verify hardware occlusion & timestamp query results copied via vkCmdCopyQueryPoolResults(WAIT_BIT)!
+        // Verify hardware occlusion & timestamp query results + Mip 5 blitted pixel readback across BOTH GPUs!
         if (sl.hasSubmittedQuery) {
             uint64_t occSamples = queryRbPtr[slotIdx * 2 + 0];
             uint64_t tsVal      = queryRbPtr[slotIdx * 2 + 1];
@@ -615,13 +647,18 @@ int main() {
                 fprintf(stderr, "[unity-stress] FAIL frame %u (slot %u): occlusion query returned 0 samples (dummy overwrite or missed query)!\n", f, slotIdx);
                 return 1;
             }
+            uint8_t expectedByte = (uint8_t)((f - RING) & 0xFF);
+            const uint8_t* mip5Bytes = reinterpret_cast<const uint8_t*>(queryRbPtr) + 2048 + slotIdx * 256;
+            if (expectedByte != 0 && mip5Bytes[0] != expectedByte) {
+                fprintf(stderr, "[unity-stress] FAIL frame %u (slot %u): Mip5 pixel=%u expected=%u (peer vkCmdBlitImage mipgen missing)!\n",
+                        f, slotIdx, (unsigned)mip5Bytes[0], (unsigned)expectedByte);
+                return 1;
+            }
             validOccReads++;
             if (tsVal > 0) validTsReads++;
             queryRbPtr[slotIdx * 2 + 0] = 0;
             queryRbPtr[slotIdx * 2 + 1] = 0;
         }
-
-        VK_CHECK(vkResetFences(dev, 1, &sl.fence));
 
         // Immediately reset CommandPools + DescriptorPool + overwrite staging RAM!
         // Under v2.0.1 this caused INSTANT peer-GPU IB / descriptor / staging use-after-free!
@@ -652,20 +689,23 @@ int main() {
         if (ar == VK_ERROR_OUT_OF_DATE_KHR) { recreate_swapchain(); continue; }
         VK_CHECK(ar);
 
-        // Allocate 4 primary CBs + 1 secondary CB from this frame's pools!
-        VkCommandBuffer cbs[4];
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cbai.commandPool = sl.mainPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 4;
-        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, cbs));
-
-        VkCommandBuffer secCb;
-        cbai.commandPool = sl.secPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY; cbai.commandBufferCount = 1;
-        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &secCb));
+        VK_CHECK(vkResetFences(dev, 1, &sl.fence));
+        auto& cbs = sl.cbs;
+        auto& secCb = sl.secCb;
 
         // CB 0: Pure transfer broadcast CB (NO fence on submit!) -> hits BOTH GPU0 and GPU1!
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VK_CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+        if (!indirectReady) {
+            vkCmdFillBuffer(cbs[0], indirectBuf, 0, sizeof(VkDrawIndirectCommand), 0);
+            VkMemoryBarrier args{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            args.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            args.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+            vkCmdPipelineBarrier(cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &args, 0, nullptr, 0, nullptr);
+            indirectReady = true;
+        }
         VkBufferCopy bc{0, 0, 2 * 1024 * 1024};
         vkCmdCopyBuffer(cbs[0], sl.stagingBuf, vramDstBuf, 1, &bc);
         VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -695,8 +735,7 @@ int main() {
         vkCmdBindDescriptorSets(secCb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &ds, 0, nullptr);
         vkCmdBeginQuery(secCb, occPool, slotIdx, 0);
         vkCmdDraw(secCb, 3, 1, 0, 0);
-        // Zero-initialized VRAM indirect draw (verifies RADV_DEBUG=zerovram executes 0-vert draw without GFX ring hang!)
-        vkCmdDrawIndirect(secCb, uninitIndirectBuf, 0, 1, 16);
+        vkCmdDrawIndirect(secCb, indirectBuf, 0, 1, 16);
         vkCmdEndQuery(secCb, occPool, slotIdx);
         VK_CHECK(vkEndCommandBuffer(secCb));
 
@@ -731,9 +770,58 @@ int main() {
                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
             }
         }
-        // Mid-frame upload BEFORE swapchain pass (triggers lazy uploadCb mirror!)
+        // Mid-frame upload + 6-level vkCmdBlitImage mipmap chain BEFORE swapchain pass (triggers uploadCb mirror!)
         VkBufferCopy bc2{0, 2 * 1024 * 1024, 1024 * 1024};
         vkCmdCopyBuffer(cbs[1], sl.stagingBuf, vramDstBuf, 1, &bc2);
+        {
+            VkImageMemoryBarrier mib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            mib.srcAccessMask = 0; mib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; mib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            mib.image = uploadTex; mib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, UPLOAD_MIP_LEVELS, 0, 1};
+            vkCmdPipelineBarrier(cbs[1], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &mib);
+            VkBufferImageCopy mbic{};
+            mbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            mbic.imageExtent = {512, 512, 1};
+            vkCmdCopyBufferToImage(cbs[1], sl.stagingBuf, uploadTex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &mbic);
+
+            int32_t mw = 512, mh = 512;
+            for (uint32_t mip = 1; mip < UPLOAD_MIP_LEVELS; ++mip) {
+                VkImageMemoryBarrier bSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                bSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                bSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                bSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                bSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                bSrc.image = uploadTex;
+                bSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 1, 0, 1};
+                vkCmdPipelineBarrier(cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1, &bSrc);
+
+                int32_t nw = std::max(1, mw >> 1), nh = std::max(1, mh >> 1);
+                VkImageBlit blit{};
+                blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 0, 1};
+                blit.srcOffsets[1] = {mw, mh, 1};
+                blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1};
+                blit.dstOffsets[1] = {nw, nh, 1};
+                vkCmdBlitImage(cbs[1], uploadTex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               uploadTex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+
+                bSrc.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                bSrc.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                bSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                bSrc.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                vkCmdPipelineBarrier(cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1, &bSrc);
+                mw = nw; mh = nh;
+            }
+            mib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            mib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            mib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            mib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, UPLOAD_MIP_LEVELS - 1, 1, 0, 1};
+            vkCmdPipelineBarrier(cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &mib);
+        }
         VkClearValue cv{}; cv.color.float32[0] = 0.2f; cv.color.float32[1] = 0.3f; cv.color.float32[2] = 0.4f; cv.color.float32[3] = 1.0f;
         VkRenderPassBeginInfo rpb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rpb.renderPass = rpMain; rpb.framebuffer = mainFbs[imgIdx];
@@ -748,13 +836,35 @@ int main() {
         vkCmdSetEvent(cbs[1], sl.ev, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         VK_CHECK(vkEndCommandBuffer(cbs[1]));
 
-        // CB 3: Standalone query-resolve + VkEvent-wait CB (NO draws, NO swapchain -> would have hung PKT3_WAIT_REG_MEM!)
+        // CB 3: Standalone query-resolve + VkEvent-wait + Mip 5 texture readback CB!
         VK_CHECK(vkBeginCommandBuffer(cbs[3], &bi));
         vkCmdWaitEvents(cbs[3], 1, &sl.ev, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                         0, nullptr, 0, nullptr, 0, nullptr);
         vkCmdCopyQueryPoolResults(cbs[3], occPool, slotIdx, 1,
             queryRbBuf, (slotIdx * 2 + 0) * sizeof(uint64_t), sizeof(uint64_t),
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        {
+            VkImageMemoryBarrier rbib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            rbib.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            rbib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            rbib.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            rbib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            rbib.image = uploadTex;
+            rbib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, UPLOAD_MIP_LEVELS - 1, 1, 0, 1};
+            vkCmdPipelineBarrier(cbs[3], VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &rbib);
+            VkBufferImageCopy rbic{};
+            rbic.bufferOffset = 2048 + slotIdx * 256;
+            rbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, UPLOAD_MIP_LEVELS - 1, 0, 1};
+            rbic.imageExtent = {4, 4, 1};
+            vkCmdCopyImageToBuffer(cbs[3], uploadTex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, queryRbBuf, 1, &rbic);
+            rbib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            rbib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            rbib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            rbib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            vkCmdPipelineBarrier(cbs[3], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &rbib);
+        }
         VK_CHECK(vkEndCommandBuffer(cbs[3]));
         sl.hasSubmittedQuery = true;
 
@@ -819,7 +929,7 @@ int main() {
     stopWorkers.store(true);
     gcThread.join();
     for (auto& t : psoThreads) t.join();
-    vkDeviceWaitIdle(dev);
+    VK_CHECK(vkDeviceWaitIdle(dev));
 
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     printf("[unity-stress] PASSED %u frames in %.2fs (%.1f FPS) | occQueries=%llu tsQueries=%llu fifoChecks=%llu | unloaded=%llu GC=%llu PSO=%llu\n",
@@ -851,8 +961,8 @@ int main() {
     vkFreeMemory(dev, rtDepthMem, nullptr);
     vkDestroyImage(dev, rtColorImg, nullptr);
     vkFreeMemory(dev, rtColorMem, nullptr);
-    vkDestroyBuffer(dev, uninitIndirectBuf, nullptr);
-    vkFreeMemory(dev, uninitIndirectMem, nullptr);
+    vkDestroyBuffer(dev, indirectBuf, nullptr);
+    vkFreeMemory(dev, indirectMem, nullptr);
     vkDestroyBuffer(dev, queryRbBuf, nullptr);
     vkFreeMemory(dev, queryRbMem, nullptr);
     vkDestroyQueryPool(dev, occPool, nullptr);

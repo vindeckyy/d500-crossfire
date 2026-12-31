@@ -376,6 +376,34 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkEnumerateDeviceLayerProperties(
 // Virtual Dual-GPU Device Creation & Destruction
 // =============================================================================
 
+static void stop_queue_peer_worker(CfQueue* q) {
+    if (!q || !q->peerWorker.thread.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(q->peerWorker.mtx);
+        q->peerWorker.stop = true;
+    }
+    q->peerWorker.cvWork.notify_one();
+    q->peerWorker.thread.join();
+}
+
+static void destroy_native_devices(CfDevice* dev, const VkAllocationCallbacks* pAllocator) {
+    for (auto* q : dev->queues) stop_queue_peer_worker(q);
+    for (int g = 0; g < 2; ++g) {
+        if (dev->hazardFence[g]) dev->radv[g].vkDestroyFence(dev->real[g], dev->hazardFence[g], nullptr);
+        if (dev->hazardSem[g]) dev->radv[g].vkDestroySemaphore(dev->real[g], dev->hazardSem[g], nullptr);
+        if (dev->internalPool[g]) dev->radv[g].vkDestroyCommandPool(dev->real[g], dev->internalPool[g], nullptr);
+    }
+    for (auto* q : dev->queues) {
+        cf_destroy_bridges(q);
+        delete q;
+    }
+    dev->queues.clear();
+    for (int g = 0; g < 2; ++g) {
+        if (dev->radv[g].vkDestroyDevice) dev->radv[g].vkDestroyDevice(dev->real[g], pAllocator);
+    }
+    delete dev;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDevice(
     VkPhysicalDevice physicalDevice,
     const VkDeviceCreateInfo* pCreateInfo,
@@ -439,25 +467,34 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDevice(
     }
 
     // Create internal command pools & hazard sync primitives on both GPUs
+    auto fail = [&](VkResult r) {
+        destroy_native_devices(dev, pAllocator);
+        return r;
+    };
     for (int g = 0; g < 2; ++g) {
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         pci.queueFamilyIndex = 0;
-        dev->radv[g].vkCreateCommandPool(dev->real[g], &pci, nullptr, &dev->internalPool[g]);
+        VkResult r = dev->radv[g].vkCreateCommandPool(dev->real[g], &pci, nullptr, &dev->internalPool[g]);
+        if (r != VK_SUCCESS) return fail(r);
+        if (!cf_get_config().hazard_sync && cf_get_config().dump_frame < 0) continue;
 
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cbai.commandPool = dev->internalPool[g];
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cbai.commandBufferCount = 1;
-        dev->radv[g].vkAllocateCommandBuffers(dev->real[g], &cbai, &dev->hazardCb[g]);
+        r = dev->radv[g].vkAllocateCommandBuffers(dev->real[g], &cbai, &dev->hazardCb[g]);
+        if (r != VK_SUCCESS) return fail(r);
 
         VkExportSemaphoreCreateInfo esci{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
         esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &esci};
-        dev->radv[g].vkCreateSemaphore(dev->real[g], &sci, nullptr, &dev->hazardSem[g]);
+        r = dev->radv[g].vkCreateSemaphore(dev->real[g], &sci, nullptr, &dev->hazardSem[g]);
+        if (r != VK_SUCCESS) return fail(r);
 
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        dev->radv[g].vkCreateFence(dev->real[g], &fci, nullptr, &dev->hazardFence[g]);
+        r = dev->radv[g].vkCreateFence(dev->real[g], &fci, nullptr, &dev->hazardFence[g]);
+        if (r != VK_SUCCESS) return fail(r);
     }
 
     // Start persistent peer PSO compilation worker thread in dual-GPU modes
@@ -524,21 +561,12 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDevice(VkDevice device, const VkAllocatio
         dev->psoWorkerCv.notify_one();
         dev->psoWorkerThread.join();
     }
-    cf_drain_all_queues_and_deferred(dev);
-    cf_stop_queue_workers(dev);
+    // Device destruction must also release the deferred handles after device loss.
+    if (cf_drain_all_queues_and_deferred(dev) != VK_SUCCESS)
+        cf_flush_deferred_destroys(dev, true);
     cf_trim_userptr_pool(dev, 0);
     cf_destroy_defer_fences(dev);
-    for (int g = 0; g < 2; ++g) {
-        if (dev->hazardFence[g]) dev->radv[g].vkDestroyFence(dev->real[g], dev->hazardFence[g], nullptr);
-        if (dev->hazardSem[g]) dev->radv[g].vkDestroySemaphore(dev->real[g], dev->hazardSem[g], nullptr);
-        if (dev->internalPool[g]) dev->radv[g].vkDestroyCommandPool(dev->real[g], dev->internalPool[g], nullptr);
-    }
-    for (auto* q : dev->queues) delete q;
-    dev->queues.clear();
-    for (int g = 0; g < 2; ++g) {
-        if (dev->radv[g].vkDestroyDevice) dev->radv[g].vkDestroyDevice(dev->real[g], pAllocator);
-    }
-    delete dev;
+    destroy_native_devices(dev, pAllocator);
 }
 
 static CfQueue* get_or_create_queue(CfDevice* dev, uint32_t familyIndex, uint32_t queueIndex) {
@@ -555,97 +583,30 @@ static CfQueue* get_or_create_queue(CfDevice* dev, uint32_t familyIndex, uint32_
     for (int g = 0; g < 2; ++g) {
         dev->radv[g].vkGetDeviceQueue(dev->real[g], familyIndex, queueIndex, &q->real[g]);
     }
-    if (dev->mode != CfMode::SINGLE && dev->hasPeer && cf_get_config().async_submit) {
-        q->asyncEnabled = true;
-        // Dedicated async kernel-CS worker ONLY for headless peer GPU1 (g = 1)!
-        // Keeping WSI-owning GPU0 inline eliminates all WSI Acquire/Present thread ping-pong,
-        // while offloading 100% of GPU1's DRM_IOCTL_AMDGPU_CS syscalls (odd frames, broadcast
-        // uploads, uploadCb mirrors, releaseCb1) onto a second Xeon core in true parallel!
-        for (int g = 1; g < 2; ++g) {
-            q->worker[g].thread = std::thread([q, dev, g]() {
-                auto& w = q->worker[g];
-                while (true) {
-                    CfAsyncTask task;
-                    {
-                        std::unique_lock<std::mutex> lk(w.mtx);
-                        w.cvWork.wait(lk, [&]() { return !w.queue.empty() || w.stop; });
-                        if (w.stop && w.queue.empty()) break;
-                        task = std::move(w.queue.front());
-                        w.queue.pop_front();
-                    }
-
-                    if (task.isPresent) {
-                        const VkSemaphore* pw = (task.presentWaitCnt <= 8)
-                            ? task.inlinePresentWaits : task.heapPresentWaits.data();
-                        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-                        pi.waitSemaphoreCount = task.presentWaitCnt;
-                        pi.pWaitSemaphores = task.presentWaitCnt ? pw : nullptr;
-                        pi.swapchainCount = 1;
-                        pi.pSwapchains = &task.realSwapchain0;
-                        pi.pImageIndices = &task.imageIndex;
-                        VkResult pr = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
-                        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr < 0)
-                            w.lastPresentRes.store((int)pr, std::memory_order_release);
-                    } else if (task.batchCnt == 0) {
-                        if (task.fence != VK_NULL_HANDLE)
-                            dev->radv[g].vkQueueSubmit(q->real[g], 0, nullptr, task.fence);
-                    } else {
-                        VkSubmitInfo stackSubs[2];
-                        VkTimelineSemaphoreSubmitInfo stackTls[2];
-                        std::vector<VkSubmitInfo> heapSubs;
-                        std::vector<VkTimelineSemaphoreSubmitInfo> heapTls;
-                        VkSubmitInfo* subs = stackSubs;
-                        VkTimelineSemaphoreSubmitInfo* tls = stackTls;
-                        if (task.batchCnt > 2) {
-                            heapSubs.resize(task.batchCnt);
-                            heapTls.resize(task.batchCnt);
-                            subs = heapSubs.data();
-                            tls = heapTls.data();
-                        }
-                        const CfAsyncBatch* srcB = (task.batchCnt <= 2) ? task.inlineBatches : task.heapBatches.data();
-                        for (uint32_t i = 0; i < task.batchCnt; ++i) {
-                            const auto& b = srcB[i];
-                            subs[i] = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-                            if (b.waitCnt > 0) {
-                                subs[i].waitSemaphoreCount = b.waitCnt;
-                                subs[i].pWaitSemaphores = (b.waitCnt <= 8) ? b.inlineWaits : b.heapWaits.data();
-                                subs[i].pWaitDstStageMask = (b.waitCnt <= 8) ? b.inlineStages : b.heapStages.data();
-                            }
-                            if (b.cbCnt > 0) {
-                                subs[i].commandBufferCount = b.cbCnt;
-                                subs[i].pCommandBuffers = (b.cbCnt <= 8) ? b.inlineCbs : b.heapCbs.data();
-                            }
-                            if (b.sigCnt > 0) {
-                                subs[i].signalSemaphoreCount = b.sigCnt;
-                                subs[i].pSignalSemaphores = (b.sigCnt <= 8) ? b.inlineSigs : b.heapSigs.data();
-                            }
-                            if (b.hasTimeline) {
-                                tls[i] = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-                                if (b.waitCnt > 0) {
-                                    tls[i].waitSemaphoreValueCount = b.waitCnt;
-                                    tls[i].pWaitSemaphoreValues = (b.waitCnt <= 8) ? b.inlineWaitVals : b.heapWaitVals.data();
-                                }
-                                if (b.sigCnt > 0) {
-                                    tls[i].signalSemaphoreValueCount = b.sigCnt;
-                                    tls[i].pSignalSemaphoreValues = (b.sigCnt <= 8) ? b.inlineSigVals : b.heapSigVals.data();
-                                }
-                                subs[i].pNext = &tls[i];
-                            }
-                        }
-                        dev->radv[g].vkQueueSubmit(q->real[g], task.batchCnt, subs, task.fence);
-                    }
-
-                    {
-                        std::lock_guard<std::mutex> lk(w.mtx);
-                        w.completedSeq.store(task.seq, std::memory_order_release);
-                    }
-                    w.cvDone.notify_all();
-                }
-            });
-        }
+    q->parallelSubmit = dev->mode != CfMode::SINGLE && dev->hasPeer && cf_get_config().async_submit;
+    if (q->parallelSubmit) {
+        q->peerWorker.thread = std::thread([q]() {
+            auto& pw = q->peerWorker;
+            std::unique_lock<std::mutex> lk(pw.mtx);
+            while (true) {
+                pw.cvWork.wait(lk, [&]() { return pw.hasTask || pw.stop; });
+                if (pw.stop && !pw.hasTask) break;
+                auto fn = std::move(pw.task);
+                pw.hasTask = false;
+                lk.unlock();
+                if (fn) fn();
+                lk.lock();
+                pw.doneSeq++;
+                pw.cvDone.notify_one();
+            }
+        });
     }
     dev->queues.push_back(q);
-    if (!dev->primaryQueue) dev->primaryQueue = q;
+    if (!dev->primaryQueue) {
+        dev->primaryQueue = q;
+        if (dev->hasPeer && dev->mode != CfMode::SINGLE)
+            CF_INFO("Checked dual-GPU queue submission enabled (%s)", q->parallelSubmit ? "parallel" : "sequential");
+    }
     return q;
 }
 

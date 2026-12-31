@@ -78,12 +78,14 @@ static size_t align_page(VkDeviceSize sz) {
     return (size_t)((sz + ps - 1) & ~(VkDeviceSize)(ps - 1));
 }
 
-// Tight VMA size classes (16 KB .. 64 MB, 256 KB granularity above 2 MB so 16 MB+4 KB slabs
-// stay 16.25 MB instead of 24 MB!): pools ONLY mmap() VMAs while immediately calling vkFreeMemory
-// on retired BOs -> ZERO munmap() mmu_notifier storms AND ZERO dead BOs in RADV global_bo_list!
+// Tight size classes (16 KB .. 64 MB, 256 KB granularity above 2 MB so 16 MB+4 KB slabs
+// stay 16.25 MB instead of 24 MB!): pools BOTH (hostPtr, hostSize) AND pinned dual-GPU
+// (VkDeviceMemory real[0..1]) up to 224 MB with LRU/FIFO front-eviction of stale size classes!
+// Eliminates BOTH munmap() mmu_notifier storms AND DRM_AMDGPU_GEM_USERPTR / gmc_v6_0 GPUVM
+// page-table unmap/remap churn during match loads and 130k+ asset map unloads!
 static constexpr size_t kMinUserptrPoolBucket = 16ull * 1024ull;
 static constexpr size_t kMaxUserptrEntryBytes = 64ull * 1024ull * 1024ull;
-static constexpr size_t kMaxUserptrPoolBytes  = 384ull * 1024ull * 1024ull;
+static constexpr size_t kMaxUserptrPoolBytes  = 224ull * 1024ull * 1024ull;
 
 static size_t round_userptr_pool_size(size_t alignedSz) {
     if (alignedSz <= kMinUserptrPoolBucket) return kMinUserptrPoolBucket;
@@ -106,20 +108,33 @@ static void free_host_alloc(void* ptr, size_t sz, bool /*isMalloc*/) {
     munmap(ptr, sz);
 }
 
+static void destroy_userptr_pool_entry(CfDevice* dev, CfDevice::UserptrPoolEntry& e) {
+    for (int g = 0; g < 2; ++g) {
+        if (e.real[g]) {
+            dev->radv[g].vkFreeMemory(dev->real[g], e.real[g], nullptr);
+            e.real[g] = VK_NULL_HANDLE;
+        }
+    }
+    if (e.hostPtr) {
+        free_host_alloc(e.hostPtr, e.hostSize, false);
+        e.hostPtr = nullptr;
+    }
+}
+
 void cf_trim_userptr_pool(CfDevice* dev, size_t targetMaxBytes) {
     if (!dev) return;
-    std::vector<CfDevice::UserptrVmaEntry> evicted;
+    std::vector<CfDevice::UserptrPoolEntry> evicted;
     {
         std::lock_guard<std::mutex> lk(dev->userptrPoolMutex);
         while (dev->userptrPoolBytes > targetMaxBytes && !dev->userptrPool.empty()) {
-            auto e = dev->userptrPool.back();
-            dev->userptrPool.pop_back();
+            auto e = dev->userptrPool.front();
+            dev->userptrPool.pop_front();
             dev->userptrPoolBytes = (dev->userptrPoolBytes >= e.hostSize) ? (dev->userptrPoolBytes - e.hostSize) : 0;
             evicted.push_back(e);
         }
     }
     for (auto& e : evicted) {
-        if (e.hostPtr) free_host_alloc(e.hostPtr, e.hostSize, false);
+        destroy_userptr_pool_entry(dev, e);
     }
 }
 
@@ -158,33 +173,49 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
             ? round_userptr_pool_size(rawAlignedSz)
             : rawAlignedSz;
 
-        void* hostPtr = nullptr;
-        bool fromVmaPool = false;
-        if (isAppPtr) {
-            hostPtr = appImp->pHostPointer;
-        } else {
-            // Reuse pre-mapped MADV_DONTFORK VMA from userptrPool (0 mmap/munmap syscalls!)
-            if (!pAllocator && alignedSz <= kMaxUserptrEntryBytes) {
+        // 0-syscall fast path: reuse pre-pinned dual-GPU userptr slab (real[0..1] + hostPtr) from userptrPool!
+        // Zero DRM_AMDGPU_GEM_USERPTR, zero GEM_VA page-table edits, and zero gmc_v6_0 TLB flushes!
+        if (!isAppPtr && !pAllocator && alignedSz <= kMaxUserptrEntryBytes) {
+            CfDevice::UserptrPoolEntry hit{};
+            bool found = false;
+            {
                 std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
                 for (size_t i = dev->userptrPool.size(); i > 0; --i) {
                     if (dev->userptrPool[i - 1].hostSize == alignedSz) {
-                        hostPtr = dev->userptrPool[i - 1].hostPtr;
-                        dev->userptrPool[i - 1] = dev->userptrPool.back();
-                        dev->userptrPool.pop_back();
-                        dev->userptrPoolBytes = (dev->userptrPoolBytes >= alignedSz)
-                            ? (dev->userptrPoolBytes - alignedSz) : 0;
-                        fromVmaPool = true;
+                        hit = dev->userptrPool[i - 1];
+                        dev->userptrPool.erase(dev->userptrPool.begin() + (ptrdiff_t)(i - 1));
+                        dev->userptrPoolBytes = (dev->userptrPoolBytes >= hit.hostSize)
+                            ? (dev->userptrPoolBytes - hit.hostSize) : 0;
+                        found = true;
                         break;
                     }
                 }
             }
-            if (!hostPtr) {
-                void* mpPtr = mmap(nullptr, alignedSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                if (mpPtr != MAP_FAILED) {
-                    // Prevent fork() in Steam/Breakpad/Unity from ever marking userptr VMAs Copy-On-Write!
-                    madvise(mpPtr, alignedSz, MADV_DONTFORK);
-                    hostPtr = mpPtr;
-                }
+            if (found) {
+                std::memset(hit.hostPtr, 0, hit.hostSize);
+                mem->real[0] = hit.real[0];
+                mem->real[1] = hit.real[1];
+                mem->realMemTypeIndex[0] = hit.realMemTypeIndex[0];
+                mem->realMemTypeIndex[1] = hit.realMemTypeIndex[1];
+                mem->hostAllocPtr = hit.hostPtr;
+                mem->hostAllocSize = hit.hostSize;
+                mem->hostAllocIsMalloc = false;
+                mem->isUserptrShared = true;
+                mem->appImportedHostPtr = false;
+                *pMemory = reinterpret_cast<VkDeviceMemory>(mem);
+                return VK_SUCCESS;
+            }
+        }
+
+        void* hostPtr = nullptr;
+        if (isAppPtr) {
+            hostPtr = appImp->pHostPointer;
+        } else {
+            void* mpPtr = mmap(nullptr, alignedSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mpPtr != MAP_FAILED) {
+                // Prevent fork() in Steam/Breakpad/Unity from ever marking userptr VMAs Copy-On-Write!
+                madvise(mpPtr, alignedSz, MADV_DONTFORK);
+                hostPtr = mpPtr;
             }
         }
 
@@ -274,16 +305,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
             for (int g = 0; g < 2; ++g) {
                 if (tmpMem[g]) dev->radv[g].vkFreeMemory(dev->real[g], tmpMem[g], pAllocator);
             }
-            if (!isAppPtr) {
-                if (fromVmaPool) {
-                    std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
-                    if (dev->userptrPoolBytes + alignedSz <= kMaxUserptrPoolBytes) {
-                        dev->userptrPool.push_back({hostPtr, alignedSz});
-                        dev->userptrPoolBytes += alignedSz;
-                        hostPtr = nullptr;
-                    }
-                }
-                if (hostPtr) free_host_alloc(hostPtr, alignedSz, false);
+            if (!isAppPtr && hostPtr) {
+                free_host_alloc(hostPtr, alignedSz, false);
             }
         }
     }
@@ -379,7 +402,10 @@ void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld)
 }
 
 void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll) {
-    // Caller MUST hold qLocked->submitMutex (if qLocked != nullptr)!
+    // The queue lock orders this batch after submitted work. The device lock
+    // prevents another queue recycling the oldest fences while we wait.
+    std::lock_guard<std::mutex> sweep(dev->sweepMutex);
+    if (dev->lost.load()) return;
     // 1. Seal pending destroys behind empty hardware fence signals on BOTH GPUs!
     std::vector<std::function<void()>> toSealFns;
     size_t toSealBytes = 0;
@@ -402,19 +428,21 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
     if (needSeal && qLocked) {
         uint64_t ser[2] = {0, 0};
         for (int g = 0; g < 2; ++g) {
+            VkResult r;
             if (!pair.f[g]) {
                 VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-                dev->radv[g].vkCreateFence(dev->real[g], &fci, nullptr, &pair.f[g]);
+                r = dev->radv[g].vkCreateFence(dev->real[g], &fci, nullptr, &pair.f[g]);
             } else {
-                dev->radv[g].vkResetFences(dev->real[g], 1, &pair.f[g]);
+                r = dev->radv[g].vkResetFences(dev->real[g], 1, &pair.f[g]);
             }
-            // Empty submit: GPU0 inline, GPU1 via async worker!
             ser[g] = qLocked->submitSerial[g].load(std::memory_order_acquire);
-            if (g == 1 && qLocked->asyncEnabled) {
-                uint64_t wseq = cf_enqueue_async_submit(qLocked, 1, 0, nullptr, pair.f[1]);
-                cf_wait_async_dispatched(qLocked, 1, wseq);
-            } else {
-                dev->radv[g].vkQueueSubmit(qLocked->real[g], 0, nullptr, pair.f[g]);
+            if (r == VK_SUCCESS)
+                r = dev->radv[g].vkQueueSubmit(qLocked->real[g], 0, nullptr, pair.f[g]);
+            if (r != VK_SUCCESS) {
+                // Retain this batch for the final device drain. Never poll or
+                // recycle a fence for a submission that didn't reach RADV.
+                cf_device_lost(dev, "deferred retirement", g, r);
+                break;
             }
         }
         std::lock_guard<std::mutex> lock(dev->deferMutex);
@@ -427,6 +455,7 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
         batch.bytesHeld = toSealBytes;
         batch.fns = std::move(toSealFns);
         dev->activeDeferBatches.push_back(std::move(batch));
+        if (dev->lost.load()) return;
     } else if (needSeal) {
         for (auto& fn : toSealFns) fn();
         std::lock_guard<std::mutex> lock(dev->deferMutex);
@@ -438,11 +467,18 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
         std::lock_guard<std::mutex> lock(dev->deferMutex);
         auto it = dev->activeDeferBatches.begin();
         while (it != dev->activeDeferBatches.end()) {
-            bool done0 = forceDrainAll || (dev->radv[0].vkGetFenceStatus(dev->real[0], it->fence[0]) == VK_SUCCESS);
-            bool done1 = forceDrainAll || (dev->radv[1].vkGetFenceStatus(dev->real[1], it->fence[1]) == VK_SUCCESS);
-            if (done0 && it->queue) cf_advance_queue_completed_serial(it->queue, 0, it->serial[0]);
-            if (done1 && it->queue) cf_advance_queue_completed_serial(it->queue, 1, it->serial[1]);
-            if (done0 && done1) {
+            bool done = true;
+            for (int g = 0; g < 2; ++g) {
+                VkResult r = forceDrainAll ? VK_SUCCESS :
+                    dev->radv[g].vkGetFenceStatus(dev->real[g], it->fence[g]);
+                if (r == VK_SUCCESS) cf_advance_queue_completed_serial(it->queue, g, it->serial[g]);
+                else if (r == VK_NOT_READY) done = false;
+                else {
+                    cf_device_lost(dev, "check retirement fence", g, r);
+                    return;
+                }
+            }
+            if (done) {
                 for (auto& fn : it->fns) outFns.push_back(std::move(fn));
                 dev->totalDeferredBytes = (dev->totalDeferredBytes >= it->bytesHeld) ? (dev->totalDeferredBytes - it->bytesHeld) : 0;
                 dev->freeDeferFences.push_back({{it->fence[0], it->fence[1]}});
@@ -458,9 +494,9 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
     for (auto& fn : readyFns) fn();
     readyFns.clear();
 
-    // 3. If deferred VRAM/RAM exceeds 64 MB cap (e.g., giant map unload), wait cleanly on oldest
-    //    batch(es) until back under cap! Safe because qLocked->submitMutex serializes activeDeferBatches!
-    while (!forceDrainAll) {
+    // Reclaim the oldest batch under pressure. Stop immediately on device
+    // failure instead of spinning forever on the same unsignaled pair.
+    while (!forceDrainAll && !dev->lost.load()) {
         CfDevice::DeferFencePair oldestWait{};
         bool overCap = false;
         {
@@ -471,8 +507,13 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
             }
         }
         if (!overCap) break;
-        dev->radv[0].vkWaitForFences(dev->real[0], 1, &oldestWait.f[0], VK_TRUE, UINT64_MAX);
-        dev->radv[1].vkWaitForFences(dev->real[1], 1, &oldestWait.f[1], VK_TRUE, UINT64_MAX);
+        for (int g = 0; g < 2; ++g) {
+            VkResult r = dev->radv[g].vkWaitForFences(dev->real[g], 1, &oldestWait.f[g], VK_TRUE, UINT64_MAX);
+            if (r != VK_SUCCESS) {
+                cf_device_lost(dev, "wait retirement fence", g, r);
+                return;
+            }
+        }
         sweep_ready(readyFns);
         for (auto& fn : readyFns) fn();
         readyFns.clear();
@@ -484,30 +525,35 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
     }
 }
 
-void cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_t ser1) {
-    if (!dev || !q || dev->mode == CfMode::SINGLE || !dev->hasPeer) return;
+bool cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_t ser1) {
+    if (dev->lost.load()) return false;
+    if (!q || dev->mode == CfMode::SINGLE || !dev->hasPeer) return true;
     bool need0 = (ser0 > 0) && (q->completedSerial[0].load(std::memory_order_acquire) < ser0);
     bool need1 = (ser1 > 0) && (q->completedSerial[1].load(std::memory_order_acquire) < ser1);
-    if (!need0 && !need1) return; // 1-nanosecond lock-free fast path!
+    if (!need0 && !need1) return true;
 
     std::lock_guard<std::mutex> ql(q->submitMutex);
     // First sweep any already-completed deferred fences (zero GPU stall if hardware already finished!)
     cf_seal_and_sweep_deferred(dev, q, false);
+    if (dev->lost.load()) return false;
 
     uint64_t needed[2] = {ser0, ser1};
     for (int g = 0; g < 2; ++g) {
         if (needed[g] > 0 && q->completedSerial[g].load(std::memory_order_acquire) < needed[g]) {
-            cf_drain_async_worker(q, g);
             uint64_t curSub = q->submitSerial[g].load(std::memory_order_acquire);
-            dev->radv[g].vkQueueWaitIdle(q->real[g]);
+            VkResult r = dev->radv[g].vkQueueWaitIdle(q->real[g]);
+            if (r != VK_SUCCESS) {
+                cf_device_lost(dev, "wait before reuse", g, r);
+                return false;
+            }
             cf_advance_queue_completed_serial(q, g, curSub);
-            q->hasUnfencedWork[g] = false;
         }
     }
+    return true;
 }
 
-void cf_drain_all_queues_and_deferred(CfDevice* dev) {
-    if (!dev) return;
+VkResult cf_drain_all_queues_and_deferred(CfDevice* dev) {
+    if (!dev) return VK_SUCCESS;
     std::vector<CfQueue*> qs;
     {
         std::lock_guard<std::mutex> dl(dev->mutex);
@@ -517,22 +563,18 @@ void cf_drain_all_queues_and_deferred(CfDevice* dev) {
     qLocks.reserve(qs.size());
     for (auto* q : qs) qLocks.emplace_back(q->submitMutex);
 
-    if (!qs.empty()) cf_flush_pending_present(dev, qs[0]);
-    for (auto* q : qs) {
-        cf_drain_async_worker(q, 0);
-        cf_drain_async_worker(q, 1);
-    }
-
-    if (dev->radv[0].vkDeviceWaitIdle) dev->radv[0].vkDeviceWaitIdle(dev->real[0]);
-    if (dev->radv[1].vkDeviceWaitIdle) dev->radv[1].vkDeviceWaitIdle(dev->real[1]);
-
-    for (auto* q : qs) {
-        for (int g = 0; g < 2; ++g) {
-            cf_advance_queue_completed_serial(q, g, q->submitSerial[g].load(std::memory_order_acquire));
-            q->hasUnfencedWork[g] = false;
+    for (auto* q : qs) cf_flush_pending_present(dev, q);
+    for (int g = 0; g < 2; ++g) {
+        VkResult r = dev->radv[g].vkDeviceWaitIdle(dev->real[g]);
+        if (r != VK_SUCCESS) {
+            cf_device_lost(dev, "device wait idle", g, r);
+            continue;
         }
+        for (auto* q : qs) cf_advance_queue_completed_serial(q, g, q->submitSerial[g].load());
     }
+    if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     cf_flush_deferred_destroys(dev, true);
+    return VK_SUCCESS;
 }
 
 void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll) {
@@ -594,33 +636,55 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
                 dev->radv[1].vkUnmapMemory(dev->real[1], mem->real[1]);
                 mem->mappedPtr1 = nullptr;
             }
-            // CRITICAL PERFORMANCE + STABILITY BALANCE:
-            // 1. ALWAYS call radv[g].vkFreeMemory(mem->real[g]) immediately when retired so dead BOs
-            //    are REMOVED from RADV's ws->global_bo_list (eliminates 627 MiB hmm_range_fault bloat in DRM_AMDGPU_CS!).
-            // 2. Pool ONLY the MADV_DONTFORK mmap VMA (hostAllocPtr, hostAllocSize) so munmap() is NEVER
-            //    called during map transitions (eliminates mmu_notifier_invalidate_range storms!).
+            // CRITICAL GCN 1.0 TAHITI STABILITY + PERFORMANCE:
+            // Cache BOTH (hostAllocPtr, hostAllocSize) AND pinned (mem->real[0..1]) together in userptrPool
+            // up to 160 MiB (evicting oldest unused startup size classes FIFO only when over cap).
+            // Eliminates BOTH munmap() mmu_notifier storms AND DRM_AMDGPU_GEM_USERPTR / gmc_v6_0 GPUVM
+            // page-table unmap/remap churn on active 16.25 MiB Unity staging slabs while keeping
+            // RADV's ws->global_bo_list compact!
+            if (mem->isUserptrShared && !mem->appImportedHostPtr &&
+                mem->hostAllocPtr && mem->real[0] && mem->real[1] &&
+                mem->hostAllocSize <= kMaxUserptrEntryBytes &&
+                mem->hostAllocSize <= kMaxUserptrPoolBytes &&
+                !dev->lost.load()) {
+                std::vector<CfDevice::UserptrPoolEntry> evicted;
+                {
+                    std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
+                    while (dev->userptrPoolBytes + mem->hostAllocSize > kMaxUserptrPoolBytes &&
+                           !dev->userptrPool.empty()) {
+                        auto old = dev->userptrPool.front();
+                        dev->userptrPool.pop_front();
+                        dev->userptrPoolBytes = (dev->userptrPoolBytes >= old.hostSize)
+                            ? (dev->userptrPoolBytes - old.hostSize) : 0;
+                        evicted.push_back(old);
+                    }
+                    if (dev->userptrPoolBytes + mem->hostAllocSize <= kMaxUserptrPoolBytes) {
+                        CfDevice::UserptrPoolEntry entry{};
+                        entry.hostPtr = mem->hostAllocPtr;
+                        entry.hostSize = mem->hostAllocSize;
+                        entry.real[0] = mem->real[0];
+                        entry.real[1] = mem->real[1];
+                        entry.realMemTypeIndex[0] = mem->realMemTypeIndex[0];
+                        entry.realMemTypeIndex[1] = mem->realMemTypeIndex[1];
+                        dev->userptrPool.push_back(entry);
+                        dev->userptrPoolBytes += mem->hostAllocSize;
+                        mem->hostAllocPtr = nullptr;
+                        mem->real[0] = VK_NULL_HANDLE;
+                        mem->real[1] = VK_NULL_HANDLE;
+                    }
+                }
+                for (auto& old : evicted) {
+                    destroy_userptr_pool_entry(dev, old);
+                }
+                if (!mem->hostAllocPtr) {
+                    delete mem;
+                    return;
+                }
+            }
             for (int g = 0; g < 2; ++g) {
                 if (mem->real[g]) {
                     dev->radv[g].vkFreeMemory(dev->real[g], mem->real[g], nullptr);
                     mem->real[g] = VK_NULL_HANDLE;
-                }
-            }
-            if (mem->isUserptrShared && !mem->appImportedHostPtr &&
-                mem->hostAllocPtr && mem->hostAllocSize <= kMaxUserptrEntryBytes) {
-                std::memset(mem->hostAllocPtr, 0, mem->hostAllocSize);
-                bool pooled = false;
-                {
-                    std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
-                    if (dev->userptrPoolBytes + mem->hostAllocSize <= kMaxUserptrPoolBytes) {
-                        dev->userptrPool.push_back({mem->hostAllocPtr, mem->hostAllocSize});
-                        dev->userptrPoolBytes += mem->hostAllocSize;
-                        mem->hostAllocPtr = nullptr;
-                        pooled = true;
-                    }
-                }
-                if (pooled) {
-                    delete mem;
-                    return;
                 }
             }
             if (mem->hostAllocPtr && !mem->appImportedHostPtr) {

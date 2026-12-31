@@ -1,0 +1,659 @@
+// No GPU or display required. Model a binary semaphore as a single consumable
+// signal. In particular, exporting a SYNC_FD consumes the original payload.
+#include "cf_internal.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace {
+int failures = 0;
+#define CHECK(condition) do { if (!(condition)) { \
+    fprintf(stderr, "%s:%d: %s\n", __func__, __LINE__, #condition); \
+    ++failures; \
+} } while (0)
+
+#define ICD(name) reinterpret_cast<PFN_##name>(cf_lookup_device_proc(#name))
+
+struct Signal {
+    bool ready = false;
+    VkSemaphore handle() { return reinterpret_cast<VkSemaphore>(this); }
+    static Signal& from(VkSemaphore s) { return *reinterpret_cast<Signal*>(s); }
+    void consume() { CHECK(ready); ready = false; }
+    void signal() { CHECK(!ready); ready = true; }
+};
+
+struct Binary {
+    CfSemaphore sem;
+    Signal signals[2];
+
+    Binary() {
+        for (int g = 0; g != 2; ++g) sem.real[g] = signals[g].handle();
+    }
+    VkSemaphore handle() { return reinterpret_cast<VkSemaphore>(&sem); }
+    void checkConsumed() {
+        CHECK(!signals[0].ready && !signals[1].ready);
+        CHECK(sem.ownerGpu == -2);
+    }
+};
+
+struct Fence {
+    CfFence fence;
+    bool ready[2]{};
+    Fence() {
+        fence.ownerGpu = -1;
+        for (int g = 0; g != 2; ++g) fence.real[g] = reinterpret_cast<VkFence>(&ready[g]);
+    }
+    VkFence handle() { return reinterpret_cast<VkFence>(&fence); }
+    static bool& value(VkFence f) { return *reinterpret_cast<bool*>(f); }
+};
+
+struct Gpu {
+    VkResult submitResult = VK_SUCCESS;
+    VkResult idleResult = VK_SUCCESS;
+    uint32_t submissions = 0;
+    uint32_t waits = 0;
+    uint32_t releasedSwapchains = 0;
+    VkCommandBuffer executed = VK_NULL_HANDLE;
+    static Gpu& from(VkQueue q) { return *reinterpret_cast<Gpu*>(q); }
+};
+
+VkResult submit(VkQueue queue, uint32_t n, const VkSubmitInfo* submits, VkFence fence) {
+    auto& gpu = Gpu::from(queue);
+    ++gpu.submissions;
+    if (gpu.submitResult != VK_SUCCESS) return gpu.submitResult;
+    for (uint32_t i = 0; i < n; ++i) {
+        auto& s = submits[i];
+        if (s.commandBufferCount) gpu.executed = s.pCommandBuffers[0];
+        for (uint32_t j = 0; j < s.waitSemaphoreCount; ++j) {
+            Signal::from(s.pWaitSemaphores[j]).consume();
+            ++gpu.waits;
+        }
+        for (uint32_t j = 0; j < s.signalSemaphoreCount; ++j)
+            Signal::from(s.pSignalSemaphores[j]).signal();
+    }
+    if (fence) Fence::value(fence) = true;
+    return VK_SUCCESS;
+}
+
+struct Fixture {
+    CfDevice dev;
+    CfQueue q;
+    Gpu gpus[2];
+    CfCommandBuffer draw;
+    VkDevice device = reinterpret_cast<VkDevice>(&dev);
+    VkQueue queue = reinterpret_cast<VkQueue>(&q);
+    VkCommandBuffer cb = reinterpret_cast<VkCommandBuffer>(&draw);
+
+    Fixture() {
+        dev.hasPeer = true;
+        q.dev = &dev;
+        draw.dev = &dev;
+        draw.hasDrawOrDispatch = true;
+        draw.recordedForGpu = 0;
+        for (int g = 0; g != 2; ++g) {
+            auto& r = dev.radv[g];
+            dev.real[g] = reinterpret_cast<VkDevice>(&gpus[g]);
+            q.real[g] = reinterpret_cast<VkQueue>(&gpus[g]);
+            draw.real[g] = reinterpret_cast<VkCommandBuffer>(&gpus[g]);
+            r.vkQueueSubmit = submit;
+            r.vkQueueWaitIdle = [](VkQueue q) { return Gpu::from(q).idleResult; };
+            r.vkDeviceWaitIdle = [](VkDevice d) { return reinterpret_cast<Gpu*>(d)->idleResult; };
+            r.vkCreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore* out) {
+                *out = (new Signal)->handle();
+                return VK_SUCCESS;
+            };
+            r.vkDestroySemaphore = [](VkDevice, VkSemaphore s, const VkAllocationCallbacks*) {
+                delete &Signal::from(s);
+            };
+            r.vkCreateFence = [](VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* out) {
+                *out = reinterpret_cast<VkFence>(new bool(false));
+                return VK_SUCCESS;
+            };
+            r.vkResetFences = [](VkDevice, uint32_t n, const VkFence* fences) {
+                for (uint32_t i = 0; i < n; ++i) Fence::value(fences[i]) = false;
+                return VK_SUCCESS;
+            };
+            r.vkDestroyFence = [](VkDevice, VkFence f, const VkAllocationCallbacks*) {
+                delete &Fence::value(f);
+            };
+            r.vkGetFenceStatus = [](VkDevice, VkFence f) {
+                return Fence::value(f) ? VK_SUCCESS : VK_NOT_READY;
+            };
+            r.vkWaitForFences = [](VkDevice, uint32_t count, const VkFence* fs, VkBool32 all, uint64_t) {
+                uint32_t done = 0;
+                for (uint32_t i = 0; i < count; ++i) done += Fence::value(fs[i]);
+                return (all ? done == count : done > 0) ? VK_SUCCESS : VK_TIMEOUT;
+            };
+            r.vkGetSemaphoreFdKHR = [](VkDevice, const VkSemaphoreGetFdInfoKHR* info, int* fd) {
+                Signal::from(info->semaphore).consume();
+                *fd = -1; // A valid SYNC_FD for an already-signaled payload.
+                return VK_SUCCESS;
+            };
+            r.vkImportSemaphoreFdKHR = [](VkDevice, const VkImportSemaphoreFdInfoKHR* info) {
+                CHECK(info->fd == -1);
+                Signal::from(info->semaphore).signal();
+                return VK_SUCCESS;
+            };
+        }
+    }
+
+    ~Fixture() {
+        cf_destroy_bridges(&q);
+        cf_flush_deferred_destroys(&dev, true);
+        cf_destroy_defer_fences(&dev);
+    }
+
+    VkSubmitInfo batch(bool broadcast, const VkSemaphore* wait, const VkSemaphore* signal) {
+        static const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo s{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        s.waitSemaphoreCount = wait ? 1 : 0;
+        s.pWaitSemaphores = wait;
+        s.pWaitDstStageMask = &stage;
+        s.signalSemaphoreCount = signal ? 1 : 0;
+        s.pSignalSemaphores = signal;
+        s.commandBufferCount = broadcast ? 0 : 1;
+        s.pCommandBuffers = broadcast ? nullptr : &cb;
+        return s;
+    }
+};
+
+void waitAny() {
+    Fixture x;
+    Fence a, b;
+    VkFence list[] = {a.handle(), b.handle()};
+    a.ready[0] = true;
+    b.ready[1] = true;
+    CHECK(ICD(vkWaitForFences)(x.device, 2, list, VK_FALSE, 0) == VK_TIMEOUT);
+    b.ready[0] = true;
+    CHECK(ICD(vkWaitForFences)(x.device, 2, list, VK_FALSE, 0) == VK_SUCCESS);
+    CHECK(ICD(vkWaitForFences)(x.device, 2, list, VK_TRUE, 0) == VK_TIMEOUT);
+}
+
+void singleToBroadcast(bool batched, int gpu) {
+    Fixture x;
+    x.draw.recordedForGpu = gpu;
+    Binary sem;
+    VkSemaphore h = sem.handle();
+    VkSubmitInfo batches[] = {x.batch(false, nullptr, &h), x.batch(true, &h, nullptr)};
+    Fence fence;
+    if (batched) {
+        CHECK(ICD(vkQueueSubmit)(x.queue, 2, batches, fence.handle()) == VK_SUCCESS);
+    } else {
+        CHECK(ICD(vkQueueSubmit)(x.queue, 1, batches, nullptr) == VK_SUCCESS);
+        CHECK(ICD(vkQueueSubmit)(x.queue, 1, batches + 1, fence.handle()) == VK_SUCCESS);
+    }
+    sem.checkConsumed();
+    CHECK(ICD(vkGetFenceStatus)(x.device, fence.handle()) == VK_SUCCESS);
+}
+
+void broadcastToSingle(int gpu, bool mirror) {
+    Fixture x;
+    x.draw.recordedForGpu = gpu;
+    if (mirror) {
+        x.draw.hasUploadCommands = true;
+        x.draw.uploadCbHasCmds[1-gpu] = true;
+        x.draw.uploadCb[1-gpu] = x.draw.real[1-gpu];
+    }
+    Binary sem;
+    VkSemaphore h = sem.handle();
+    VkSubmitInfo batches[] = {x.batch(true, nullptr, &h), x.batch(false, &h, nullptr)};
+    for (int i = 0; i < 2; ++i) {
+        CHECK(ICD(vkQueueSubmit)(x.queue, 2, batches, nullptr) == VK_SUCCESS);
+        sem.checkConsumed();
+    }
+}
+
+void failedSubmit(bool parallel) {
+    Fixture x;
+    x.q.parallelSubmit = parallel;
+    x.gpus[1].submitResult = VK_ERROR_DEVICE_LOST;
+    Fence f;
+    auto both = x.batch(true, nullptr, nullptr);
+    CHECK(ICD(vkQueueSubmit)(x.queue, 1, &both, f.handle()) == VK_ERROR_DEVICE_LOST);
+    CHECK(ICD(vkGetFenceStatus)(x.device, f.handle()) == VK_ERROR_DEVICE_LOST);
+    CHECK(x.q.completedSerial[1] == 0);
+}
+
+void retirementFailure() {
+    bool released = false;
+    {
+        Fixture x;
+        x.gpus[1].submitResult = VK_ERROR_DEVICE_LOST;
+        cf_defer_destroy(&x.dev, [&] { released = true; }, 128u << 20);
+        std::lock_guard lock(x.q.submitMutex);
+        cf_seal_and_sweep_deferred(&x.dev, &x.q, false);
+        CHECK(!released);
+        CHECK(x.dev.lost);
+    }
+    CHECK(released);
+}
+
+void failedReuse() {
+    Fixture x;
+    x.gpus[1].idleResult = VK_ERROR_DEVICE_LOST;
+    x.q.submitSerial[1] = 8;
+    Fence f;
+    f.fence.lastQueue = &x.q;
+    f.fence.signaledSerial[1] = 8;
+    f.ready[0] = true;
+    VkFence h = f.handle();
+    CHECK(ICD(vkResetFences)(x.device, 1, &h) == VK_ERROR_DEVICE_LOST);
+    CHECK(f.ready[0]);
+    CHECK(x.q.completedSerial[1] == 0);
+}
+
+// Secondary buffers can signal an event without a render pass. The parent
+// is single-GPU, but a later wait-only buffer can run on both devices.
+void secondaryEvent() {
+    Fixture x;
+    CfCommandPool pool;
+    CfCommandBuffer secondary;
+    secondary.dev = &x.dev;
+    secondary.pool = &pool;
+    secondary.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    VkCommandBuffer h = reinterpret_cast<VkCommandBuffer>(&secondary);
+    CfDualHandle event;
+    int eventState[2][2]{};
+    int calls[2][2]{};
+    x.draw.activeRecordGpu = 0;
+    x.draw.pool = &pool;
+    for (int g = 0; g != 2; ++g) {
+        auto& r = x.dev.radv[g];
+        secondary.real[g] = reinterpret_cast<VkCommandBuffer>(&eventState[g][0]);
+        pool.real[g] = reinterpret_cast<VkCommandPool>(&eventState[g][1]);
+        event.real[g] = reinterpret_cast<uint64_t>(&calls[g]);
+        r.vkAllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo* ai, VkCommandBuffer* out) {
+            *out = reinterpret_cast<VkCommandBuffer>(ai->commandPool);
+            return VK_SUCCESS;
+        };
+        r.vkBeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; };
+        r.vkEndCommandBuffer = [](VkCommandBuffer) { return VK_SUCCESS; };
+        r.vkCmdSetEvent = [](VkCommandBuffer cb, VkEvent, VkPipelineStageFlags) {
+            *reinterpret_cast<int*>(cb) = 1;
+        };
+        r.vkCmdExecuteCommands = [](VkCommandBuffer, uint32_t n, const VkCommandBuffer* bufs) {
+            CHECK(n == 1 && *reinterpret_cast<int*>(bufs[0]) == 1);
+        };
+    }
+    ICD(vkCmdSetEvent)(h, reinterpret_cast<VkEvent>(&event), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    CHECK(ICD(vkEndCommandBuffer)(h) == VK_SUCCESS);
+    ICD(vkCmdExecuteCommands)(x.cb, 1, &h);
+    CHECK(ICD(vkEndCommandBuffer)(x.cb) == VK_SUCCESS);
+    auto batch = x.batch(false, nullptr, nullptr);
+    CHECK(ICD(vkQueueSubmit)(x.queue, 1, &batch, nullptr) == VK_SUCCESS);
+    CHECK(x.gpus[1].submissions == 1);
+    CHECK(secondary.lastSubmitSerial[0] != 0);
+    CHECK(secondary.lastSubmitSerial[1] != 0);
+}
+
+void swapchainFailure() {
+    Fixture x;
+    CfPhysicalDevice pd;
+    x.dev.physDev = &pd;
+    auto& r = x.dev.radv[0];
+    r.vkCreateSwapchainKHR = [](VkDevice dev, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR* out) {
+        *out = reinterpret_cast<VkSwapchainKHR>(dev);
+        return VK_SUCCESS;
+    };
+    r.vkGetSwapchainImagesKHR = [](VkDevice dev, VkSwapchainKHR, uint32_t* count, VkImage* images) {
+        *count = 1;
+        if (images) images[0] = reinterpret_cast<VkImage>(dev);
+        return VK_SUCCESS;
+    };
+    r.vkDestroySwapchainKHR = [](VkDevice dev, VkSwapchainKHR, const VkAllocationCallbacks*) {
+        ++reinterpret_cast<Gpu*>(dev)->releasedSwapchains;
+    };
+    x.dev.radv[1].vkCreateImage = [](VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage*) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    ci.imageExtent = {1920, 1080};
+    ci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    CHECK(ICD(vkCreateSwapchainKHR)(x.device, &ci, nullptr, &sc) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    CHECK(!sc);
+    CHECK(x.gpus[0].releasedSwapchains == 1);
+    CHECK(x.dev.swapchainCount == 0);
+}
+
+void deferredPresent() {
+    Fixture x;
+    CfSwapchain sc;
+    sc.slots.resize(1);
+    sc.pendingOddQueue = &x.q;
+    x.q.pendingPresent = &sc;
+    auto& slot = sc.slots[0];
+    Signal handoff, done;
+    handoff.signal();
+    slot.handoffSem0 = handoff.handle();
+    slot.copyDoneSem0 = done.handle();
+    Fence fence;
+    slot.copyDoneFence0 = fence.fence.real[0];
+    x.dev.radv[0].vkQueuePresentKHR = [](VkQueue, const VkPresentInfoKHR* pi) {
+        CHECK(pi->waitSemaphoreCount == 1);
+        Signal::from(pi->pWaitSemaphores[0]).consume();
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    };
+    x.draw.touchesSwapchain = true;
+    x.draw.swapchainImageIndex = 0;
+    x.draw.targetSwapchain = &sc;
+    auto batch = x.batch(false, nullptr, nullptr);
+    CHECK(ICD(vkQueueSubmit)(x.queue, 1, &batch, nullptr) == VK_SUCCESS);
+    CHECK(!x.q.pendingPresent && !sc.pendingOddQueue);
+    CHECK(!handoff.ready && !done.ready && fence.ready[0]);
+    CHECK(sc.pendingResult == VK_ERROR_OUT_OF_DATE_KHR);
+    uint32_t index;
+    CHECK(ICD(vkAcquireNextImageKHR)(x.device, reinterpret_cast<VkSwapchainKHR>(&sc),
+                                    0, nullptr, nullptr, &index) == VK_ERROR_OUT_OF_DATE_KHR);
+}
+
+void mixedTransfer(int gpu) {
+    Fixture x;
+    x.dev.currentAfrGpu = gpu;
+    x.draw.recordedForGpu = -1;
+    x.draw.hasDrawOrDispatch = false;
+    x.draw.hasSharedHostWrite = true;
+    x.draw.hasDeviceLocalTransfer = true;
+    x.draw.hasUploadCommands = true;
+    x.draw.uploadCbHasCmds[1-gpu] = true;
+    x.draw.uploadCb[1-gpu] = reinterpret_cast<VkCommandBuffer>(&x.q);
+    auto batch = x.batch(false, nullptr, nullptr);
+    Fence fence;
+    CHECK(ICD(vkQueueSubmit)(x.queue, 1, &batch, fence.handle()) == VK_SUCCESS);
+    CHECK(x.gpus[gpu].executed == x.draw.real[gpu]);
+    CHECK(x.gpus[1-gpu].executed == x.draw.uploadCb[1-gpu]);
+    CHECK(fence.ready[0] && fence.ready[1]);
+}
+
+void reuseBridge(int gpu) {
+    Fixture x;
+    Binary sem;
+    VkSemaphore h = sem.handle();
+    auto release = x.batch(false, nullptr, &h);
+    auto acquire = x.batch(false, &h, nullptr);
+    auto cross = [&]() {
+        x.draw.recordedForGpu = gpu;
+        CHECK(ICD(vkQueueSubmit)(x.queue, 1, &release, nullptr) == VK_SUCCESS);
+        x.draw.recordedForGpu = 1-gpu;
+        CHECK(ICD(vkQueueSubmit)(x.queue, 1, &acquire, nullptr) == VK_SUCCESS);
+        sem.checkConsumed();
+    };
+    auto& bridges = x.q.bridges[gpu];
+    cross();
+    CHECK(bridges.size() == 1);
+    if (bridges.empty()) return;
+    // An earlier import is still in use. The next bridge must not replace it.
+    Fence::value(bridges[0].consumed) = false;
+    cross();
+    CHECK(bridges.size() == 2);
+    CHECK(!Fence::value(bridges[0].consumed));
+    Fence::value(bridges[0].consumed) = true;
+    cross();
+    CHECK(bridges.size() == 2);
+}
+
+void importFailure() {
+    Fixture x;
+    Signal from, to;
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    x.dev.radv[0].vkGetSemaphoreFdKHR = [](VkDevice d, const VkSemaphoreGetFdInfoKHR*, int* out) {
+        *out = static_cast<int>(reinterpret_cast<Gpu*>(d)->waits);
+        return VK_SUCCESS;
+    };
+    x.gpus[0].waits = fd;
+    x.dev.radv[1].vkImportSemaphoreFdKHR = [](VkDevice, const VkImportSemaphoreFdInfoKHR*) {
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    };
+    CHECK(cf_transfer_signal(&x.dev, 0, from.handle(), to.handle()) == VK_ERROR_DEVICE_LOST);
+    CHECK(fcntl(fd, F_GETFD) == -1);
+    CHECK(x.dev.lost);
+}
+
+void wsiAcquires() {
+    Fixture x;
+    for (int g = 0; g < 2; ++g) {
+        Binary sem;
+        VkSemaphore h = sem.handle();
+        sem.sem.ownerGpu = g;
+        sem.sem.isWsiAcquire = g == 0;
+        sem.sem.pendingNoWait = g == 1;
+        if (!g) sem.signals[0].signal();
+        auto both = x.batch(true, &h, nullptr);
+        CHECK(ICD(vkQueueSubmit)(x.queue, 1, &both, nullptr) == VK_SUCCESS);
+        sem.checkConsumed();
+        CHECK(!sem.sem.isWsiAcquire && !sem.sem.pendingNoWait);
+    }
+    CHECK(x.gpus[0].waits == 1 && x.gpus[1].waits == 0);
+}
+
+void uploadAllocationFailure() {
+    Fixture x;
+    CfCommandPool cp;
+    x.draw.pool = &cp;
+    x.draw.activeRecordGpu = 0;
+    x.dev.radv[0].vkCmdSetEvent = [](VkCommandBuffer, VkEvent, VkPipelineStageFlags) {};
+    for (auto& r : x.dev.radv) {
+        r.vkEndCommandBuffer = [](VkCommandBuffer) { return VK_SUCCESS; };
+        r.vkAllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*) {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        };
+    }
+    CfDualHandle ev;
+    ICD(vkCmdSetEvent)(x.cb, reinterpret_cast<VkEvent>(&ev), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    CHECK(ICD(vkEndCommandBuffer)(x.cb) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+
+void queryRecording() {
+    Fixture x;
+    CfQueryPool qp;
+    qp.queryCount = 1;
+    qp.ownerGpu = std::make_unique<std::atomic<int8_t>[]>(1);
+    qp.ownerGpu[0] = 1;
+    qp.copyHint = std::make_unique<std::atomic<int8_t>[]>(1);
+    x.draw.activeRecordGpu = 0;
+    x.draw.uploadCb[1] = x.draw.real[1];
+    for (auto& r : x.dev.radv) {
+        r.vkBeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; };
+        r.vkEndCommandBuffer = [](VkCommandBuffer) { return VK_SUCCESS; };
+        r.vkCmdResetQueryPool = [](VkCommandBuffer, VkQueryPool, uint32_t, uint32_t) {};
+        r.vkCmdWriteTimestamp = [](VkCommandBuffer, VkPipelineStageFlagBits, VkQueryPool, uint32_t) {};
+    }
+    auto pool = reinterpret_cast<VkQueryPool>(&qp);
+    ICD(vkCmdResetQueryPool)(x.cb, pool, 0, 1);
+    ICD(vkCmdWriteTimestamp)(x.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, 0);
+    CHECK(ICD(vkEndCommandBuffer)(x.cb) == VK_SUCCESS);
+    CHECK(qp.ownerGpu[0] == 1);
+    auto batch = x.batch(false, nullptr, nullptr);
+    CHECK(ICD(vkQueueSubmit)(x.queue, 1, &batch, nullptr) == VK_SUCCESS);
+    CHECK(qp.ownerGpu[0] == 0);
+}
+
+void propagateFailure() {
+    Fixture x;
+    x.gpus[1].idleResult = VK_ERROR_DEVICE_LOST;
+    x.q.submitSerial[1] = 4;
+    CHECK(ICD(vkQueueWaitIdle)(x.queue) == VK_ERROR_DEVICE_LOST);
+    CHECK(x.q.completedSerial[1].load() == 0);
+    CHECK(ICD(vkDeviceWaitIdle)(x.device) == VK_ERROR_DEVICE_LOST);
+}
+
+void renderPassSecondaryCompanion() {
+    Fixture x;
+    CfCommandPool pool;
+    CfCommandBuffer sec;
+    sec.dev = &x.dev;
+    sec.pool = &pool;
+    sec.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    sec.beginFlags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VkCommandBuffer secH = reinterpret_cast<VkCommandBuffer>(&sec);
+
+    CfQueryPool qp;
+    qp.queryType = VK_QUERY_TYPE_OCCLUSION;
+    qp.queryCount = 2;
+    qp.ownerGpu = std::make_unique<std::atomic<int8_t>[]>(2);
+    qp.copyHint = std::make_unique<std::atomic<int8_t>[]>(2);
+    CfDualHandle ev;
+
+    int primaryUpSetEv[2]{}, primaryUpOcc[2]{}, secAllocCount[2]{};
+    VkCommandBuffer sentinelUp[2] = {reinterpret_cast<VkCommandBuffer>(&primaryUpSetEv[0]),
+                                     reinterpret_cast<VkCommandBuffer>(&primaryUpSetEv[1])};
+    x.draw.activeRecordGpu = 0;
+    x.draw.recordedForGpu = 0;
+    x.draw.pool = &pool;
+    x.draw.uploadCb[0] = sentinelUp[0];
+    x.draw.uploadCb[1] = sentinelUp[1];
+
+    for (int g = 0; g < 2; ++g) {
+        auto& r = x.dev.radv[g];
+        r.vkAllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* out) {
+            *out = nullptr;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY; // Must NEVER allocate a secondary uploadCb!
+        };
+        (void)secAllocCount;
+        r.vkBeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; };
+        r.vkEndCommandBuffer = [](VkCommandBuffer) { return VK_SUCCESS; };
+        r.vkCmdBeginQuery = [](VkCommandBuffer cb, VkQueryPool, uint32_t, VkQueryControlFlags) {
+            if (cb) ++(*reinterpret_cast<int*>(cb));
+        };
+        r.vkCmdEndQuery = [](VkCommandBuffer, VkQueryPool, uint32_t) {};
+        r.vkCmdSetEvent = [](VkCommandBuffer cb, VkEvent, VkPipelineStageFlags) {
+            if (cb) *reinterpret_cast<int*>(cb) += 10;
+        };
+        r.vkCmdExecuteCommands = [](VkCommandBuffer, uint32_t, const VkCommandBuffer*) {};
+    }
+    (void)primaryUpOcc;
+
+    ICD(vkCmdBeginQuery)(secH, reinterpret_cast<VkQueryPool>(&qp), 0, 0);
+    ICD(vkCmdEndQuery)(secH, reinterpret_cast<VkQueryPool>(&qp), 0);
+    ICD(vkCmdSetEvent)(secH, reinterpret_cast<VkEvent>(&ev), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    CHECK(sec.uploadCb[0] == VK_NULL_HANDLE && sec.uploadCb[1] == VK_NULL_HANDLE);
+    CHECK(ICD(vkEndCommandBuffer)(secH) == VK_SUCCESS);
+
+    ICD(vkCmdExecuteCommands)(x.cb, 1, &secH);
+    CHECK(ICD(vkEndCommandBuffer)(x.cb) == VK_SUCCESS);
+    // Peer GPU1's primary uploadCb[1] must have replayed BOTH dummy BeginQuery (+1) and SetEvent (+10)!
+    CHECK(primaryUpSetEv[1] == 11);
+    CHECK(primaryUpSetEv[0] == 0);
+}
+
+void mipgenUploadMirror() {
+    Fixture x;
+    CfCommandPool pool;
+    x.draw.pool = &pool;
+    x.draw.activeRecordGpu = 0;
+    x.draw.recordedForGpu = 0;
+
+    static int upCopies[2]{}, upBlits[2]{}, upBarriers[2]{};
+    upCopies[0] = upCopies[1] = upBlits[0] = upBlits[1] = upBarriers[0] = upBarriers[1] = 0;
+    static VkCommandBuffer upHandle[2];
+    upHandle[0] = reinterpret_cast<VkCommandBuffer>(&upCopies[0]);
+    upHandle[1] = reinterpret_cast<VkCommandBuffer>(&upCopies[1]);
+    x.draw.uploadCb[0] = upHandle[0];
+    x.draw.uploadCb[1] = upHandle[1];
+
+    CfBuffer staging;
+    CfImage streamedMipTex;
+    streamedMipTex.dev = &x.dev;
+    streamedMipTex.isRenderTarget = true; // Unity creates blit-mipgen textures with COLOR_ATTACHMENT_BIT!
+    streamedMipTex.initGpuMask.store(0x3u);
+
+    CfImage pureOffscreenRt;
+    pureOffscreenRt.dev = &x.dev;
+    pureOffscreenRt.isRenderTarget = true;
+    pureOffscreenRt.initGpuMask.store(0x3u);
+
+    for (int g = 0; g < 2; ++g) {
+        auto& r = x.dev.radv[g];
+        staging.real[g] = reinterpret_cast<VkBuffer>(uintptr_t(g + 1));
+        streamedMipTex.real[g] = reinterpret_cast<VkImage>(uintptr_t(g + 10));
+        pureOffscreenRt.real[g] = reinterpret_cast<VkImage>(uintptr_t(g + 20));
+        r.vkBeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; };
+        r.vkEndCommandBuffer = [](VkCommandBuffer) { return VK_SUCCESS; };
+        r.vkCmdCopyBufferToImage = [](VkCommandBuffer cb, VkBuffer, VkImage, VkImageLayout, uint32_t, const VkBufferImageCopy*) {
+            if (cb == upHandle[1]) ++upCopies[1];
+        };
+        r.vkCmdBlitImage = [](VkCommandBuffer cb, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageBlit*, VkFilter) {
+            if (cb == upHandle[1]) ++upBlits[1];
+        };
+        r.vkCmdPipelineBarrier = [](VkCommandBuffer cb, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+                                    uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
+                                    uint32_t imgCnt, const VkImageMemoryBarrier*) {
+            if (cb == upHandle[1]) upBarriers[1] += (int)imgCnt;
+        };
+    }
+
+    VkBufferImageCopy bic{};
+    ICD(vkCmdCopyBufferToImage)(x.cb, reinterpret_cast<VkBuffer>(&staging),
+                                reinterpret_cast<VkImage>(&streamedMipTex),
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+
+    VkImageMemoryBarrier barriers[2]{};
+    barriers[0].sType = barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barriers[0].image = reinterpret_cast<VkImage>(&streamedMipTex);
+    barriers[1].image = reinterpret_cast<VkImage>(&pureOffscreenRt);
+    ICD(vkCmdPipelineBarrier)(x.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, nullptr, 0, nullptr, 2, barriers);
+
+    VkImageBlit blit{};
+    ICD(vkCmdBlitImage)(x.cb, reinterpret_cast<VkImage>(&streamedMipTex), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        reinterpret_cast<VkImage>(&streamedMipTex), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1, &blit, VK_FILTER_LINEAR);
+    // Pure RT-to-RT post-process blit must NOT be mirrored to uploadCb[1]!
+    ICD(vkCmdBlitImage)(x.cb, reinterpret_cast<VkImage>(&pureOffscreenRt), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        reinterpret_cast<VkImage>(&pureOffscreenRt), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1, &blit, VK_FILTER_LINEAR);
+    CHECK(ICD(vkEndCommandBuffer)(x.cb) == VK_SUCCESS);
+    CHECK(upCopies[1] == 1);
+    CHECK(upBarriers[1] == 1); // streamedMipTex barrier mirrored; pureOffscreenRt barrier filtered out!
+    CHECK(upBlits[1] == 1);    // mipgen blit mirrored; pureOffscreenRt blit filtered out!
+}
+
+void eventHostStatus() {
+    Fixture x;
+    CfDualHandle ev;
+    static VkResult st[2] = {VK_EVENT_SET, VK_EVENT_RESET};
+    ev.real[0] = reinterpret_cast<uint64_t>(&st[0]);
+    ev.real[1] = reinterpret_cast<uint64_t>(&st[1]);
+    for (int g = 0; g < 2; ++g) {
+        x.dev.radv[g].vkGetEventStatus = [](VkDevice, VkEvent e) {
+            return *reinterpret_cast<VkResult*>(e);
+        };
+    }
+    st[0] = VK_EVENT_SET; st[1] = VK_EVENT_RESET;
+    CHECK(ICD(vkGetEventStatus)(x.device, reinterpret_cast<VkEvent>(&ev)) == VK_EVENT_RESET);
+    st[1] = VK_EVENT_SET;
+    CHECK(ICD(vkGetEventStatus)(x.device, reinterpret_cast<VkEvent>(&ev)) == VK_EVENT_SET);
+}
+}
+
+int main() {
+    waitAny();
+    for (int g = 0; g != 2; ++g) {
+        singleToBroadcast(false, g);
+        singleToBroadcast(true, g);
+        broadcastToSingle(g, false);
+        broadcastToSingle(g, true);
+        mixedTransfer(g);
+        reuseBridge(g);
+    }
+    failedSubmit(false);
+    failedSubmit(true);
+    wsiAcquires();
+    uploadAllocationFailure();
+    queryRecording();
+    importFailure();
+    failedReuse();
+    secondaryEvent();
+    swapchainFailure();
+    deferredPresent();
+    retirementFailure();
+    propagateFailure();
+    renderPassSecondaryCompanion();
+    mipgenUploadMirror();
+    eventHostStatus();
+    printf("Queue synchronization: %d failed checks\n", failures);
+    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+}

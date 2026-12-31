@@ -41,26 +41,55 @@ static inline void maybe_lock_afr_gpu(CfCommandBuffer* cb, int preferredGpu) {
     cb->recordedForGpu = preferredGpu;
 }
 
+static inline bool is_render_pass_secondary(const CfCommandBuffer* cb) {
+    return cb->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+           (cb->beginFlags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0;
+}
+
 static inline bool can_mirror_upload(const CfCommandBuffer* cb) {
-    return (!cb->inRenderPass && cb->dev->mode == CfMode::AFR && cb->dev->hasPeer && cb->uploadCb[0] != VK_NULL_HANDLE);
+    return (!cb->inRenderPass && !is_render_pass_secondary(cb) &&
+            cb->dev->mode == CfMode::AFR && cb->dev->hasPeer);
 }
 
 // Companion uploadCb[g] is NEVER inside a render pass, so query dummy-signals & event mirrors
-// can be recorded into uploadCb[g] even while cb->real[g] IS inside a render pass!
+// can be recorded into primary uploadCb[g] even while cb->real[g] IS inside a render pass!
+// For RENDER_PASS_CONTINUE_BIT secondary CBs, companion ops are deferred onto the parent primary's
+// uploadCb[g] at vkCmdExecuteCommands (never executing occlusion queries in a non-RP secondary CB!).
 static inline bool can_mirror_peer_companion(const CfCommandBuffer* cb) {
-    return (cb->dev->mode == CfMode::AFR && cb->dev->hasPeer && cb->uploadCb[0] != VK_NULL_HANDLE);
+    return (cb->dev->mode == CfMode::AFR && cb->dev->hasPeer && !is_render_pass_secondary(cb));
 }
 
-static inline void ensure_upload_cb_begun(CfCommandBuffer* cb, int g) {
-    if (!cb->uploadCb[g]) return;
+static inline bool should_defer_sec_companion(const CfCommandBuffer* cb) {
+    return (cb->dev->mode == CfMode::AFR && cb->dev->hasPeer && is_render_pass_secondary(cb));
+}
+
+// Primary uploadCb[0..1] is pre-allocated in cf_vkAllocateCommandBuffers; lazy allocation here
+// (guarded by pool->mutex) covers non-render-pass secondary companions and unit-test fixtures.
+static bool ensure_upload_cb_begun(CfCommandBuffer* cb, int g) {
+    if (cb->uploadError != VK_SUCCESS) return false;
+    auto& radv = cb->dev->radv[g];
+    if (!cb->uploadCb[g]) {
+        std::unique_lock<std::mutex> plk;
+        if (cb->pool) plk = std::unique_lock<std::mutex>(cb->pool->mutex);
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = cb->pool->real[g];
+        ai.level = cb->level;
+        ai.commandBufferCount = 1;
+        cb->uploadError = radv.vkAllocateCommandBuffers(cb->dev->real[g], &ai, &cb->uploadCb[g]);
+        if (cb->uploadError != VK_SUCCESS) return false;
+    }
     if (!cb->uploadCbActive[g]) {
+        VkCommandBufferInheritanceInfo inherit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
         VkCommandBufferBeginInfo ubi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        ubi.flags = cb->beginFlags;
-        cb->dev->radv[g].vkBeginCommandBuffer(cb->uploadCb[g], &ubi);
+        ubi.flags = cb->beginFlags & ~VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+        if (cb->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) ubi.pInheritanceInfo = &inherit;
+        cb->uploadError = radv.vkBeginCommandBuffer(cb->uploadCb[g], &ubi);
+        if (cb->uploadError != VK_SUCCESS) return false;
         cb->uploadCbActive[g] = true;
         cb->uploadCbEverBegun[g] = true;
     }
     cb->uploadCbHasCmds[g] = true;
+    return true;
 }
 
 template <typename T>
@@ -68,6 +97,12 @@ static inline void record_unique_ptr(std::vector<T*>& vec, T* p) {
     if (!p) return;
     for (T* x : vec) if (x == p) return;
     vec.push_back(p);
+}
+
+static inline bool is_uploaded_image(const CfCommandBuffer* cb, const CfImage* img) {
+    if (!img) return false;
+    for (const CfImage* x : cb->uploadedImages) if (x == img) return true;
+    return false;
 }
 
 // Determine which peer uploadCb(s) should receive mirrored uploads:
@@ -158,7 +193,7 @@ static inline void cf_ensure_peer_image_initialized(CfCommandBuffer* cb, CfImage
         b.subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
 
         cb->hasUploadCommands = true;
-        ensure_upload_cb_begun(cb, g);
+        if (!ensure_upload_cb_begun(cb, g)) return;
         cb->dev->radv[g].vkCmdPipelineBarrier(
             cb->uploadCb[g],
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -216,9 +251,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandPool(
     auto* cp = reinterpret_cast<CfCommandPool*>(commandPool);
     // CRITICAL AFR SAFETY: Guarantee BOTH GPUs finished all submitted CBs (including broadcast
     // uploads & uploadCb mirrors) from this pool before resetting IB memory! 1ns fast-path if done.
-    cf_wait_queue_serial_done(dev, cp->lastQueue.load(std::memory_order_acquire),
-                              cp->lastSubmitSerial[0].load(std::memory_order_acquire),
-                              cp->lastSubmitSerial[1].load(std::memory_order_acquire));
+    if (!cf_wait_for_reuse(dev, cp)) return VK_ERROR_DEVICE_LOST;
     VkResult res = VK_SUCCESS;
     int gEnd = (dev->mode == CfMode::SINGLE) ? 1 : 2;
     for (int g = 0; g < gEnd; ++g) {
@@ -241,9 +274,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkTrimCommandPool(
     auto* cp = reinterpret_cast<CfCommandPool*>(commandPool);
     // CRITICAL AFR SAFETY: Unity calls vkTrimCommandPool after mass asset unloads!
     // Must guarantee BOTH GPUs finished all submitted CBs from this pool before RADV trims IB BOs!
-    cf_wait_queue_serial_done(dev, cp->lastQueue.load(std::memory_order_acquire),
-                              cp->lastSubmitSerial[0].load(std::memory_order_acquire),
-                              cp->lastSubmitSerial[1].load(std::memory_order_acquire));
+    if (!cf_wait_for_reuse(dev, cp)) return;
     std::lock_guard<std::mutex> lock(cp->mutex);
     int gEnd = (dev->mode == CfMode::SINGLE) ? 1 : 2;
     for (int g = 0; g < gEnd; ++g) {
@@ -277,12 +308,23 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateCommandBuffers(
         return r1;
     }
 
-    // Companion lazy upload-mirror primary CBs (only needed in AFR mode!)
+    // Pre-allocate companion upload-mirror primary CBs up front (zero pool allocation races during vkCmd* recording!)
     if (pAllocateInfo->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && dev->mode == CfMode::AFR && dev->hasPeer) {
         ai.commandPool = cp->real[0];
-        dev->radv[0].vkAllocateCommandBuffers(dev->real[0], &ai, up0.data());
+        VkResult u0 = dev->radv[0].vkAllocateCommandBuffers(dev->real[0], &ai, up0.data());
+        if (u0 != VK_SUCCESS) {
+            dev->radv[0].vkFreeCommandBuffers(dev->real[0], cp->real[0], cnt, raw0.data());
+            dev->radv[1].vkFreeCommandBuffers(dev->real[1], cp->real[1], cnt, raw1.data());
+            return u0;
+        }
         ai.commandPool = cp->real[1];
-        dev->radv[1].vkAllocateCommandBuffers(dev->real[1], &ai, up1.data());
+        VkResult u1 = dev->radv[1].vkAllocateCommandBuffers(dev->real[1], &ai, up1.data());
+        if (u1 != VK_SUCCESS) {
+            dev->radv[0].vkFreeCommandBuffers(dev->real[0], cp->real[0], cnt, up0.data());
+            dev->radv[0].vkFreeCommandBuffers(dev->real[0], cp->real[0], cnt, raw0.data());
+            dev->radv[1].vkFreeCommandBuffers(dev->real[1], cp->real[1], cnt, raw1.data());
+            return u1;
+        }
     }
 
     std::lock_guard<std::mutex> lock(cp->mutex);
@@ -307,9 +349,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeCommandBuffers(
     uint32_t commandBufferCount, const VkCommandBuffer* pCommandBuffers) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* cp = reinterpret_cast<CfCommandPool*>(commandPool);
-    cf_wait_queue_serial_done(dev, cp->lastQueue.load(std::memory_order_acquire),
-                              cp->lastSubmitSerial[0].load(std::memory_order_acquire),
-                              cp->lastSubmitSerial[1].load(std::memory_order_acquire));
+    if (!cf_wait_for_reuse(dev, cp)) return;
     std::vector<VkCommandBuffer> r0, r1;
     r0.reserve(commandBufferCount * 2);
     r1.reserve(commandBufferCount * 2);
@@ -333,6 +373,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeCommandBuffers(
 static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->recording = false;
     cb->oneTimeSubmit = false;
+    cb->uploadError = VK_SUCCESS;
     cb->uploadCbActive[0] = false;
     cb->uploadCbActive[1] = false;
     cb->uploadCbHasCmds[0] = false;
@@ -357,9 +398,11 @@ static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->touchesSwapchain = false;
     cb->swapchainImageIndex = -1;
     cb->targetSwapchain = nullptr;
-    if (!cb->usedCmdPools.empty()) cb->usedCmdPools.clear();
+    cb->secondaries.clear();
     if (!cb->usedDescPools.empty()) cb->usedDescPools.clear();
     if (!cb->writtenQueries.empty()) cb->writtenQueries.clear();
+    if (!cb->secCompanionOps.empty()) cb->secCompanionOps.clear();
+    if (!cb->uploadedImages.empty()) cb->uploadedImages.clear();
     if (!cb->writtenImages.empty()) {
         for (auto* img : cb->writtenImages) cf_release_image(img);
         cb->writtenImages.clear();
@@ -377,9 +420,7 @@ static inline void reset_cb_state(CfCommandBuffer* cb) {
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandBuffer(
     VkCommandBuffer commandBuffer, VkCommandBufferResetFlags flags) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    cf_wait_queue_serial_done(cb->dev, cb->lastQueue.load(std::memory_order_acquire),
-                              cb->lastSubmitSerial[0].load(std::memory_order_acquire),
-                              cb->lastSubmitSerial[1].load(std::memory_order_acquire));
+    if (!cf_wait_for_reuse(cb->dev, cb)) return VK_ERROR_DEVICE_LOST;
     bool ever0 = cb->uploadCbEverBegun[0];
     bool ever1 = cb->uploadCbEverBegun[1];
     reset_cb_state(cb);
@@ -392,7 +433,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandBuffer(
         VkResult r = cb->dev->radv[g].vkResetCommandBuffer(cb->real[g], flags);
         if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
         bool wasEver = (g == 0) ? ever0 : ever1;
-        if (wasEver && cb->uploadCb[g]) cb->dev->radv[g].vkResetCommandBuffer(cb->uploadCb[g], flags);
+        if (wasEver && cb->uploadCb[g]) {
+            r = cb->dev->radv[g].vkResetCommandBuffer(cb->uploadCb[g], flags);
+            if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+        }
     }
     return res;
 }
@@ -401,9 +445,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkBeginCommandBuffer(
     VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     // Protect implicit reset on pools with RESET_COMMAND_BUFFER_BIT if peer GPU is still executing!
-    cf_wait_queue_serial_done(cb->dev, cb->lastQueue.load(std::memory_order_acquire),
-                              cb->lastSubmitSerial[0].load(std::memory_order_acquire),
-                              cb->lastSubmitSerial[1].load(std::memory_order_acquire));
+    if (!cf_wait_for_reuse(cb->dev, cb)) return VK_ERROR_DEVICE_LOST;
     reset_cb_state(cb);
     cb->recording = true;
     cb->beginFlags = pBeginInfo->flags;
@@ -445,12 +487,13 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkEndCommandBuffer(VkCommandBuffer commandBuff
         return cb->dev->radv[0].vkEndCommandBuffer(cb->real[0]);
     }
 
-    VkResult res = VK_SUCCESS;
+    VkResult res = cb->uploadError;
     for (int g = 0; g < 2; ++g) {
         VkResult r = cb->dev->radv[g].vkEndCommandBuffer(cb->real[g]);
         if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
         if (cb->uploadCbActive[g]) {
-            cb->dev->radv[g].vkEndCommandBuffer(cb->uploadCb[g]);
+            r = cb->dev->radv[g].vkEndCommandBuffer(cb->uploadCb[g]);
+            if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
             cb->uploadCbActive[g] = false;
         }
     }
@@ -1243,7 +1286,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBuffer(
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdCopyBuffer(cb->uploadCb[g], src->real[g], dst->real[g], regionCount, pRegions);
         }
     }
@@ -1268,7 +1311,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBuffer2(VkCommandBuffer commandBuffer, co
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             const auto* u = cf_unwrap_VkCopyBufferInfo2(arena, pCopyBufferInfo, g);
             cb->dev->radv[g].vkCmdCopyBuffer2(cb->uploadCb[g], u);
         }
@@ -1301,10 +1344,11 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBufferToImage(
     }
     if (can_mirror_upload(cb) && dst && !dst->isSwapchain) {
         cb->hasUploadCommands = true;
+        record_unique_ptr(cb->uploadedImages, dst);
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             VkImageLayout l = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
             cb->dev->radv[g].vkCmdCopyBufferToImage(cb->uploadCb[g], cf_unwrap_handle(srcBuffer, g), dst->real[g], l, regionCount, pRegions);
         }
@@ -1332,10 +1376,11 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBufferToImage2(
     }
     if (can_mirror_upload(cb) && dst && !dst->isSwapchain) {
         cb->hasUploadCommands = true;
+        record_unique_ptr(cb->uploadedImages, dst);
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             const auto* u = cf_unwrap_VkCopyBufferToImageInfo2(arena, pInfo, g);
             cb->dev->radv[g].vkCmdCopyBufferToImage2(cb->uploadCb[g], u);
         }
@@ -1408,12 +1453,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImage(
         VkImageLayout dl = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
         cb->dev->radv[g].vkCmdCopyImage(cb->real[g], src->real[g], sl, dst->real[g], dl, regionCount, pRegions);
     }
-    if (can_mirror_upload(cb) && dst && !dst->isSwapchain && src && !src->isRenderTarget) {
+    if (can_mirror_upload(cb) && dst && !dst->isSwapchain &&
+        src && !src->isSwapchain && (!src->isRenderTarget || is_uploaded_image(cb, src))) {
         cb->hasUploadCommands = true;
+        record_unique_ptr(cb->uploadedImages, dst);
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             VkImageLayout sl = (g == 1) ? remap_barrier_layout_gpu1(src, srcImageLayout) : srcImageLayout;
             VkImageLayout dl = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
             cb->dev->radv[g].vkCmdCopyImage(cb->uploadCb[g], src->real[g], sl, dst->real[g], dl, regionCount, pRegions);
@@ -1441,6 +1488,18 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImage2(VkCommandBuffer commandBuffer, con
         const auto* u = cf_unwrap_VkCopyImageInfo2(arena, pInfo, g);
         cb->dev->radv[g].vkCmdCopyImage2(cb->real[g], u);
     }
+    if (can_mirror_upload(cb) && dst && !dst->isSwapchain &&
+        src && !src->isSwapchain && (!src->isRenderTarget || is_uploaded_image(cb, src))) {
+        cb->hasUploadCommands = true;
+        record_unique_ptr(cb->uploadedImages, dst);
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            if (!ensure_upload_cb_begun(cb, g)) return;
+            const auto* u = cf_unwrap_VkCopyImageInfo2(arena, pInfo, g);
+            cb->dev->radv[g].vkCmdCopyImage2(cb->uploadCb[g], u);
+        }
+    }
 }
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImage2KHR(VkCommandBuffer cb, const VkCopyImageInfo2* pInfo) {
     cf_vkCmdCopyImage2(cb, pInfo);
@@ -1456,7 +1515,11 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBlitImage(
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
         if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
+    } else {
+        cb->hasDeviceLocalTransfer = true;
     }
+    if (src && !src->isSwapchain) cf_ensure_peer_image_initialized(cb, src, srcImageLayout);
+    if (dst && !dst->isSwapchain) cf_ensure_peer_image_initialized(cb, dst, dstImageLayout);
     if (cb->dev->trackHazards) {
         record_unique_img(cb->readImages, src);
         record_unique_img(cb->writtenImages, dst);
@@ -1468,22 +1531,53 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBlitImage(
         VkImageLayout dl = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
         cb->dev->radv[g].vkCmdBlitImage(cb->real[g], src->real[g], sl, dst->real[g], dl, regionCount, pRegions, filter);
     }
+    // Mirror streamed-texture mipmap generation chains (src == dst uploaded in this CB, or non-RT textures) onto uploadCb[peer]!
+    if (can_mirror_upload(cb) && dst && !dst->isSwapchain && src && !src->isSwapchain &&
+        ((!src->isRenderTarget && !dst->isRenderTarget) || is_uploaded_image(cb, src))) {
+        cb->hasUploadCommands = true;
+        record_unique_ptr(cb->uploadedImages, dst);
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            if (!ensure_upload_cb_begun(cb, g)) return;
+            VkImageLayout sl = (g == 1) ? remap_barrier_layout_gpu1(src, srcImageLayout) : srcImageLayout;
+            VkImageLayout dl = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
+            cb->dev->radv[g].vkCmdBlitImage(cb->uploadCb[g], src->real[g], sl, dst->real[g], dl, regionCount, pRegions, filter);
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    auto* src = reinterpret_cast<CfImage*>(pInfo->srcImage);
     auto* dst = reinterpret_cast<CfImage*>(pInfo->dstImage);
     if (dst && dst->isSwapchain) {
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
         if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
+    } else {
+        cb->hasDeviceLocalTransfer = true;
     }
+    if (src && !src->isSwapchain) cf_ensure_peer_image_initialized(cb, src, pInfo->srcImageLayout);
+    if (dst && !dst->isSwapchain) cf_ensure_peer_image_initialized(cb, dst, pInfo->dstImageLayout);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
     for (int g = gStart; g < gEnd; ++g) {
         const auto* u = cf_unwrap_VkBlitImageInfo2(arena, pInfo, g);
         cb->dev->radv[g].vkCmdBlitImage2(cb->real[g], u);
+    }
+    if (can_mirror_upload(cb) && dst && !dst->isSwapchain && src && !src->isSwapchain &&
+        ((!src->isRenderTarget && !dst->isRenderTarget) || is_uploaded_image(cb, src))) {
+        cb->hasUploadCommands = true;
+        record_unique_ptr(cb->uploadedImages, dst);
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            if (!ensure_upload_cb_begun(cb, g)) return;
+            const auto* u = cf_unwrap_VkBlitImageInfo2(arena, pInfo, g);
+            cb->dev->radv[g].vkCmdBlitImage2(cb->uploadCb[g], u);
+        }
     }
 }
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBlitImage2KHR(VkCommandBuffer cb, const VkBlitImageInfo2* pInfo) {
@@ -1500,7 +1594,11 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResolveImage(
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
         if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
+    } else {
+        cb->hasDeviceLocalTransfer = true;
     }
+    if (src && !src->isSwapchain) cf_ensure_peer_image_initialized(cb, src, srcImageLayout);
+    if (dst && !dst->isSwapchain) cf_ensure_peer_image_initialized(cb, dst, dstImageLayout);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     for (int g = gStart; g < gEnd; ++g) {
@@ -1512,12 +1610,17 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResolveImage(
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2* pInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    auto* src = reinterpret_cast<CfImage*>(pInfo->srcImage);
     auto* dst = reinterpret_cast<CfImage*>(pInfo->dstImage);
     if (dst && dst->isSwapchain) {
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
         if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
+    } else {
+        cb->hasDeviceLocalTransfer = true;
     }
+    if (src && !src->isSwapchain) cf_ensure_peer_image_initialized(cb, src, pInfo->srcImageLayout);
+    if (dst && !dst->isSwapchain) cf_ensure_peer_image_initialized(cb, dst, pInfo->dstImageLayout);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
@@ -1548,7 +1651,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdUpdateBuffer(
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdUpdateBuffer(cb->uploadCb[g], cf_unwrap_handle(dstBuffer, g), dstOffset, dataSize, pData);
         }
     }
@@ -1572,7 +1675,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdFillBuffer(
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdFillBuffer(cb->uploadCb[g], cf_unwrap_handle(dstBuffer, g), dstOffset, size, data);
         }
     }
@@ -1636,19 +1739,19 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
 
-    // Check if we need lazy uploadCb mirroring (ONLY for non-RT texture barriers or after an upload began!)
-    bool hasNonRtImg = false;
+    // Check if we need lazy uploadCb mirroring (for non-RT texture barriers, uploaded texture/mipgen images, or after an upload began!)
+    bool hasUploadImg = false;
     bool mirrorEligible = can_mirror_upload(cb);
     if (mirrorEligible && imageMemoryBarrierCount > 0) {
         for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
             auto* img = reinterpret_cast<CfImage*>(pImageMemoryBarriers[i].image);
-            if (img && !img->isSwapchain && !img->isRenderTarget) {
-                hasNonRtImg = true;
+            if (img && !img->isSwapchain && (!img->isRenderTarget || is_uploaded_image(cb, img))) {
+                hasUploadImg = true;
                 break;
             }
         }
     }
-    bool doMirror = mirrorEligible && (hasNonRtImg || (cb->hasUploadCommands && (bufferMemoryBarrierCount > 0 || memoryBarrierCount > 0)));
+    bool doMirror = mirrorEligible && (hasUploadImg || (cb->hasUploadCommands && (bufferMemoryBarrierCount > 0 || memoryBarrierCount > 0)));
 
     // Fast path: zero buffer & image barriers (pure memory barrier)
     if (bufferMemoryBarrierCount == 0 && imageMemoryBarrierCount == 0) {
@@ -1660,7 +1763,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
             int uStart, uEnd;
             get_upload_mirror_range(cb, uStart, uEnd);
             for (int g = uStart; g < uEnd; ++g) {
-                ensure_upload_cb_begun(cb, g);
+                if (!ensure_upload_cb_begun(cb, g)) return;
                 cb->dev->radv[g].vkCmdPipelineBarrier(cb->uploadCb[g], srcStageMask, dstStageMask, dependencyFlags,
                     memoryBarrierCount, pMemoryBarriers, 0, nullptr, 0, nullptr);
             }
@@ -1692,7 +1795,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
                     ib[i].oldLayout = remap_barrier_layout_gpu1(img, ib[i].oldLayout);
                     ib[i].newLayout = remap_barrier_layout_gpu1(img, ib[i].newLayout);
                 }
-                if (toUpload && img && !img->isSwapchain && !img->isRenderTarget) {
+                if (toUpload && img && !img->isSwapchain && (!img->isRenderTarget || is_uploaded_image(cb, img))) {
                     upIb[upIbCount++] = ib[i];
                 }
             }
@@ -1706,7 +1809,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
         }
         if (toUpload && (bufferMemoryBarrierCount > 0 || upIbCount > 0 || memoryBarrierCount > 0)) {
             cb->hasUploadCommands = true;
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdPipelineBarrier(
                 cb->uploadCb[g], srcStageMask, dstStageMask, dependencyFlags,
                 memoryBarrierCount, pMemoryBarriers,
@@ -1739,18 +1842,18 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier2(
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
 
-    bool hasNonRtImg = false;
+    bool hasUploadImg = false;
     bool mirrorEligible = can_mirror_upload(cb);
     if (mirrorEligible && pDependencyInfo->imageMemoryBarrierCount > 0) {
         for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
             auto* img = reinterpret_cast<CfImage*>(pDependencyInfo->pImageMemoryBarriers[i].image);
-            if (img && !img->isSwapchain && !img->isRenderTarget) {
-                hasNonRtImg = true;
+            if (img && !img->isSwapchain && (!img->isRenderTarget || is_uploaded_image(cb, img))) {
+                hasUploadImg = true;
                 break;
             }
         }
     }
-    bool doMirror = mirrorEligible && (hasNonRtImg || (cb->hasUploadCommands && (pDependencyInfo->bufferMemoryBarrierCount > 0 || pDependencyInfo->memoryBarrierCount > 0)));
+    bool doMirror = mirrorEligible && (hasUploadImg || (cb->hasUploadCommands && (pDependencyInfo->bufferMemoryBarrierCount > 0 || pDependencyInfo->memoryBarrierCount > 0)));
     int uStart = 0, uEnd = 0;
     if (doMirror) get_upload_mirror_range(cb, uStart, uEnd);
 
@@ -1779,7 +1882,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier2(
                 uint32_t uc = 0;
                 for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
                     auto* origImg = reinterpret_cast<CfImage*>(pDependencyInfo->pImageMemoryBarriers[i].image);
-                    if (origImg && !origImg->isSwapchain && !origImg->isRenderTarget) {
+                    if (origImg && !origImg->isSwapchain && (!origImg->isRenderTarget || is_uploaded_image(cb, origImg))) {
                         uib[uc++] = di.pImageMemoryBarriers[i];
                     }
                 }
@@ -1788,7 +1891,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier2(
             }
             if (udi.memoryBarrierCount > 0 || udi.bufferMemoryBarrierCount > 0 || udi.imageMemoryBarrierCount > 0) {
                 cb->hasUploadCommands = true;
-                ensure_upload_cb_begun(cb, g);
+                if (!ensure_upload_cb_begun(cb, g)) return;
                 cb->dev->radv[g].vkCmdPipelineBarrier2(cb->uploadCb[g], &udi);
             }
         }
@@ -1810,31 +1913,55 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdExecuteCommands(
         if (sec->hasUploadCommands) cb->hasUploadCommands = true;
         if (sec->hasSharedHostWrite) cb->hasSharedHostWrite = true;
         if (sec->hasDeviceLocalTransfer) cb->hasDeviceLocalTransfer = true;
-        if (sec->pool) record_unique_ptr(cb->usedCmdPools, sec->pool);
+        record_unique_ptr(cb->secondaries, sec);
+        if (sec->hasQueryResolve) {
+            cb->hasQueryResolve = true;
+            cb->lastResolvePool = sec->lastResolvePool;
+            cb->lastResolveQuery = sec->lastResolveQuery;
+        }
         for (auto* dp : sec->usedDescPools) record_unique_ptr(cb->usedDescPools, dp);
         for (const auto& rt : sec->touchedRtImages)
             cf_ensure_peer_image_initialized(cb, rt.first, rt.second);
-        for (const auto& wq : sec->writtenQueries) {
-            cb->writtenQueries.push_back(wq);
-            // Dummy-signal peer hardware query availability so PKT3_WAIT_REG_MEM can NEVER deadlock!
-            if (can_mirror_peer_companion(cb) && wq.pool) {
+        cb->writtenQueries.insert(cb->writtenQueries.end(), sec->writtenQueries.begin(), sec->writtenQueries.end());
+        if (!sec->secCompanionOps.empty()) {
+            if (should_defer_sec_companion(cb)) {
+                cb->secCompanionOps.insert(cb->secCompanionOps.end(), sec->secCompanionOps.begin(), sec->secCompanionOps.end());
+            } else if (can_mirror_peer_companion(cb)) {
                 cb->hasUploadCommands = true;
-                int uStart, uEnd;
-                get_upload_mirror_range(cb, uStart, uEnd);
-                for (int g = uStart; g < uEnd; ++g) {
-                    ensure_upload_cb_begun(cb, g);
-                    for (uint32_t qOff = 0; qOff < wq.count; ++qOff) {
-                        uint32_t qIdx = wq.first + qOff;
-                        if (wq.isTimestamp) {
-                            cb->dev->radv[g].vkCmdWriteTimestamp(
-                                cb->uploadCb[g], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, wq.pool->real[g], qIdx);
-                        } else if (wq.pool->queryType == VK_QUERY_TYPE_OCCLUSION ||
-                                   wq.pool->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
-                            cb->dev->radv[g].vkCmdBeginQuery(cb->uploadCb[g], wq.pool->real[g], qIdx, wq.flags);
-                            cb->dev->radv[g].vkCmdEndQuery(cb->uploadCb[g], wq.pool->real[g], qIdx);
+                int first, end;
+                get_upload_mirror_range(cb, first, end);
+                for (int g = first; g < end; ++g) {
+                    if (!ensure_upload_cb_begun(cb, g)) return;
+                    for (const auto& op : sec->secCompanionOps) {
+                        switch (op.kind) {
+                            case CfCommandBuffer::SecCompanionKind::ResetQuery:
+                                cb->dev->radv[g].vkCmdResetQueryPool(cb->uploadCb[g], op.qp->real[g], op.first, op.count);
+                                break;
+                            case CfCommandBuffer::SecCompanionKind::DummyBeginEndQuery:
+                                cb->dev->radv[g].vkCmdBeginQuery(cb->uploadCb[g], op.qp->real[g], op.first, op.qFlags);
+                                cb->dev->radv[g].vkCmdEndQuery(cb->uploadCb[g], op.qp->real[g], op.first);
+                                break;
+                            case CfCommandBuffer::SecCompanionKind::DummyTimestamp:
+                                cb->dev->radv[g].vkCmdWriteTimestamp(cb->uploadCb[g], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, op.qp->real[g], op.first);
+                                break;
+                            case CfCommandBuffer::SecCompanionKind::SetEvent:
+                                cb->dev->radv[g].vkCmdSetEvent(cb->uploadCb[g], cf_unwrap_handle(op.event, g), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                                break;
+                            case CfCommandBuffer::SecCompanionKind::ResetEvent:
+                                cb->dev->radv[g].vkCmdResetEvent(cb->uploadCb[g], cf_unwrap_handle(op.event, g), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                                break;
                         }
                     }
                 }
+            }
+        }
+        if (sec->hasUploadCommands && can_mirror_peer_companion(cb)) {
+            int first, end;
+            get_upload_mirror_range(cb, first, end);
+            for (int g = first; g < end; ++g) {
+                if (!sec->uploadCbHasCmds[g]) continue;
+                if (!ensure_upload_cb_begun(cb, g)) return;
+                cb->dev->radv[g].vkCmdExecuteCommands(cb->uploadCb[g], 1, &sec->uploadCb[g]);
             }
         }
         if (cb->dev->trackHazards) {
@@ -1867,18 +1994,20 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetQueryPool(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    int8_t tag = (cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : -1;
+    cb->writtenQueries.push_back({qp, firstQuery, queryCount, true});
     for (uint32_t i = firstQuery; i < firstQuery + queryCount && i < qp->queryCount; ++i)
-        qp->ownerGpu[i].store(tag, std::memory_order_relaxed);
+        qp->copyHint[i].store(-1, std::memory_order_relaxed);
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdResetQueryPool(cb->real[g], qp->real[g], firstQuery, queryCount);
 
-    if (can_mirror_peer_companion(cb)) {
+    if (should_defer_sec_companion(cb)) {
+        cb->secCompanionOps.push_back({CfCommandBuffer::SecCompanionKind::ResetQuery, qp, firstQuery, queryCount, 0, VK_NULL_HANDLE});
+    } else if (can_mirror_peer_companion(cb)) {
         cb->hasUploadCommands = true;
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdResetQueryPool(cb->uploadCb[g], qp->real[g], firstQuery, queryCount);
         }
     }
@@ -1890,22 +2019,25 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginQuery(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    if (query < qp->queryCount && cb->activeRecordGpu >= 0)
-        qp->ownerGpu[query].store((int8_t)cb->activeRecordGpu, std::memory_order_relaxed);
-    cb->writtenQueries.push_back({qp, query, 1, flags, false});
+    if (query < qp->queryCount)
+        qp->copyHint[query].store((int8_t)cb->activeRecordGpu, std::memory_order_relaxed);
+    cb->writtenQueries.push_back({qp, query, 1});
     for (int g = gStart; g < gEnd; ++g) {
         cb->dev->radv[g].vkCmdBeginQuery(cb->real[g], qp->real[g], query, flags);
         cb->openQueryGpusMask |= (1 << g);
     }
-    if (can_mirror_peer_companion(cb) &&
-        (qp->queryType == VK_QUERY_TYPE_OCCLUSION || qp->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS)) {
-        cb->hasUploadCommands = true;
-        int uStart, uEnd;
-        get_upload_mirror_range(cb, uStart, uEnd);
-        for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
-            cb->dev->radv[g].vkCmdBeginQuery(cb->uploadCb[g], qp->real[g], query, flags);
-            cb->dev->radv[g].vkCmdEndQuery(cb->uploadCb[g], qp->real[g], query);
+    if (qp->queryType == VK_QUERY_TYPE_OCCLUSION || qp->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        if (should_defer_sec_companion(cb)) {
+            cb->secCompanionOps.push_back({CfCommandBuffer::SecCompanionKind::DummyBeginEndQuery, qp, query, 1, flags, VK_NULL_HANDLE});
+        } else if (can_mirror_peer_companion(cb)) {
+            cb->hasUploadCommands = true;
+            int uStart, uEnd;
+            get_upload_mirror_range(cb, uStart, uEnd);
+            for (int g = uStart; g < uEnd; ++g) {
+                if (!ensure_upload_cb_begun(cb, g)) return;
+                cb->dev->radv[g].vkCmdBeginQuery(cb->uploadCb[g], qp->real[g], query, flags);
+                cb->dev->radv[g].vkCmdEndQuery(cb->uploadCb[g], qp->real[g], query);
+            }
         }
     }
 }
@@ -1949,14 +2081,15 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyQueryPoolResults(
         return;
     }
 
+    cb->hasSharedHostWrite = true;
     // AFR + shared userptr readback buffer: route each query strictly to the GPU that actually wrote it!
     for (uint32_t i = 0; i < queryCount; ) {
         uint32_t qIdx = firstQuery + i;
-        int8_t og = (qIdx < qp->queryCount) ? qp->ownerGpu[qIdx].load(std::memory_order_acquire) : -1;
+        int8_t og = (qIdx < qp->queryCount) ? qp->copyHint[qIdx].load(std::memory_order_acquire) : -1;
         uint32_t run = 1;
         while (i + run < queryCount) {
             uint32_t nIdx = firstQuery + i + run;
-            int8_t nog = (nIdx < qp->queryCount) ? qp->ownerGpu[nIdx].load(std::memory_order_acquire) : -1;
+            int8_t nog = (nIdx < qp->queryCount) ? qp->copyHint[nIdx].load(std::memory_order_acquire) : -1;
             if (nog != og) break;
             run++;
         }
@@ -1972,14 +2105,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyQueryPoolResults(
                 get_upload_mirror_range(cb, uStart, uEnd);
                 if (og >= uStart && og < uEnd) {
                     cb->hasUploadCommands = true;
-                    ensure_upload_cb_begun(cb, og);
+                    if (!ensure_upload_cb_begun(cb, og)) return;
                     cb->dev->radv[og].vkCmdCopyQueryPoolResults(
                         cb->uploadCb[og], qp->real[og], qIdx, run, dst->real[og], subOff, stride, flags);
                 }
             }
         } else {
             // Unsubmitted same-frame query (og == -1): record on gStart..gEnd; decide_batch_routing
-            // will route standalone resolve CBs strictly to qp->ownerGpu at vkQueueSubmit time!
+            // routes standalone resolves to the submitted writer.
             for (int g = gStart; g < gEnd; ++g) {
                 cb->dev->radv[g].vkCmdCopyQueryPoolResults(
                     cb->real[g], qp->real[g], qIdx, run, dst->real[g], subOff, stride, flags);
@@ -1995,17 +2128,19 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    if (query < qp->queryCount && cb->activeRecordGpu >= 0)
-        qp->ownerGpu[query].store((int8_t)cb->activeRecordGpu, std::memory_order_relaxed);
-    cb->writtenQueries.push_back({qp, query, 1, 0, true});
+    if (query < qp->queryCount)
+        qp->copyHint[query].store((int8_t)cb->activeRecordGpu, std::memory_order_relaxed);
+    cb->writtenQueries.push_back({qp, query, 1});
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdWriteTimestamp(cb->real[g], pipelineStage, qp->real[g], query);
-    if (can_mirror_peer_companion(cb)) {
+    if (should_defer_sec_companion(cb)) {
+        cb->secCompanionOps.push_back({CfCommandBuffer::SecCompanionKind::DummyTimestamp, qp, query, 1, 0, VK_NULL_HANDLE});
+    } else if (can_mirror_peer_companion(cb)) {
         cb->hasUploadCommands = true;
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdWriteTimestamp(cb->uploadCb[g], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp->real[g], query);
         }
     }
@@ -2017,17 +2152,19 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp2(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    if (query < qp->queryCount && cb->activeRecordGpu >= 0)
-        qp->ownerGpu[query].store((int8_t)cb->activeRecordGpu, std::memory_order_relaxed);
-    cb->writtenQueries.push_back({qp, query, 1, 0, true});
+    if (query < qp->queryCount)
+        qp->copyHint[query].store((int8_t)cb->activeRecordGpu, std::memory_order_relaxed);
+    cb->writtenQueries.push_back({qp, query, 1});
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdWriteTimestamp2(cb->real[g], stage, qp->real[g], query);
-    if (can_mirror_peer_companion(cb)) {
+    if (should_defer_sec_companion(cb)) {
+        cb->secCompanionOps.push_back({CfCommandBuffer::SecCompanionKind::DummyTimestamp, qp, query, 1, 0, VK_NULL_HANDLE});
+    } else if (can_mirror_peer_companion(cb)) {
         cb->hasUploadCommands = true;
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdWriteTimestamp(cb->uploadCb[g], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp->real[g], query);
         }
     }
@@ -2045,12 +2182,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetEvent(
     get_gpu_range(cb, gStart, gEnd);
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdSetEvent(cb->real[g], cf_unwrap_handle(event, g), stageMask);
-    if (can_mirror_peer_companion(cb)) {
+    if (should_defer_sec_companion(cb)) {
+        cb->secCompanionOps.push_back({CfCommandBuffer::SecCompanionKind::SetEvent, nullptr, 0, 0, 0, event});
+    } else if (can_mirror_peer_companion(cb)) {
         cb->hasUploadCommands = true;
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdSetEvent(cb->uploadCb[g], cf_unwrap_handle(event, g), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         }
     }
@@ -2063,12 +2202,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetEvent(
     get_gpu_range(cb, gStart, gEnd);
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdResetEvent(cb->real[g], cf_unwrap_handle(event, g), stageMask);
-    if (can_mirror_peer_companion(cb)) {
+    if (should_defer_sec_companion(cb)) {
+        cb->secCompanionOps.push_back({CfCommandBuffer::SecCompanionKind::ResetEvent, nullptr, 0, 0, 0, event});
+    } else if (can_mirror_peer_companion(cb)) {
         cb->hasUploadCommands = true;
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdResetEvent(cb->uploadCb[g], cf_unwrap_handle(event, g), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         }
     }
@@ -2135,12 +2276,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetEvent2(
         }
         cb->dev->radv[g].vkCmdSetEvent2(cb->real[g], cf_unwrap_handle(event, g), &di);
     }
-    if (can_mirror_peer_companion(cb)) {
+    if (should_defer_sec_companion(cb)) {
+        cb->secCompanionOps.push_back({CfCommandBuffer::SecCompanionKind::SetEvent, nullptr, 0, 0, 0, event});
+    } else if (can_mirror_peer_companion(cb)) {
         cb->hasUploadCommands = true;
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdSetEvent(cb->uploadCb[g], cf_unwrap_handle(event, g), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         }
     }
@@ -2158,12 +2301,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetEvent2(
     get_gpu_range(cb, gStart, gEnd);
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdResetEvent2(cb->real[g], cf_unwrap_handle(event, g), stageMask);
-    if (can_mirror_peer_companion(cb)) {
+    if (should_defer_sec_companion(cb)) {
+        cb->secCompanionOps.push_back({CfCommandBuffer::SecCompanionKind::ResetEvent, nullptr, 0, 0, 0, event});
+    } else if (can_mirror_peer_companion(cb)) {
         cb->hasUploadCommands = true;
         int uStart, uEnd;
         get_upload_mirror_range(cb, uStart, uEnd);
         for (int g = uStart; g < uEnd; ++g) {
-            ensure_upload_cb_begun(cb, g);
+            if (!ensure_upload_cb_begun(cb, g)) return;
             cb->dev->radv[g].vkCmdResetEvent2(cb->uploadCb[g], cf_unwrap_handle(event, g), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
         }
     }

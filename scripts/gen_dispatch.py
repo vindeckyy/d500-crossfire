@@ -129,6 +129,7 @@ HAND_WRITTEN = {
     "vkGetDeviceGroupSurfacePresentModesKHR",
     "vkGetPhysicalDevicePresentRectanglesKHR",
     # Sync & Queue
+    "vkGetEventStatus",
     "vkCreateFence",
     "vkDestroyFence",
     "vkResetFences",

@@ -759,9 +759,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetDescriptorPool(
     VkDevice device, VkDescriptorPool descriptorPool, VkDescriptorPoolResetFlags flags) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* dp = reinterpret_cast<CfDescriptorPool*>(descriptorPool);
-    cf_wait_queue_serial_done(dev, dp->lastQueue.load(std::memory_order_acquire),
-                              dp->lastSubmitSerial[0].load(std::memory_order_acquire),
-                              dp->lastSubmitSerial[1].load(std::memory_order_acquire));
+    if (!cf_wait_for_reuse(dev, dp)) return VK_ERROR_DEVICE_LOST;
     VkResult res = VK_SUCCESS;
     for (int g = 0; g < 2; ++g) {
         VkResult r = dev->radv[g].vkResetDescriptorPool(dev->real[g], dp->real[g], flags);
@@ -809,9 +807,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkFreeDescriptorSets(
     uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* dp = reinterpret_cast<CfDescriptorPool*>(descriptorPool);
-    cf_wait_queue_serial_done(dev, dp->lastQueue.load(std::memory_order_acquire),
-                              dp->lastSubmitSerial[0].load(std::memory_order_acquire),
-                              dp->lastSubmitSerial[1].load(std::memory_order_acquire));
+    if (!cf_wait_for_reuse(dev, dp)) return VK_ERROR_DEVICE_LOST;
     CfArena arena;
     VkDescriptorSet* raw0 = arena.alloc<VkDescriptorSet>(descriptorSetCount);
     VkDescriptorSet* raw1 = arena.alloc<VkDescriptorSet>(descriptorSetCount);
@@ -1021,7 +1017,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateQueryPool(
     qp->queryType = pCreateInfo->queryType;
     qp->queryCount = pCreateInfo->queryCount;
     qp->ownerGpu = std::make_unique<std::atomic<int8_t>[]>(pCreateInfo->queryCount);
-    for (uint32_t i = 0; i < pCreateInfo->queryCount; ++i) qp->ownerGpu[i].store(-1, std::memory_order_relaxed);
+    qp->copyHint = std::make_unique<std::atomic<int8_t>[]>(pCreateInfo->queryCount);
+    for (uint32_t i = 0; i < pCreateInfo->queryCount; ++i) {
+        qp->ownerGpu[i].store(-1, std::memory_order_relaxed);
+        qp->copyHint[i].store(-1, std::memory_order_relaxed);
+    }
     for (int g = 0; g < 2; ++g) {
         VkResult r = dev->radv[g].vkCreateQueryPool(dev->real[g], pCreateInfo, pAllocator, &qp->real[g]);
         if (r != VK_SUCCESS) {
@@ -1057,8 +1057,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkResetQueryPool(
     VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
-    for (uint32_t i = firstQuery; i < firstQuery + queryCount && i < qp->queryCount; ++i)
+    for (uint32_t i = firstQuery; i < firstQuery + queryCount && i < qp->queryCount; ++i) {
         qp->ownerGpu[i].store(-1, std::memory_order_relaxed);
+        qp->copyHint[i].store(-1, std::memory_order_relaxed);
+    }
     for (int g = 0; g < 2; ++g) {
         if (dev->radv[g].vkResetQueryPool)
             dev->radv[g].vkResetQueryPool(dev->real[g], qp->real[g], firstQuery, queryCount);
@@ -1075,6 +1077,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetQueryPoolResults(
     size_t dataSize, void* pData, VkDeviceSize stride, VkQueryResultFlags flags) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
+    if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     if (queryCount == 0) return VK_SUCCESS;
 
     int firstOwner = (firstQuery < qp->queryCount && qp->ownerGpu[firstQuery].load(std::memory_order_relaxed) == 1) ? 1 : 0;

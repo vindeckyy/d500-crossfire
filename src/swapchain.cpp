@@ -88,16 +88,18 @@ static void free_thp_host_ram(void* ptr, size_t bytes, bool /*isMalloc*/) {
     munmap(ptr, bytes);
 }
 
-static void record_slot_copy_cb0(CfDevice* dev, CfSwapchain* sc, CfSwapchainSlot& slot, uint32_t slotIdx, uint32_t splitY) {
+static VkResult record_slot_copy_cb0(CfDevice* dev, CfSwapchain* sc, CfSwapchainSlot& slot, uint32_t slotIdx, uint32_t splitY) {
     const bool isSfr = (dev->mode == CfMode::SFR);
     const uint32_t W = sc->extent.width;
     const uint32_t H = sc->extent.height;
     const uint32_t yOff = isSfr ? std::min(splitY, H - 1) : 0;
     const uint32_t copyH = isSfr ? (H - yOff) : H;
 
-    dev->radv[0].vkResetCommandBuffer(slot.copyCb0, 0);
+    VkResult r = dev->radv[0].vkResetCommandBuffer(slot.copyCb0, 0);
+    if (r != VK_SUCCESS) return r;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    dev->radv[0].vkBeginCommandBuffer(slot.copyCb0, &bi);
+    r = dev->radv[0].vkBeginCommandBuffer(slot.copyCb0, &bi);
+    if (r != VK_SUCCESS) return r;
 
     bool tsCopy = (isSfr && sc->sfrQueryPool[0] != VK_NULL_HANDLE);
     if (tsCopy) {
@@ -188,8 +190,9 @@ static void record_slot_copy_cb0(CfDevice* dev, CfSwapchain* sc, CfSwapchainSlot
                                          sc->sfrQueryPool[0], slotIdx * 4 + 3);
     }
 
-    dev->radv[0].vkEndCommandBuffer(slot.copyCb0);
-    slot.recordedCopySplitY = yOff;
+    r = dev->radv[0].vkEndCommandBuffer(slot.copyCb0);
+    if (r == VK_SUCCESS) slot.recordedCopySplitY = yOff;
+    return r;
 }
 
 static bool try_create_direct_optimal_peer(CfDevice* dev, CfSwapchain* sc, CfSwapchainSlot& slot,
@@ -315,12 +318,13 @@ static bool try_create_direct_optimal_peer(CfDevice* dev, CfSwapchain* sc, CfSwa
     return true;
 }
 
-static bool create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwapchainSlot& slot, uint32_t idx,
+static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwapchainSlot& slot, uint32_t idx,
                                        const VkSwapchainCreateInfoKHR* swCi) {
     const uint32_t W = sc->extent.width;
     const uint32_t H = sc->extent.height;
     const uint32_t bpp = format_bpp(sc->format);
 
+    VkResult r;
     // 1. Try v2.0 Zero-Copy-Out Direct-to-Userptr OPTIMAL Image first!
     if (!try_create_direct_optimal_peer(dev, sc, slot, swCi)) {
         // Fallback: v1.0 pure VRAM render target on GPU1 + 2MB THP linear userptr transfer buffer
@@ -350,22 +354,23 @@ static bool create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwapcha
         ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-        if (dev->radv[1].vkCreateImage(dev->real[1], &ici, nullptr, &slot.peerSwapImage1) != VK_SUCCESS)
-            return false;
+        r = dev->radv[1].vkCreateImage(dev->real[1], &ici, nullptr, &slot.peerSwapImage1);
+        if (r != VK_SUCCESS) return r;
 
         VkMemoryRequirements mr1{};
         dev->radv[1].vkGetImageMemoryRequirements(dev->real[1], slot.peerSwapImage1, &mr1);
         VkMemoryAllocateInfo mai1{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai1.allocationSize = mr1.size;
         mai1.memoryTypeIndex = cf_find_mem_type(dev->physDev->memProps[1], mr1.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (dev->radv[1].vkAllocateMemory(dev->real[1], &mai1, nullptr, &slot.peerSwapMem1) != VK_SUCCESS)
-            return false;
-        if (dev->radv[1].vkBindImageMemory(dev->real[1], slot.peerSwapImage1, slot.peerSwapMem1, 0) != VK_SUCCESS)
-            return false;
+        if (mai1.memoryTypeIndex == UINT32_MAX) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        r = dev->radv[1].vkAllocateMemory(dev->real[1], &mai1, nullptr, &slot.peerSwapMem1);
+        if (r != VK_SUCCESS) return r;
+        r = dev->radv[1].vkBindImageMemory(dev->real[1], slot.peerSwapImage1, slot.peerSwapMem1, 0);
+        if (r != VK_SUCCESS) return r;
 
         size_t rawBytes = (size_t)W * H * bpp;
         if (!alloc_thp_host_ram(rawBytes, slot.xferHostPtr, slot.xferHostBytes, slot.xferHostIsMalloc))
-            return false;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
 
         for (int g = 0; g < 2; ++g) {
             VkExternalMemoryBufferCreateInfo extB{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
@@ -373,22 +378,22 @@ static bool create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwapcha
             VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &extB};
             bci.size = slot.xferHostBytes;
             bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            if (dev->radv[g].vkCreateBuffer(dev->real[g], &bci, nullptr, &slot.xferBuf[g]) != VK_SUCCESS)
-                return false;
+            r = dev->radv[g].vkCreateBuffer(dev->real[g], &bci, nullptr, &slot.xferBuf[g]);
+            if (r != VK_SUCCESS) return r;
 
             VkMemoryRequirements bmr{};
             dev->radv[g].vkGetBufferMemoryRequirements(dev->real[g], slot.xferBuf[g], &bmr);
             VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-            if (dev->radv[g].vkGetMemoryHostPointerPropertiesEXT(
-                    dev->real[g], VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, slot.xferHostPtr, &hp) != VK_SUCCESS)
-                return false;
+            r = dev->radv[g].vkGetMemoryHostPointerPropertiesEXT(
+                    dev->real[g], VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, slot.xferHostPtr, &hp);
+            if (r != VK_SUCCESS) return r;
 
             uint32_t bits = bmr.memoryTypeBits & hp.memoryTypeBits;
             uint32_t mt = cf_find_mem_type(dev->physDev->memProps[g], bits,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (mt == UINT32_MAX) mt = cf_find_mem_type(dev->physDev->memProps[g], bits, 0);
-            if (mt == UINT32_MAX) return false;
+            if (mt == UINT32_MAX) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
             VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
             imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -396,39 +401,47 @@ static bool create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwapcha
             VkMemoryAllocateInfo bmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
             bmai.allocationSize = slot.xferHostBytes;
             bmai.memoryTypeIndex = mt;
-            if (dev->radv[g].vkAllocateMemory(dev->real[g], &bmai, nullptr, &slot.xferMem[g]) != VK_SUCCESS)
-                return false;
-            if (dev->radv[g].vkBindBufferMemory(dev->real[g], slot.xferBuf[g], slot.xferMem[g], 0) != VK_SUCCESS)
-                return false;
+            r = dev->radv[g].vkAllocateMemory(dev->real[g], &bmai, nullptr, &slot.xferMem[g]);
+            if (r != VK_SUCCESS) return r;
+            r = dev->radv[g].vkBindBufferMemory(dev->real[g], slot.xferBuf[g], slot.xferMem[g], 0);
+            if (r != VK_SUCCESS) return r;
         }
     }
 
     // 2. Sync primitives for this slot
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    dev->radv[0].vkCreateSemaphore(dev->real[0], &sci, nullptr, &slot.wsiAcquireSem0);
-    dev->radv[0].vkCreateSemaphore(dev->real[0], &sci, nullptr, &slot.handoffSem0);
-    dev->radv[0].vkCreateSemaphore(dev->real[0], &sci, nullptr, &slot.copyDoneSem0);
+    r = dev->radv[0].vkCreateSemaphore(dev->real[0], &sci, nullptr, &slot.wsiAcquireSem0);
+    if (r != VK_SUCCESS) return r;
+    r = dev->radv[0].vkCreateSemaphore(dev->real[0], &sci, nullptr, &slot.handoffSem0);
+    if (r != VK_SUCCESS) return r;
+    r = dev->radv[0].vkCreateSemaphore(dev->real[0], &sci, nullptr, &slot.copyDoneSem0);
+    if (r != VK_SUCCESS) return r;
 
     VkExportSemaphoreCreateInfo esci{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
     esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
     VkSemaphoreCreateInfo sci1{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &esci};
-    dev->radv[1].vkCreateSemaphore(dev->real[1], &sci1, nullptr, &slot.handoffSem1);
+    r = dev->radv[1].vkCreateSemaphore(dev->real[1], &sci1, nullptr, &slot.handoffSem1);
+    if (r != VK_SUCCESS) return r;
 
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    dev->radv[0].vkCreateFence(dev->real[0], &fci, nullptr, &slot.copyDoneFence0);
+    r = dev->radv[0].vkCreateFence(dev->real[0], &fci, nullptr, &slot.copyDoneFence0);
+    if (r != VK_SUCCESS) return r;
 
     // 3. Pre-record GPU1 releaseCb1 & GPU0 copyCb0!
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
     cbai.commandPool = dev->internalPool[1];
-    dev->radv[1].vkAllocateCommandBuffers(dev->real[1], &cbai, &slot.releaseCb1);
+    r = dev->radv[1].vkAllocateCommandBuffers(dev->real[1], &cbai, &slot.releaseCb1);
+    if (r != VK_SUCCESS) return r;
     cbai.commandPool = dev->internalPool[0];
-    dev->radv[0].vkAllocateCommandBuffers(dev->real[0], &cbai, &slot.copyCb0);
+    r = dev->radv[0].vkAllocateCommandBuffers(dev->real[0], &cbai, &slot.copyCb0);
+    if (r != VK_SUCCESS) return r;
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    dev->radv[1].vkBeginCommandBuffer(slot.releaseCb1, &bi);
+    r = dev->radv[1].vkBeginCommandBuffer(slot.releaseCb1, &bi);
+    if (r != VK_SUCCESS) return r;
     if (slot.directUserptrImage) {
         // v2.0 Direct-to-Userptr: ZERO PIXEL COPY! Only a 0.07ms CB/L2 cache flush to RAM!
         VkImageMemoryBarrier flush1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -474,11 +487,11 @@ static bool create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwapcha
                                           VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                           0, 0, nullptr, 1, &bb1, 1, &b1);
     }
-    dev->radv[1].vkEndCommandBuffer(slot.releaseCb1);
+    r = dev->radv[1].vkEndCommandBuffer(slot.releaseCb1);
+    if (r != VK_SUCCESS) return r;
 
     slot.frameSplitY = sc->sfrSplitY;
-    record_slot_copy_cb0(dev, sc, slot, idx, sc->sfrSplitY);
-    return true;
+    return record_slot_copy_cb0(dev, sc, slot, idx, sc->sfrSplitY);
 }
 
 static void update_sfr_dynamic_balance(CfDevice* dev, CfSwapchain* sc, uint32_t slotIdx) {
@@ -525,128 +538,10 @@ static void update_sfr_dynamic_balance(CfDevice* dev, CfSwapchain* sc, uint32_t 
     }
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSwapchainKHR(
-    VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
-    const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain) {
-    auto* dev = reinterpret_cast<CfDevice*>(device);
-    const auto& cfg = cf_get_config();
-
-    VkSwapchainCreateInfoKHR ci = *pCreateInfo;
-    ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (cfg.dump_frame >= 0) ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (cfg.force_present_mode >= 0) {
-        ci.presentMode = (VkPresentModeKHR)cfg.force_present_mode;
-    }
-    if (ci.oldSwapchain != VK_NULL_HANDLE) {
-        auto* oldSc = reinterpret_cast<CfSwapchain*>(ci.oldSwapchain);
-        if (oldSc->hasPendingOddPresent && oldSc->pendingOddQueue) {
-            std::lock_guard<std::mutex> ql(oldSc->pendingOddQueue->submitMutex);
-            cf_flush_pending_present(dev, oldSc->pendingOddQueue);
-        }
-        ci.oldSwapchain = oldSc->real[0];
-    }
-
-    VkSwapchainKHR realSc = VK_NULL_HANDLE;
-    VkResult r = dev->radv[0].vkCreateSwapchainKHR(dev->real[0], &ci, pAllocator, &realSc);
-    if (r != VK_SUCCESS && cfg.force_present_mode >= 0) {
-        ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-        r = dev->radv[0].vkCreateSwapchainKHR(dev->real[0], &ci, pAllocator, &realSc);
-        if (r != VK_SUCCESS) {
-            ci.presentMode = pCreateInfo->presentMode;
-            r = dev->radv[0].vkCreateSwapchainKHR(dev->real[0], &ci, pAllocator, &realSc);
-        }
-    }
-    if (r != VK_SUCCESS) return r;
-
-    auto* sc = new CfSwapchain();
-    sc->real[0] = realSc;
-    sc->dev = dev;
-    sc->surface = pCreateInfo->surface;
-    sc->format = pCreateInfo->imageFormat;
-    sc->extent = pCreateInfo->imageExtent;
-    sc->usage = pCreateInfo->imageUsage;
-    sc->sfrSplitY = std::max(1u, std::min(sc->extent.height - 1, (uint32_t)(sc->extent.height * cfg.sfr_split)));
-    if (sc->extent.height >= 64) {
-        sc->sfrSplitY = std::max(16u, std::min(sc->extent.height - 16, (sc->sfrSplitY + 8) & ~15u));
-    }
-
-    uint32_t imgCount = 0;
-    dev->radv[0].vkGetSwapchainImagesKHR(dev->real[0], realSc, &imgCount, nullptr);
-    std::vector<VkImage> realImgs(imgCount);
-    dev->radv[0].vkGetSwapchainImagesKHR(dev->real[0], realSc, &imgCount, realImgs.data());
-
-    // Create timestamp query pools for dynamic SFR auto-balancing (4 queries per swapchain slot)
-    if (dev->mode == CfMode::SFR && cfg.sfr_dynamic && dev->hasPeer) {
-        sc->sfrQueryWritten.assign(imgCount, false);
-        for (int g = 0; g < 2; ++g) {
-            sc->timestampPeriodNs[g] = dev->physDev->props[g].limits.timestampPeriod;
-            if (sc->timestampPeriodNs[g] <= 0.0f) sc->timestampPeriodNs[g] = 1.0f;
-            VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qpci.queryCount = imgCount * 4;
-            dev->radv[g].vkCreateQueryPool(dev->real[g], &qpci, nullptr, &sc->sfrQueryPool[g]);
-        }
-    }
-
-    sc->slots.resize(imgCount);
-    bool allPeerOk = dev->hasPeer;
-    bool allDirect = true;
-    for (uint32_t i = 0; i < imgCount; ++i) {
-        auto& slot = sc->slots[i];
-        slot.realSwapImage0 = realImgs[i];
-        if (allPeerOk) {
-            if (!create_peer_slot_resources(dev, sc, slot, i, pCreateInfo)) {
-                CF_INFO("WARNING: Failed to create userptr peer swapchain slot %u, falling back to GPU0", i);
-                allPeerOk = false;
-                allDirect = false;
-            } else if (!slot.directUserptrImage) {
-                allDirect = false;
-            }
-        }
-        auto* cfImg = new CfImage();
-        cfImg->dev = dev;
-        cfImg->real[0] = slot.realSwapImage0;
-        cfImg->real[1] = allPeerOk ? slot.peerSwapImage1 : VK_NULL_HANDLE;
-        cfImg->format = sc->format;
-        cfImg->extent = {sc->extent.width, sc->extent.height, 1};
-        cfImg->usage = sc->usage;
-        cfImg->isSwapchain = true;
-        cfImg->swapchain = sc;
-        cfImg->swapchainIndex = (int)i;
-        slot.cfImage = cfImg;
-    }
-    sc->peerReady = allPeerOk && (dev->mode != CfMode::SINGLE);
-    sc->directPeerActive = sc->peerReady && allDirect;
-    VkSemaphoreCreateInfo spSci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    dev->radv[0].vkCreateSemaphore(dev->real[0], &spSci, nullptr, &sc->spareAcquireSem0);
-    dev->activeSwapchain = sc;
-
-    CF_INFO("Created Dual-GPU Swapchain %ux%u (%u images, fmt=%d, pm=%d[req=%d], mode=%s, xfer=%s)",
-            sc->extent.width, sc->extent.height, imgCount, (int)sc->format,
-            (int)ci.presentMode, (int)pCreateInfo->presentMode,
-            cf_mode_name(dev->mode),
-            !sc->peerReady ? "OFF" :
-            (sc->directPeerActive ? (cfg.swapchain_thp ? "Direct-OPTIMAL-THP (Zero-Copy-Out!)" : "Direct-OPTIMAL-Userptr (Zero-Copy-Out!)")
-                                  : (cfg.afr_overlap_copy && dev->mode == CfMode::AFR
-                                     ? "VRAM-Render + Pipelined-Overlap-DMA"
-                                     : "VRAM-Render + Userptr-DMA")));
-
-    *pSwapchain = reinterpret_cast<VkSwapchainKHR>(sc);
-    return VK_SUCCESS;
-}
-
-VKAPI_ATTR void VKAPI_CALL cf_vkDestroySwapchainKHR(
-    VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator) {
-    if (!swapchain) return;
-    auto* dev = reinterpret_cast<CfDevice*>(device);
-    auto* sc = reinterpret_cast<CfSwapchain*>(swapchain);
-
-    if (sc->hasPendingOddPresent && sc->pendingOddQueue) {
-        std::lock_guard<std::mutex> ql(sc->pendingOddQueue->submitMutex);
-        cf_flush_pending_present(dev, sc->pendingOddQueue);
-    }
-    cf_drain_all_queues_and_deferred(dev);
-
+// Also used for an unpublished, partially initialized swapchain. No queue
+// ever references it until every peer image and synchronization object exists.
+static void destroy_swapchain_resources(CfDevice* dev, CfSwapchain* sc,
+                                        const VkAllocationCallbacks* pAllocator) {
     for (auto& slot : sc->slots) {
         if (slot.copyCb0) dev->radv[0].vkFreeCommandBuffers(dev->real[0], dev->internalPool[0], 1, &slot.copyCb0);
         if (slot.releaseCb1) dev->radv[1].vkFreeCommandBuffers(dev->real[1], dev->internalPool[1], 1, &slot.releaseCb1);
@@ -678,8 +573,139 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroySwapchainKHR(
     }
     if (sc->spareAcquireSem0) dev->radv[0].vkDestroySemaphore(dev->real[0], sc->spareAcquireSem0, nullptr);
     if (sc->real[0]) dev->radv[0].vkDestroySwapchainKHR(dev->real[0], sc->real[0], pAllocator);
-    if (dev->activeSwapchain == sc) dev->activeSwapchain = nullptr;
     delete sc;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSwapchainKHR(
+    VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    const auto& cfg = cf_get_config();
+
+    if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+    VkSwapchainCreateInfoKHR ci = *pCreateInfo;
+    ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (cfg.dump_frame >= 0) ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (cfg.force_present_mode >= 0) {
+        ci.presentMode = (VkPresentModeKHR)cfg.force_present_mode;
+    }
+    if (ci.oldSwapchain != VK_NULL_HANDLE) {
+        auto* oldSc = reinterpret_cast<CfSwapchain*>(ci.oldSwapchain);
+        if (auto* q = oldSc->pendingOddQueue.load()) {
+            std::lock_guard<std::mutex> lock(q->submitMutex);
+            if (q->pendingPresent == oldSc && cf_flush_pending_present(dev, q) == VK_ERROR_DEVICE_LOST)
+                return VK_ERROR_DEVICE_LOST;
+        }
+        ci.oldSwapchain = oldSc->real[0];
+    }
+
+    VkSwapchainKHR realSc = VK_NULL_HANDLE;
+    VkResult r = dev->radv[0].vkCreateSwapchainKHR(dev->real[0], &ci, pAllocator, &realSc);
+    if (r != VK_SUCCESS && cfg.force_present_mode >= 0) {
+        ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        r = dev->radv[0].vkCreateSwapchainKHR(dev->real[0], &ci, pAllocator, &realSc);
+        if (r != VK_SUCCESS) {
+            ci.presentMode = pCreateInfo->presentMode;
+            r = dev->radv[0].vkCreateSwapchainKHR(dev->real[0], &ci, pAllocator, &realSc);
+        }
+    }
+    if (r != VK_SUCCESS) return r;
+
+    auto* sc = new CfSwapchain();
+    auto fail = [&](VkResult error) {
+        destroy_swapchain_resources(dev, sc, pAllocator);
+        return error;
+    };
+    sc->real[0] = realSc;
+    sc->dev = dev;
+    sc->surface = pCreateInfo->surface;
+    sc->format = pCreateInfo->imageFormat;
+    sc->extent = pCreateInfo->imageExtent;
+    sc->usage = pCreateInfo->imageUsage;
+    sc->sfrSplitY = std::max(1u, std::min(sc->extent.height - 1, (uint32_t)(sc->extent.height * cfg.sfr_split)));
+    if (sc->extent.height >= 64) {
+        sc->sfrSplitY = std::max(16u, std::min(sc->extent.height - 16, (sc->sfrSplitY + 8) & ~15u));
+    }
+
+    uint32_t imgCount = 0;
+    r = dev->radv[0].vkGetSwapchainImagesKHR(dev->real[0], realSc, &imgCount, nullptr);
+    if (r != VK_SUCCESS) return fail(r);
+    if (!imgCount) return fail(VK_ERROR_INITIALIZATION_FAILED);
+    std::vector<VkImage> realImgs(imgCount);
+    r = dev->radv[0].vkGetSwapchainImagesKHR(dev->real[0], realSc, &imgCount, realImgs.data());
+    if (r != VK_SUCCESS) return fail(r == VK_INCOMPLETE ? VK_ERROR_INITIALIZATION_FAILED : r);
+
+    // Create timestamp query pools for dynamic SFR auto-balancing (4 queries per swapchain slot)
+    if (dev->mode == CfMode::SFR && cfg.sfr_dynamic && dev->hasPeer) {
+        sc->sfrQueryWritten.assign(imgCount, false);
+        for (int g = 0; g < 2; ++g) {
+            sc->timestampPeriodNs[g] = dev->physDev->props[g].limits.timestampPeriod;
+            if (sc->timestampPeriodNs[g] <= 0.0f) sc->timestampPeriodNs[g] = 1.0f;
+            VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qpci.queryCount = imgCount * 4;
+            r = dev->radv[g].vkCreateQueryPool(dev->real[g], &qpci, nullptr, &sc->sfrQueryPool[g]);
+            if (r != VK_SUCCESS) return fail(r);
+        }
+    }
+
+    sc->slots.resize(imgCount);
+    const bool allPeerOk = dev->hasPeer;
+    bool allDirect = true;
+    for (uint32_t i = 0; i < imgCount; ++i) {
+        auto& slot = sc->slots[i];
+        slot.realSwapImage0 = realImgs[i];
+        if (allPeerOk) {
+            r = create_peer_slot_resources(dev, sc, slot, i, pCreateInfo);
+            if (r != VK_SUCCESS) {
+                CF_INFO("Failed to create peer swapchain slot %u (VkResult %d)", i, (int)r);
+                return fail(r);
+            }
+            if (!slot.directUserptrImage) allDirect = false;
+        }
+        auto* cfImg = new CfImage();
+        cfImg->dev = dev;
+        cfImg->real[0] = slot.realSwapImage0;
+        cfImg->real[1] = allPeerOk ? slot.peerSwapImage1 : VK_NULL_HANDLE;
+        cfImg->format = sc->format;
+        cfImg->extent = {sc->extent.width, sc->extent.height, 1};
+        cfImg->usage = sc->usage;
+        cfImg->isSwapchain = true;
+        cfImg->swapchain = sc;
+        cfImg->swapchainIndex = (int)i;
+        slot.cfImage = cfImg;
+    }
+    sc->peerReady = allPeerOk && (dev->mode != CfMode::SINGLE);
+    sc->directPeerActive = sc->peerReady && allDirect;
+    VkSemaphoreCreateInfo spSci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    r = dev->radv[0].vkCreateSemaphore(dev->real[0], &spSci, nullptr, &sc->spareAcquireSem0);
+    if (r != VK_SUCCESS) return fail(r);
+    dev->swapchainCount.fetch_add(1);
+
+    CF_INFO("Created Dual-GPU Swapchain %ux%u (%u images, fmt=%d, pm=%d[req=%d], mode=%s, xfer=%s)",
+            sc->extent.width, sc->extent.height, imgCount, (int)sc->format,
+            (int)ci.presentMode, (int)pCreateInfo->presentMode,
+            cf_mode_name(dev->mode),
+            !sc->peerReady ? "OFF" :
+            (sc->directPeerActive ? (cfg.swapchain_thp ? "Direct-OPTIMAL-THP (Zero-Copy-Out!)" : "Direct-OPTIMAL-Userptr (Zero-Copy-Out!)")
+                                  : (cfg.afr_overlap_copy && dev->mode == CfMode::AFR
+                                     ? "VRAM-Render + Pipelined-Overlap-DMA"
+                                     : "VRAM-Render + Userptr-DMA")));
+
+    *pSwapchain = reinterpret_cast<VkSwapchainKHR>(sc);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkDestroySwapchainKHR(
+    VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator) {
+    if (!swapchain) return;
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* sc = reinterpret_cast<CfSwapchain*>(swapchain);
+
+    cf_drain_all_queues_and_deferred(dev);
+
+    dev->swapchainCount.fetch_sub(1);
+    destroy_swapchain_resources(dev, sc, pAllocator);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetSwapchainImagesKHR(
@@ -707,16 +733,24 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
     auto* cfSem = reinterpret_cast<CfSemaphore*>(semaphore);
     auto* cfFence = reinterpret_cast<CfFence*>(fence);
 
-    // Deadlock-free WSI acquire helper: if a pipelined odd frame is pending on sc, try a 0-ns
+    if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+
+    VkResult pending = sc->pendingResult.load();
+    if (pending < 0) return pending;
+
+    // WSI acquire helper: if a pipelined odd frame is pending on sc, try a 0-ns
     // non-blocking acquire first; ONLY if WSI has zero free images left (VK_NOT_READY/VK_TIMEOUT),
     // flush the pending odd present to release an image back from WSI and retry with full timeout!
     auto acquire_wsi_with_pending_guard = [&](VkSemaphore sem0, VkFence fence0) -> VkResult {
-        if (sc->hasPendingOddPresent) {
+        if (auto* q = sc->pendingOddQueue.load()) {
             VkResult tr = dev->radv[0].vkAcquireNextImageKHR(dev->real[0], sc->real[0], 0, sem0, fence0, pImageIndex);
             if (tr != VK_NOT_READY && tr != VK_TIMEOUT) return tr;
-            if (sc->pendingOddQueue) {
-                std::lock_guard<std::mutex> ql(sc->pendingOddQueue->submitMutex);
-                cf_flush_pending_present(dev, sc->pendingOddQueue);
+            {
+                std::lock_guard<std::mutex> lock(q->submitMutex);
+                if (q->pendingPresent == sc) cf_flush_pending_present(dev, q);
+                if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+                VkResult r = sc->pendingResult.load();
+                if (r < 0) return r;
             }
             if (timeout == 0) return tr;
         }
@@ -747,8 +781,6 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
                 cfFence->lastQueue.store(nullptr, std::memory_order_release);
                 cfFence->signaledSerial[0].store(0, std::memory_order_release);
                 cfFence->signaledSerial[1].store(0, std::memory_order_release);
-                cfFence->dispatchedSeq[0].store(0, std::memory_order_release);
-                cfFence->dispatchedSeq[1].store(0, std::memory_order_release);
                 cfFence->ownerGpu.store(0, std::memory_order_release);
                 cfFence->virtualSignaled.store(false, std::memory_order_release);
             }
@@ -763,7 +795,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
             auto& slot = sc->slots[*pImageIndex];
             if (slot.copyInFlight) {
-                dev->radv[0].vkWaitForFences(dev->real[0], 1, &slot.copyDoneFence0, VK_TRUE, UINT64_MAX);
+                VkResult done = dev->radv[0].vkWaitForFences(dev->real[0], 1, &slot.copyDoneFence0, VK_TRUE, UINT64_MAX);
+                if (done != VK_SUCCESS) return cf_device_lost(dev, "wait copy fence", 0, done);
                 slot.copyInFlight = false;
                 update_sfr_dynamic_balance(dev, sc, *pImageIndex);
             }
@@ -775,8 +808,6 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
                 cfFence->lastQueue.store(nullptr, std::memory_order_release);
                 cfFence->signaledSerial[0].store(0, std::memory_order_release);
                 cfFence->signaledSerial[1].store(0, std::memory_order_release);
-                cfFence->dispatchedSeq[0].store(0, std::memory_order_release);
-                cfFence->dispatchedSeq[1].store(0, std::memory_order_release);
                 cfFence->ownerGpu.store(0, std::memory_order_release);
                 cfFence->virtualSignaled.store(false, std::memory_order_release);
             }
@@ -793,7 +824,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
     auto& slot = sc->slots[*pImageIndex];
     if (slot.copyInFlight) {
         // Ensures GPU0 finished reading slot's direct-userptr image before GPU1 overwrites it!
-        dev->radv[0].vkWaitForFences(dev->real[0], 1, &slot.copyDoneFence0, VK_TRUE, UINT64_MAX);
+        VkResult done = dev->radv[0].vkWaitForFences(dev->real[0], 1, &slot.copyDoneFence0, VK_TRUE, UINT64_MAX);
+        if (done != VK_SUCCESS) return cf_device_lost(dev, "wait copy fence", 0, done);
         slot.copyInFlight = false;
     }
     std::swap(slot.wsiAcquireSem0, sc->spareAcquireSem0);
@@ -809,8 +841,6 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
         cfFence->lastQueue.store(nullptr, std::memory_order_release);
         cfFence->signaledSerial[0].store(0, std::memory_order_release);
         cfFence->signaledSerial[1].store(0, std::memory_order_release);
-        cfFence->dispatchedSeq[0].store(0, std::memory_order_release);
-        cfFence->dispatchedSeq[1].store(0, std::memory_order_release);
         cfFence->ownerGpu.store(-2, std::memory_order_release);
         cfFence->virtualSignaled.store(true, std::memory_order_release);
     }
@@ -860,7 +890,6 @@ static void maybe_dump_presented_frame(CfDevice* dev, CfQueue* q, CfSwapchain* s
     uint64_t fidx = dev->telemetry.totalFrames.load(std::memory_order_relaxed);
     if ((int64_t)fidx != cfg.dump_frame) return;
 
-    cf_drain_async_worker(q, 0);
     dev->radv[0].vkQueueWaitIdle(q->real[0]);
     uint32_t W = sc->extent.width, H = sc->extent.height;
     size_t bytes = (size_t)W * H * 4;
@@ -918,52 +947,20 @@ static void maybe_dump_presented_frame(CfDevice* dev, CfQueue* q, CfSwapchain* s
     dev->radv[0].vkDestroyBuffer(dev->real[0], buf, nullptr);
 }
 
-static VkResult flush_swapchain_pending_locked(CfDevice* dev, CfQueue* q, CfSwapchain* sc) {
-    if (!sc || !sc->hasPendingOddPresent) return VK_SUCCESS;
-    uint32_t oddIdx = sc->pendingOddImgIdx;
-    bool handoffValid = sc->pendingOddHandoffValid;
-    uint64_t relSeq1 = sc->pendingOddReleaseSeq1;
-    CfQueue* submitQ = sc->pendingOddQueue ? sc->pendingOddQueue : q;
-    sc->hasPendingOddPresent = false;
-    sc->pendingOddHandoffValid = false;
-    sc->pendingOddReleaseSeq1 = 0;
-    sc->pendingOddQueue = nullptr;
-    if (!submitQ || oddIdx >= sc->slots.size()) return VK_SUCCESS;
-
+VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* q) {
+    auto* sc = q->pendingPresent;
+    if (!sc) return VK_SUCCESS;
+    q->pendingPresent = nullptr;
+    sc->pendingOddQueue.store(nullptr);
+    if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+    const uint32_t oddIdx = sc->pendingOddImgIdx;
     auto& oddSlot = sc->slots[oddIdx];
-    if (relSeq1 > 0) {
-        // Wait for GPU1 async worker to finish dispatching releaseCb1 (finished ~4ms ago -> 1ns!)
-        cf_wait_async_dispatched(submitQ, 1, relSeq1);
-        VkSemaphoreGetFdInfoKHR sgf{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
-        sgf.semaphore = oddSlot.handoffSem1;
-        sgf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-        int sfd = -1;
-        if (dev->radv[1].vkGetSemaphoreFdKHR(dev->real[1], &sgf, &sfd) == VK_SUCCESS) {
-            VkImportSemaphoreFdInfoKHR isf{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
-            isf.semaphore = oddSlot.handoffSem0;
-            isf.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
-            isf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-            isf.fd = sfd;
-            if (dev->radv[0].vkImportSemaphoreFdKHR(dev->real[0], &isf) == VK_SUCCESS) {
-                handoffValid = true;
-            } else if (sfd >= 0) {
-                close(sfd);
-            }
-        }
-    }
-
     VkSemaphore waits0[2];
     VkPipelineStageFlags stages0[2];
     uint32_t w0Cnt = 0;
 
-    if (handoffValid) {
-        waits0[w0Cnt] = oddSlot.handoffSem0;
-        stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        w0Cnt++;
-    } else {
-        cf_drain_async_worker(submitQ, 1);
-        dev->radv[1].vkQueueWaitIdle(submitQ->real[1]);
-    }
+    waits0[w0Cnt] = oddSlot.handoffSem0;
+    stages0[w0Cnt++] = VK_PIPELINE_STAGE_TRANSFER_BIT;
     if (oddSlot.wsiAcquirePending && oddSlot.wsiAcquireSem0) {
         waits0[w0Cnt] = oddSlot.wsiAcquireSem0;
         stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -971,7 +968,8 @@ static VkResult flush_swapchain_pending_locked(CfDevice* dev, CfQueue* q, CfSwap
         oddSlot.wsiAcquirePending = false;
     }
 
-    dev->radv[0].vkResetFences(dev->real[0], 1, &oddSlot.copyDoneFence0);
+    VkResult reset = dev->radv[0].vkResetFences(dev->real[0], 1, &oddSlot.copyDoneFence0);
+    if (reset != VK_SUCCESS) return cf_device_lost(dev, "reset copy fence", 0, reset);
     VkSubmitInfo si0{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si0.waitSemaphoreCount = w0Cnt;
     si0.pWaitSemaphores = w0Cnt ? waits0 : nullptr;
@@ -980,11 +978,11 @@ static VkResult flush_swapchain_pending_locked(CfDevice* dev, CfQueue* q, CfSwap
     si0.pCommandBuffers = &oddSlot.copyCb0;
     si0.signalSemaphoreCount = 1;
     si0.pSignalSemaphores = &oddSlot.copyDoneSem0;
-    VkResult r0 = dev->radv[0].vkQueueSubmit(submitQ->real[0], 1, &si0, oddSlot.copyDoneFence0);
-    if (r0 != VK_SUCCESS) return r0;
+    VkResult r0 = dev->radv[0].vkQueueSubmit(q->real[0], 1, &si0, oddSlot.copyDoneFence0);
+    if (r0 != VK_SUCCESS) return cf_device_lost(dev, "submit frame copy", 0, r0);
     oddSlot.copyInFlight = true;
 
-    maybe_dump_presented_frame(dev, submitQ, sc, oddSlot);
+    maybe_dump_presented_frame(dev, q, sc, oddSlot);
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
@@ -992,13 +990,10 @@ static VkResult flush_swapchain_pending_locked(CfDevice* dev, CfQueue* q, CfSwap
     pi.swapchainCount = 1;
     pi.pSwapchains = &sc->real[0];
     pi.pImageIndices = &oddIdx;
-    return dev->radv[0].vkQueuePresentKHR(submitQ->real[0], &pi);
-}
-
-VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* qLocked) {
-    if (!dev || !dev->activeSwapchain || !dev->activeSwapchain->hasPendingOddPresent)
-        return VK_SUCCESS;
-    return flush_swapchain_pending_locked(dev, qLocked, dev->activeSwapchain);
+    VkResult result = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
+    if (result == VK_ERROR_DEVICE_LOST) return cf_device_lost(dev, "deferred present", 0, result);
+    if (result != VK_SUCCESS) sc->pendingResult.store(result);
+    return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
@@ -1006,17 +1001,21 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     auto* dev = q->dev;
     std::unique_lock<std::mutex> lock(q->submitMutex);
 
+    if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     if (pPresentInfo->swapchainCount == 0) return VK_SUCCESS;
 
     auto* sc = reinterpret_cast<CfSwapchain*>(pPresentInfo->pSwapchains[0]);
     uint32_t imgIdx = pPresentInfo->pImageIndices[0];
     auto& slot = sc->slots[imgIdx];
 
-    // Flush previous odd frame's 0.87ms GPU0 copy-in + present RIGHT HERE:
-    // Frame N+1 (even) has ALREADY submitted all its draw commands to q->real[0], so GPU0 rendered
-    // Frame N+1 in 100% overlap with GPU1's Frame N render + 4ms DMA copy-out, and Frame N still
-    // presents strictly BEFORE Frame N+1!
-    VkResult prevOddRes = flush_swapchain_pending_locked(dev, q, sc);
+    // A different swapchain can have a deferred present on this queue. Only
+    // report its surface status to the swapchain which actually produced it.
+    if (cf_flush_pending_present(dev, q) == VK_ERROR_DEVICE_LOST) return VK_ERROR_DEVICE_LOST;
+    VkResult prevOddRes = sc->pendingResult.exchange(VK_SUCCESS);
+    if (prevOddRes < 0) {
+        if (pPresentInfo->pResults) pPresentInfo->pResults[0] = prevOddRes;
+        return prevOddRes;
+    }
 
     dev->telemetry.totalFrames.fetch_add(1, std::memory_order_relaxed);
 
@@ -1032,21 +1031,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
                 waits0 = overflowArena.alloc<VkSemaphore>(pPresentInfo->waitSemaphoreCount);
             for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
                 auto* s = reinterpret_cast<CfSemaphore*>(pPresentInfo->pWaitSemaphores[i]);
-                if (s->pendingNoWait) { s->pendingNoWait = false; continue; }
-                if (s->ownerGpu == 1) {
-                    cf_drain_async_worker(q, 1);
-                    if (!cf_bridge_semaphore_to_gpu(dev, s, 0)) {
-                        dev->radv[1].vkQueueWaitIdle(q->real[1]);
-                        s->isWsiAcquire = false;
-                        s->ownerGpu = -2;
-                        continue;
-                    }
-                }
-                if (s->ownerGpu == 0 || s->ownerGpu == -1) {
-                    waits0[waitCnt0++] = s->real[0];
-                }
-                s->isWsiAcquire = false;
-                if (!s->isTimeline) s->ownerGpu = -2;
+                unsigned mask;
+                VkResult r = cf_route_binary_wait(q, s, 0, mask);
+                if (r != VK_SUCCESS) return r;
+                if (mask & 1u) waits0[waitCnt0++] = s->real[0];
             }
         }
         VkPresentInfoKHR pi = *pPresentInfo;
@@ -1079,6 +1067,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
             cf_seal_and_sweep_deferred(dev, q, false);
         }
         cf_report_telemetry_if_due(dev);
+        if (r == VK_ERROR_DEVICE_LOST) return cf_device_lost(dev, "present", 0, r);
+        if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
         return (r != VK_SUCCESS) ? r : prevOddRes;
     }
 
@@ -1101,28 +1091,17 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
 
     for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
         auto* s = reinterpret_cast<CfSemaphore*>(pPresentInfo->pWaitSemaphores[i]);
-        if (s->pendingNoWait) { s->pendingNoWait = false; continue; }
-        if (!isSfr && s->ownerGpu == 0) {
-            cf_drain_async_worker(q, 0);
-            if (s->isWsiAcquire || !cf_bridge_semaphore_to_gpu(dev, s, 1)) {
-                dev->radv[0].vkQueueWaitIdle(q->real[0]);
-                s->isWsiAcquire = false;
-                s->ownerGpu = -2;
-                continue;
-            }
-        }
-        if (s->ownerGpu == 1 || s->ownerGpu == -1) {
+        unsigned mask;
+        VkResult r = cf_route_binary_wait(q, s, isSfr ? -1 : 1, mask);
+        if (r != VK_SUCCESS) return r;
+        if (mask & 2u) {
             waits1[w1Cnt] = s->real[1];
-            stages1[w1Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-            w1Cnt++;
+            stages1[w1Cnt++] = VK_PIPELINE_STAGE_TRANSFER_BIT;
         }
-        if (isSfr && (s->ownerGpu == 0 || s->ownerGpu == -1)) {
+        if (mask & 1u) {
             waits0[w0Cnt] = s->real[0];
-            stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-            w0Cnt++;
+            stages0[w0Cnt++] = VK_PIPELINE_STAGE_TRANSFER_BIT;
         }
-        s->isWsiAcquire = false;
-        if (!s->isTimeline) s->ownerGpu = -2;
     }
 
     // Step 1 on GPU1: DMA copy-out (or cache flush) -> signal SYNC_FD!
@@ -1136,61 +1115,17 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     si1.pSignalSemaphores = &slot.handoffSem1;
 
     const auto& cfg = cf_get_config();
-    // Async + Pipelined AFR Odd-Frame Overlap Fast Path:
-    // Enqueue releaseCb1 onto GPU1's async submit worker and return IMMEDIATELY in ~2us
-    // (ZERO DRM_IOCTL_AMDGPU_CS wait and ZERO vkGetSemaphoreFdKHR wait on the app render thread!).
-    // SYNC_FD export + GPU0 copyCb0 + WSI present runs at Frame N+1's present after GPU1 worker finished!
-    if (q->asyncEnabled && !isSfr && !sc->directPeerActive && cfg.afr_overlap_copy && !cfg.afr_pace &&
-        cfg.dump_frame < 0 && pPresentInfo->pResults == nullptr && sc->slots.size() >= 4) {
-        uint64_t relSeq1 = cf_enqueue_async_submit(q, 1, 1, &si1, VK_NULL_HANDLE);
-        sc->hasPendingOddPresent = true;
-        sc->pendingOddImgIdx = imgIdx;
-        sc->pendingOddHandoffValid = false;
-        sc->pendingOddReleaseSeq1 = relSeq1;
-        sc->pendingOddQueue = q;
-        if (sc->peerReady && dev->mode == CfMode::AFR) {
-            uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;
-            dev->currentAfrGpu.store((int)(fnum & 1ULL), std::memory_order_relaxed);
-        }
-        if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
-            cf_seal_and_sweep_deferred(dev, q, false);
-        }
-        dev->lastPresentTime = std::chrono::steady_clock::now();
-        dev->hasLastPresent = true;
-        cf_report_telemetry_if_due(dev);
-        return prevOddRes;
-    }
-
-    cf_drain_async_worker(q, 0);
-    cf_drain_async_worker(q, 1);
+    // Submit the release before returning. The copy and WSI present can still
+    // overlap the next frame, but a failed release must reach the application.
     VkResult r1 = dev->radv[1].vkQueueSubmit(q->real[1], 1, &si1, VK_NULL_HANDLE);
-    if (r1 != VK_SUCCESS) return r1;
-
-    // Step 2: Export SYNC_FD from GPU1 -> import onto GPU0 (zero CPU stall!)
-    bool handoffImportedOk = false;
-    VkSemaphoreGetFdInfoKHR sgf{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
-    sgf.semaphore = slot.handoffSem1;
-    sgf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-    int sfd = -1;
-    if (dev->radv[1].vkGetSemaphoreFdKHR(dev->real[1], &sgf, &sfd) == VK_SUCCESS) {
-        VkImportSemaphoreFdInfoKHR isf{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
-        isf.semaphore = slot.handoffSem0;
-        isf.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
-        isf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-        isf.fd = sfd;
-        if (dev->radv[0].vkImportSemaphoreFdKHR(dev->real[0], &isf) == VK_SUCCESS) {
-            handoffImportedOk = true;
-        } else {
-            if (sfd >= 0) close(sfd);
-        }
-    }
+    if (r1 != VK_SUCCESS) return cf_device_lost(dev, "submit frame release", 1, r1);
+    VkResult handoff = cf_transfer_signal(dev, 1, slot.handoffSem1, slot.handoffSem0);
+    if (handoff != VK_SUCCESS) return handoff;
 
     if (!isSfr && !sc->directPeerActive && cfg.afr_overlap_copy && !cfg.afr_pace &&
         cfg.dump_frame < 0 && pPresentInfo->pResults == nullptr && sc->slots.size() >= 4) {
-        sc->hasPendingOddPresent = true;
+        q->pendingPresent = sc;
         sc->pendingOddImgIdx = imgIdx;
-        sc->pendingOddHandoffValid = handoffImportedOk;
-        sc->pendingOddReleaseSeq1 = 0;
         sc->pendingOddQueue = q;
         if (sc->peerReady && dev->mode == CfMode::AFR) {
             uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1202,16 +1137,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         dev->lastPresentTime = std::chrono::steady_clock::now();
         dev->hasLastPresent = true;
         cf_report_telemetry_if_due(dev);
-        return prevOddRes;
+        return dev->lost.load() ? VK_ERROR_DEVICE_LOST : prevOddRes;
     }
 
-    if (handoffImportedOk) {
-        waits0[w0Cnt] = slot.handoffSem0;
-        stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        w0Cnt++;
-    } else {
-        dev->radv[1].vkQueueWaitIdle(q->real[1]);
-    }
+    waits0[w0Cnt] = slot.handoffSem0;
+    stages0[w0Cnt++] = VK_PIPELINE_STAGE_TRANSFER_BIT;
 
     if (slot.wsiAcquirePending && slot.wsiAcquireSem0) {
         waits0[w0Cnt] = slot.wsiAcquireSem0;
@@ -1222,11 +1152,13 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
 
     // Re-record copyCb0 ONLY if dynamic SFR splitY changed since this slot was last recorded
     if (isSfr && slot.recordedCopySplitY != slot.frameSplitY) {
-        record_slot_copy_cb0(dev, sc, slot, imgIdx, slot.frameSplitY);
+        VkResult record = record_slot_copy_cb0(dev, sc, slot, imgIdx, slot.frameSplitY);
+        if (record != VK_SUCCESS) return cf_device_lost(dev, "record frame copy", 0, record);
     }
 
     // Step 3 on GPU0: 1-copy peerSwapImage0 -> realSwapImage0 (~1.0ms @ 1080p AFR, ~0.59ms @ 1080p SFR)!
-    dev->radv[0].vkResetFences(dev->real[0], 1, &slot.copyDoneFence0);
+    VkResult reset = dev->radv[0].vkResetFences(dev->real[0], 1, &slot.copyDoneFence0);
+    if (reset != VK_SUCCESS) return cf_device_lost(dev, "reset copy fence", 0, reset);
     VkSubmitInfo si0{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si0.waitSemaphoreCount = w0Cnt;
     si0.pWaitSemaphores = w0Cnt ? waits0 : nullptr;
@@ -1236,7 +1168,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     si0.signalSemaphoreCount = 1;
     si0.pSignalSemaphores = &slot.copyDoneSem0;
     VkResult r0 = dev->radv[0].vkQueueSubmit(q->real[0], 1, &si0, slot.copyDoneFence0);
-    if (r0 != VK_SUCCESS) return r0;
+    if (r0 != VK_SUCCESS) return cf_device_lost(dev, "submit frame copy", 0, r0);
     slot.copyInFlight = true;
 
     // Optional AFR Frame Pacer: release submitMutex while sleeping so worker submit threads aren't stalled!
@@ -1271,7 +1203,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     dev->lastPresentTime = std::chrono::steady_clock::now();
     dev->hasLastPresent = true;
     cf_report_telemetry_if_due(dev);
-    return rp;
+    if (rp == VK_ERROR_DEVICE_LOST) return cf_device_lost(dev, "present", 0, rp);
+    if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+    return (rp != VK_SUCCESS) ? rp : prevOddRes;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetDeviceGroupPresentCapabilitiesKHR(

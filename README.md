@@ -6,11 +6,12 @@ It performs **real hardware dual-GPU rendering** — **Alternate Frame Rendering
 
 ---
 
-## v2.0 Architecture Highlights
+## v2.1 Architecture Highlights
 
-- **Zero-Copy-Out Direct-to-Userptr `OPTIMAL` Peer Swapchain**: Eliminates the entire `GPU1 → RAM` copy pass (`4.32 ms` @ 1080p / `7.82 ms` @ 1440p — previously bottlenecked by GCN 1.0's `1.93 GB/s` PCIe host-write ceiling!). GPU1 renders directly into an `OPTIMAL`-tiled `VkImage` backed by **2 MB Transparent Hugepages** (`VK_EXT_external_memory_host`, zero `dma_resv` coupling) with `< 0.1 ms` overhead even at **10× alpha-blended overdraw**. GPU0 binds an identical `OPTIMAL` `VkImage` onto the exact same physical RAM and executes ONE `8.5 GB/s` `vkCmdCopyImage` (**`1.0 ms` @ 1080p AFR**, **`0.59 ms` @ 1080p SFR**, **`1.75 ms` @ 1440p AFR** — **5.1×–5.5× lower transfer cost** than v1.0!).
-- **Single-GPU AFR Command Recording + Lazy `uploadCb` + Zero-Alloc Hot Paths**: On `ONE_TIME_SUBMIT` primary command buffers in AFR, locks command recording to the active target GPU at render-pass/dispatch entry, removes unused 4 KB stack arenas on POD `vkCmd*`, eliminates per-submit/per-present heap allocations, and defers companion `uploadCb` recording until an actual mid-frame upload occurs — cutting driver CPU recording time by **45%** (within `0.04 ms` of native single-GPU across 4,000 draw calls/frame!).
-- **Hardware Fence-Tracked Non-Stalling Deferred Destruction**: Replaces synchronous `vkDeviceWaitIdle` in `cf_vkFreeMemory` with dual-GPU hardware fence retirement and a 192 MB VRAM pressure cap. Eliminates asset-streaming frame-time stalls (**2.18× faster** under 1.2 GB VRAM/RAM churn) while guaranteeing zero GPU VM faults during Unity/engine map unloads.
+- **Pipelined AFR Pure-VRAM Peer Swapchain (Tahiti Hardware-Hardened Default)**: On GCN 1.0 Tahiti + Xeon E5 PCIe, peer GPU1 renders odd frames at full 240 GB/s in local GDDR5 VRAM (`D500_CF_DIRECT_PEER=0`, avoiding Tahiti CB/CMASK snooped-PCIe bus deadlocks) and pipelines its DMA copy-out concurrently behind GPU0's offscreen 3D passes (`D500_CF_OVERLAP_COPY=1`), with opt-in Direct-to-Userptr `OPTIMAL` available for non-Tahiti dual-RADV setups.
+- **Single-GPU AFR Command Recording + Companion `uploadCb` + Mipmap/Secondary Replay**: On `ONE_TIME_SUBMIT` primary command buffers in AFR, locks swapchain command recording to the active target GPU, mirrors mid-frame buffer/texture uploads plus `vkCmdBlitImage` mipmap chains and barriers onto `uploadCb[peer]`, and replays `RENDER_PASS_CONTINUE_BIT` secondary-CB queries/events cleanly outside render passes.
+- **Zero-Churn 224 MiB Pinned `USERPTR` Slab Pool & Fence-Tracked Deferred Destruction**: Caches both `MADV_DONTFORK` VMAs and dual-GPU `VkDeviceMemory` handles (`256 KiB` size classes above `2 MiB` with FIFO eviction of stale startup buckets), eliminating both `munmap()` `mmu_notifier` storms and `DRM_AMDGPU_GEM_USERPTR` / `gmc_v6_0` GPUVM page-table churn during 130k+ asset map transitions.
+- **Exact Dual-GPU Synchronization & Joined Parallel Submission**: Dedicated per-queue peer submit helper executes paired RADV submissions across two CPU cores while always joining before returning; `SYNC_FD` bridge pools consume and relay cross-GPU binary/timeline semaphores without re-waiting on exported payloads, `waitAny` requires full virtual-fence completion, and `vkGetEventStatus` requires both GPUs.
 - **Dynamic SFR Hardware Timestamp Load Balancing**: Automatically measures per-frame GPU0 (render + copy) vs GPU1 (render) hardware timestamps and smoothly shifts the 16-pixel-aligned horizontal split line to equalize both GPUs with zero added AFR input lag.
 - **Parallel Dual-GPU Pipeline Compilation**: Persistent peer worker thread compiles GPU0 and GPU1 graphics/compute pipelines concurrently across two CPU cores (2× faster PSO compilation).
 - **Per-Query GPU Ownership (`CfQueryPool`)**: Tracks which GPU wrote each timestamp/occlusion query in AFR so `vkGetQueryPoolResults` reads from the true writer GPU (fixing odd-frame GPU timestamps & preventing waits on unrecorded GPU0 queries).
@@ -79,7 +80,28 @@ cd d500-crossfire
 cmake -S . -B build
 cmake --build build -j$(nproc)
 ```
-This builds `build/libvulkan_d500_crossfire.so` (`-O3`), generates `d500_crossfire_icd.json`, and builds `build/cf-bench`.
+This builds `build/libvulkan_d500_crossfire.so` and generates `d500_crossfire_icd.json`. With the optional benchmark dependencies it also builds `build/cf-bench`.
+
+### Verify queue synchronization
+
+The CPU tests use the ICD entry points and a pair of simulated queues. They check signal consumption, fence completion, resource reuse, deferred presentation, and injected failures. They run without a display or Vulkan device.
+
+```bash
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build --target cf-sync-test
+ctest --test-dir build --output-on-failure
+```
+
+For hardware testing, `cf-queue-sync` needs a Vulkan 1.3 loader and runs without a window. It checks GPU readback and mixed timeline and binary waits. The optional `cf-unity-stress` target needs the benchmark dependencies and an X11 or Xwayland display. It opens a window and exercises asset unloading, secondary command buffers, query results, and swapchain replacement. Save open work before testing a driver that has caused a system reset.
+
+```bash
+cmake --build build --target cf-queue-sync
+D500_CF_MODE=afr ./scripts/d500-cf-run ./build/cf-queue-sync
+cmake --build build --target cf-unity-stress
+D500_CF_MODE=afr D500_CF_STATS=1 ./scripts/d500-cf-run ./build/cf-unity-stress
+```
+
+Look for `Checked dual-GPU queue submission enabled` in stderr or Unity's `Player.log` to confirm the running build. A `Device lost during` message identifies the failed operation, physical GPU, and underlying Vulkan result. An abrupt system restart can prevent the final message from reaching disk.
 
 ---
 
@@ -135,9 +157,9 @@ export D500_CF_STATS=0
 | Variable | Default | Description |
 |---|---|---|
 | `D500_CF_MODE` | `afr` | `afr` (Alternate Frame Rendering — highest FPS), `sfr` (Split Frame Rendering), or `single` (GPU0 baseline) |
-| `D500_CF_DIRECT_PEER` | `0` | `0` renders peer frames in local GDDR5 VRAM (rock-solid on Tahiti + Xeon PCIe); `1` opt-in Direct-to-Userptr `OPTIMAL` |
-| `D500_CF_OVERLAP_COPY` | `1` | `1` pipelines AFR odd-frame GPU0 copy-in behind Frame $N+1$ rendering (eliminates 4 ms `handoffSem0` GPU0 stall!) |
-| `D500_CF_ASYNC_SUBMIT` | `1` | `1` offloads `DRM_IOCTL_AMDGPU_CS` & WSI `Present` syscalls onto dedicated per-GPU worker threads |
+| `D500_CF_DIRECT_PEER` | `0` | `0` renders peer frames in local VRAM. Direct host-backed rendering is disabled by default on Tahiti. |
+| `D500_CF_OVERLAP_COPY` | `1` | `1` lets the odd frame copy overlap work before the next display-GPU swapchain pass. |
+| `D500_CF_ASYNC_SUBMIT` | `1` | `1` allows parallel RADV queue submissions when the peer worker is available. `0` uses sequential calls. Both modes check submission results before returning. |
 | `D500_CF_THP` | `0` | `0` uses 4KB-page `MADV_DONTFORK` userptr VMAs (prevents `khugepaged` PTE collapse on GCN 1.0); `1` enables 2MB THP |
 | `D500_CF_SINGLE_RECORD` | `1` | `1` enables single-GPU AFR command recording on `ONE_TIME_SUBMIT` primary CBs; `0` forces dual recording |
 | `D500_CF_SFR_DYNAMIC` | `1` | `1` auto-balances SFR horizontal split using GPU0/GPU1 hardware timestamps; `0` uses static `D500_CF_SPLIT` |
@@ -184,9 +206,10 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 │   ├── memory.cpp            # 2MB-THP USERPTR host memory & fence-tracked deferred destruction
 │   ├── resources.cpp         # Mirrored resources, parallel PSO compile, CfQueryPool ownership
 │   ├── cmdbuf.cpp            # Single-GPU AFR recorder, lazy uploadCb & dynamic SFR timestamps
-│   ├── sync.cpp              # Zero-alloc AFR/SFR router, fence/sem ownership, SYNC_FD bridging
+│   ├── sync.cpp              # AFR/SFR routing, fences and semaphore handoff
 │   ├── swapchain.cpp         # Direct-OPTIMAL-THP zero-copy-out swapchain & dynamic SFR balancer
 │   └── icd.map               # ELF symbol visibility map
+├── tests/                    # GPU-independent queue regression tests
 ├── bench/                    # Fullscreen 3D raymarcher scaling benchmark (cf-bench)
 └── probes/                   # Standalone hardware/kernel interop, PCIe BW, CPU & stress probes
 ```

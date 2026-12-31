@@ -146,6 +146,11 @@ RadvLibrary& cf_get_radv_lib() {
         // Ensure GPUVM page-table map updates complete synchronously on both Tahiti GPUs before
         // cross-GPU userptr / SYNC_FD submissions execute.
         setenv("radv_wait_for_vm_map_updates", "true", 0);
+        // Prevent Mesa 26.x WSI from issuing out-of-order queue semaphore submits across pipelined AFR presents.
+        setenv("vk_wsi_disable_unordered_submits", "true", 0);
+        // Ensure full GFX6 CP/cache flush before query copies and timestamp writes on Tahiti.
+        setenv("radv_flush_before_query_copy", "true", 0);
+        setenv("radv_flush_before_timestamp_write", "true", 0);
 
         const char* paths[] = {
             std::getenv("D500_CF_RADV_PATH"),
