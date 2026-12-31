@@ -412,14 +412,22 @@ static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwa
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     r = dev->radv[0].vkCreateSemaphore(dev->real[0], &sci, nullptr, &slot.wsiAcquireSem0);
     if (r != VK_SUCCESS) return r;
-    r = dev->radv[0].vkCreateSemaphore(dev->real[0], &sci, nullptr, &slot.handoffSem0);
+
+    // handoffSem0 is the IMPORT TARGET of cf_transfer_signal(q, 1, handoffSem1,
+    // handoffSem0), so it must be created with the SYNC_FD handle type as well.
+    // Importing into a semaphore that lacks it fails with
+    // VK_ERROR_INVALID_EXTERNAL_HANDLE (-1000072003), which is already observed
+    // in this project's own logs and used to latch DEVICE_LOST immediately after
+    // load-in, freezing the frame with no kernel-side trace.
+    VkExportSemaphoreCreateInfo esci{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+    esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    VkSemaphoreCreateInfo sci1{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &esci};
+    r = dev->radv[0].vkCreateSemaphore(dev->real[0], &sci1, nullptr, &slot.handoffSem0);
     if (r != VK_SUCCESS) return r;
     r = dev->radv[0].vkCreateSemaphore(dev->real[0], &sci, nullptr, &slot.copyDoneSem0);
     if (r != VK_SUCCESS) return r;
 
-    VkExportSemaphoreCreateInfo esci{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
-    esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-    VkSemaphoreCreateInfo sci1{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &esci};
+    // handoffSem1 is the export source on GPU1.
     r = dev->radv[1].vkCreateSemaphore(dev->real[1], &sci1, nullptr, &slot.handoffSem1);
     if (r != VK_SUCCESS) return r;
 
@@ -1119,7 +1127,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     // overlap the next frame, but a failed release must reach the application.
     VkResult r1 = dev->radv[1].vkQueueSubmit(q->real[1], 1, &si1, VK_NULL_HANDLE);
     if (r1 != VK_SUCCESS) return cf_device_lost(dev, "submit frame release", 1, r1);
-    VkResult handoff = cf_transfer_signal(dev, 1, slot.handoffSem1, slot.handoffSem0);
+    VkResult handoff = cf_transfer_signal(dev, q, 1, slot.handoffSem1, slot.handoffSem0);
     if (handoff != VK_SUCCESS) return handoff;
 
     if (!isSfr && !sc->directPeerActive && cfg.afr_overlap_copy && !cfg.afr_pace &&

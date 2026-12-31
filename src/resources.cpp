@@ -404,6 +404,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateRenderPass(
         const auto& a = pCreateInfo->pAttachments[i];
         rp->attachmentLoadOps.push_back(a.loadOp);
         rp->attachmentStoreOps.push_back(a.storeOp);
+        rp->attachmentInitialLayouts.push_back(a.initialLayout);
         rp->attachmentFinalLayouts.push_back(a.finalLayout);
         if (a.finalLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
             rp->hasPresentFinalLayout = true;
@@ -442,6 +443,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateRenderPass2(
         const auto& a = pCreateInfo->pAttachments[i];
         rp->attachmentLoadOps.push_back(a.loadOp);
         rp->attachmentStoreOps.push_back(a.storeOp);
+        rp->attachmentInitialLayouts.push_back(a.initialLayout);
         rp->attachmentFinalLayouts.push_back(a.finalLayout);
         if (a.finalLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
             rp->hasPresentFinalLayout = true;

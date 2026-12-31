@@ -637,7 +637,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass(
         for (size_t i = 0; i < fb->attachments.size(); ++i) {
             CfImage* img = fb->attachments[i];
             if (img && !img->isSwapchain) {
-                VkImageLayout fl = (rp && i < rp->attachmentFinalLayouts.size()) ? rp->attachmentFinalLayouts[i] : VK_IMAGE_LAYOUT_GENERAL;
+                VkImageLayout fl = (rp && i < rp->attachmentInitialLayouts.size()) ? rp->attachmentInitialLayouts[i] : VK_IMAGE_LAYOUT_GENERAL;
                 cf_ensure_peer_image_initialized(cb, img, fl);
             }
         }
@@ -649,7 +649,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass(
                 for (uint32_t i = 0; i < abi->attachmentCount; ++i) {
                     auto* iv = reinterpret_cast<CfImageView*>(abi->pAttachments[i]);
                     if (iv && iv->image && !iv->image->isSwapchain) {
-                        VkImageLayout fl = (rp && i < rp->attachmentFinalLayouts.size()) ? rp->attachmentFinalLayouts[i] : VK_IMAGE_LAYOUT_GENERAL;
+                        VkImageLayout fl = (rp && i < rp->attachmentInitialLayouts.size()) ? rp->attachmentInitialLayouts[i] : VK_IMAGE_LAYOUT_GENERAL;
                         cf_ensure_peer_image_initialized(cb, iv->image, fl);
                     }
                 }
@@ -740,7 +740,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass2(
         for (size_t i = 0; i < fb->attachments.size(); ++i) {
             CfImage* img = fb->attachments[i];
             if (img && !img->isSwapchain) {
-                VkImageLayout fl = (rp && i < rp->attachmentFinalLayouts.size()) ? rp->attachmentFinalLayouts[i] : VK_IMAGE_LAYOUT_GENERAL;
+                VkImageLayout fl = (rp && i < rp->attachmentInitialLayouts.size()) ? rp->attachmentInitialLayouts[i] : VK_IMAGE_LAYOUT_GENERAL;
                 cf_ensure_peer_image_initialized(cb, img, fl);
             }
         }
@@ -752,7 +752,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass2(
                 for (uint32_t i = 0; i < abi->attachmentCount; ++i) {
                     auto* iv = reinterpret_cast<CfImageView*>(abi->pAttachments[i]);
                     if (iv && iv->image && !iv->image->isSwapchain) {
-                        VkImageLayout fl = (rp && i < rp->attachmentFinalLayouts.size()) ? rp->attachmentFinalLayouts[i] : VK_IMAGE_LAYOUT_GENERAL;
+                        VkImageLayout fl = (rp && i < rp->attachmentInitialLayouts.size()) ? rp->attachmentInitialLayouts[i] : VK_IMAGE_LAYOUT_GENERAL;
                         cf_ensure_peer_image_initialized(cb, iv->image, fl);
                     }
                 }

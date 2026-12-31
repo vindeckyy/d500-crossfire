@@ -456,6 +456,11 @@ struct CfRenderPass {
     bool hasPresentFinalLayout = false;
     std::vector<VkAttachmentLoadOp> attachmentLoadOps;
     std::vector<VkAttachmentStoreOp> attachmentStoreOps;
+    // A render pass consumes its attachments in initialLayout on entry. Peer
+    // images must be staged into THAT layout, not finalLayout: initialising to
+    // finalLayout leaves the peer's CMASK/HTILE metadata describing a surface
+    // the pass is not entering in, which hangs the CB/DB on GCN 1.0.
+    std::vector<VkImageLayout> attachmentInitialLayouts;
     std::vector<VkImageLayout> attachmentFinalLayouts;
 };
 
@@ -683,7 +688,7 @@ inline VkResult cf_device_lost(CfDevice* dev, const char* operation, int gpu, Vk
 }
 VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* qLocked);
 void cf_advance_queue_completed_serial(CfQueue* q, int g, uint64_t ser);
-VkResult cf_transfer_signal(CfDevice* dev, int src, VkSemaphore release, VkSemaphore acquire);
+VkResult cf_transfer_signal(CfDevice* dev, CfQueue* q, int src, VkSemaphore release, VkSemaphore acquire);
 VkResult cf_route_binary_wait(CfQueue* q, CfSemaphore* sem, int target, unsigned& waitMask);
 void cf_destroy_bridges(CfQueue* q);
 void cf_run_parallel_gpu1(CfDevice* dev, std::function<void()> gpu1Task, std::function<void()> gpu0Task);

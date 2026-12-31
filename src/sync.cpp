@@ -299,7 +299,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkSignalSemaphoreKHR(VkDevice d, const VkSemap
 
 // Exporting SYNC_FD consumes the release payload, including when fd == -1.
 // Never export a WSI acquire or import over a semaphore still in use.
-VkResult cf_transfer_signal(CfDevice* dev, int src, VkSemaphore release, VkSemaphore acquire) {
+VkResult cf_transfer_signal(CfDevice* dev, CfQueue* q, int src, VkSemaphore release, VkSemaphore acquire) {
     int dst = 1 - src;
     VkSemaphoreGetFdInfoKHR gf{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
     gf.semaphore = release;
@@ -316,7 +316,28 @@ VkResult cf_transfer_signal(CfDevice* dev, int src, VkSemaphore release, VkSemap
     r = dev->radv[dst].vkImportSemaphoreFdKHR(dev->real[dst], &imp);
     if (r != VK_SUCCESS) {
         if (fd >= 0) close(fd);
-        return cf_device_lost(dev, "import semaphore", dst, r);
+        // The payload was refused. Never latch DEVICE_LOST here: that is what
+        // turned a recoverable import failure into a permanently frozen frame
+        // (and, via the flip that follows, a dead screen with an empty journal).
+        // A host-side drain of the source queue guarantees the release has
+        // already completed, so an already-signalled SYNC_FD (-1) carries the
+        // identical ordering. Costs one stall, keeps the frame correct.
+        VkResult idle = dev->radv[src].vkQueueWaitIdle(q->real[src]);
+        if (idle != VK_SUCCESS)
+            return cf_device_lost(dev, "drain before import fallback", src, idle);
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true))
+            CF_INFO("SYNC_FD import rejected on GPU%d (VkResult %d); drained GPU%d instead "
+                    "- bridge semaphore was not created importable",
+                    dst, static_cast<int>(r), src);
+        VkImportSemaphoreFdInfoKHR retry{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
+        retry.semaphore = acquire;
+        retry.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+        retry.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        retry.fd = -1;
+        r = dev->radv[dst].vkImportSemaphoreFdKHR(dev->real[dst], &retry);
+        if (r != VK_SUCCESS)
+            return cf_device_lost(dev, "import semaphore fallback", dst, r);
     }
     return VK_SUCCESS;
 }
@@ -353,12 +374,19 @@ static VkResult bridge_wait(CfQueue* q, int src, VkSemaphore signal) {
     }
     if (!bridge) {
         bridge = &pool.emplace_back();
+        // BOTH ends of the SYNC_FD bridge need VkExternalSemaphoreCreateInfo.
+        // The export side obviously does, but the import target needs it too:
+        // per spec, vkImportSemaphoreFdKHR returns
+        // VK_ERROR_INVALID_EXTERNAL_HANDLE (-1000072003) if the semaphore was
+        // not created with a matching handleType. Historically this cleared
+        // pNext for the acquire semaphore, so every cross-GPU bridge import
+        // failed, cf_transfer_signal latched DEVICE_LOST on GPU1 and the frame
+        // parked forever with no kernel-side trace.
         VkExportSemaphoreCreateInfo ex{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
         ex.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ex};
         VkResult r = dev->radv[src].vkCreateSemaphore(dev->real[src], &sci, nullptr, &bridge->release);
         if (r != VK_SUCCESS) return cf_device_lost(dev, "create release semaphore", src, r);
-        sci.pNext = nullptr;
         r = dev->radv[dst].vkCreateSemaphore(dev->real[dst], &sci, nullptr, &bridge->acquire);
         if (r != VK_SUCCESS) return cf_device_lost(dev, "create acquire semaphore", dst, r);
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -375,7 +403,7 @@ static VkResult bridge_wait(CfQueue* q, int src, VkSemaphore signal) {
     si.pSignalSemaphores = &bridge->release;
     VkResult r = dev->radv[src].vkQueueSubmit(q->real[src], 1, &si, VK_NULL_HANDLE);
     if (r != VK_SUCCESS) return cf_device_lost(dev, "submit bridge release", src, r);
-    r = cf_transfer_signal(dev, src, bridge->release, bridge->acquire);
+    r = cf_transfer_signal(dev, q, src, bridge->release, bridge->acquire);
     if (r != VK_SUCCESS) return r;
     si.waitSemaphoreCount = 1;
     si.pWaitSemaphores = &bridge->acquire;

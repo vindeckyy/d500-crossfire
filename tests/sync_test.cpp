@@ -414,9 +414,30 @@ void importFailure() {
     x.dev.radv[1].vkImportSemaphoreFdKHR = [](VkDevice, const VkImportSemaphoreFdInfoKHR*) {
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     };
-    CHECK(cf_transfer_signal(&x.dev, 0, from.handle(), to.handle()) == VK_ERROR_DEVICE_LOST);
+    CHECK(cf_transfer_signal(&x.dev, &x.q, 0, from.handle(), to.handle()) == VK_ERROR_DEVICE_LOST);
     CHECK(fcntl(fd, F_GETFD) == -1);
     CHECK(x.dev.lost);
+}
+
+// A refused import must degrade to a host drain, not latch DEVICE_LOST. Once
+// RADV rejects the payload we re-import an already-signalled SYNC_FD (-1),
+// which carries the same ordering as the payload we just dropped.
+void importFallbackRecovers() {
+    Fixture x;
+    Signal from, to;
+    x.dev.radv[0].vkGetSemaphoreFdKHR = [](VkDevice, const VkSemaphoreGetFdInfoKHR*, int* out) {
+        *out = -1;
+        return VK_SUCCESS;
+    };
+    x.dev.radv[1].vkImportSemaphoreFdKHR = [](VkDevice, const VkImportSemaphoreFdInfoKHR* info) {
+        static bool rejected = false;
+        if (!rejected) { rejected = true; return VK_ERROR_INVALID_EXTERNAL_HANDLE; }
+        CHECK(info->fd == -1); // the drained, already-signalled retry
+        Signal::from(info->semaphore).signal();
+        return VK_SUCCESS;
+    };
+    CHECK(cf_transfer_signal(&x.dev, &x.q, 0, from.handle(), to.handle()) == VK_SUCCESS);
+    CHECK(!x.dev.lost);
 }
 
 void wsiAcquires() {
@@ -652,6 +673,7 @@ int main() {
     uploadAllocationFailure();
     queryRecording();
     importFailure();
+    importFallbackRecovers();
     failedReuse();
     secondaryEvent();
     swapchainFailure();
