@@ -196,6 +196,15 @@ static bool try_create_direct_optimal_peer(CfDevice* dev, CfSwapchain* sc, CfSwa
                                            const VkSwapchainCreateInfoKHR* swCi) {
     const auto& cfg = cf_get_config();
     if (!cfg.direct_peer_image) return false;
+    // CRITICAL HARDWARE GUARD (GCN 1.0 Tahiti 0x6780..0x679f + Xeon E5 v2 IIO):
+    // Tahiti's CB Color Block ROPs + CMASK metadata issuing random sub-cacheline RMWs into
+    // coherent-snooped PCIe system RAM (MTYPE=CC) hits PCIe Completion Timeouts -> SMC MSSD=-2 reset!
+    // Always keep Tahiti peer rendering in local 240 GB/s GDDR5 VRAM unless explicitly forced for lab probes.
+    uint32_t devId = dev->physDev->props[0].deviceID;
+    if (dev->physDev->props[0].vendorID == 0x1002 && devId >= 0x6780 && devId <= 0x679f) {
+        const char* forceTahiti = std::getenv("D500_CF_FORCE_TAHITI_DIRECT_PEER");
+        if (!forceTahiti || std::atoi(forceTahiti) == 0) return false;
+    }
     // Direct OPTIMAL layout sharing requires identical GPU vendor & device IDs (e.g. dual FirePro D500)
     if (dev->physDev->props[0].vendorID != dev->physDev->props[1].vendorID ||
         dev->physDev->props[0].deviceID != dev->physDev->props[1].deviceID) {
@@ -529,7 +538,12 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSwapchainKHR(
         ci.presentMode = (VkPresentModeKHR)cfg.force_present_mode;
     }
     if (ci.oldSwapchain != VK_NULL_HANDLE) {
-        ci.oldSwapchain = reinterpret_cast<CfSwapchain*>(ci.oldSwapchain)->real[0];
+        auto* oldSc = reinterpret_cast<CfSwapchain*>(ci.oldSwapchain);
+        if (oldSc->hasPendingOddPresent && oldSc->pendingOddQueue) {
+            std::lock_guard<std::mutex> ql(oldSc->pendingOddQueue->submitMutex);
+            cf_flush_pending_present(dev, oldSc->pendingOddQueue);
+        }
+        ci.oldSwapchain = oldSc->real[0];
     }
 
     VkSwapchainKHR realSc = VK_NULL_HANDLE;
@@ -613,7 +627,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSwapchainKHR(
             cf_mode_name(dev->mode),
             !sc->peerReady ? "OFF" :
             (sc->directPeerActive ? (cfg.swapchain_thp ? "Direct-OPTIMAL-THP (Zero-Copy-Out!)" : "Direct-OPTIMAL-Userptr (Zero-Copy-Out!)")
-                                  : "VRAM-Render + Userptr-DMA"));
+                                  : (cfg.afr_overlap_copy && dev->mode == CfMode::AFR
+                                     ? "VRAM-Render + Pipelined-Overlap-DMA"
+                                     : "VRAM-Render + Userptr-DMA")));
 
     *pSwapchain = reinterpret_cast<VkSwapchainKHR>(sc);
     return VK_SUCCESS;
@@ -625,6 +641,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroySwapchainKHR(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* sc = reinterpret_cast<CfSwapchain*>(swapchain);
 
+    if (sc->hasPendingOddPresent && sc->pendingOddQueue) {
+        std::lock_guard<std::mutex> ql(sc->pendingOddQueue->submitMutex);
+        cf_flush_pending_present(dev, sc->pendingOddQueue);
+    }
     cf_drain_all_queues_and_deferred(dev);
 
     for (auto& slot : sc->slots) {
@@ -687,6 +707,22 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
     auto* cfSem = reinterpret_cast<CfSemaphore*>(semaphore);
     auto* cfFence = reinterpret_cast<CfFence*>(fence);
 
+    // Deadlock-free WSI acquire helper: if a pipelined odd frame is pending on sc, try a 0-ns
+    // non-blocking acquire first; ONLY if WSI has zero free images left (VK_NOT_READY/VK_TIMEOUT),
+    // flush the pending odd present to release an image back from WSI and retry with full timeout!
+    auto acquire_wsi_with_pending_guard = [&](VkSemaphore sem0, VkFence fence0) -> VkResult {
+        if (sc->hasPendingOddPresent) {
+            VkResult tr = dev->radv[0].vkAcquireNextImageKHR(dev->real[0], sc->real[0], 0, sem0, fence0, pImageIndex);
+            if (tr != VK_NOT_READY && tr != VK_TIMEOUT) return tr;
+            if (sc->pendingOddQueue) {
+                std::lock_guard<std::mutex> ql(sc->pendingOddQueue->submitMutex);
+                cf_flush_pending_present(dev, sc->pendingOddQueue);
+            }
+            if (timeout == 0) return tr;
+        }
+        return dev->radv[0].vkAcquireNextImageKHR(dev->real[0], sc->real[0], timeout, sem0, fence0, pImageIndex);
+    };
+
     // CRITICAL: Keep all passes of Frame N (pre-acquire offscreen shadow/HDR passes AND
     // post-acquire swapchain pass) on the EXACT SAME GPU! currentAfrGpu flips at vkQueuePresentKHR.
     int targetGpu = 0;
@@ -701,7 +737,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
     if (targetGpu == 0) {
         VkSemaphore realSem0 = cfSem ? cfSem->real[0] : VK_NULL_HANDLE;
         VkFence realFence0 = cfFence ? cfFence->real[0] : VK_NULL_HANDLE;
-        VkResult r = dev->radv[0].vkAcquireNextImageKHR(dev->real[0], sc->real[0], timeout, realSem0, realFence0, pImageIndex);
+        VkResult r = acquire_wsi_with_pending_guard(realSem0, realFence0);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
             auto& slot = sc->slots[*pImageIndex];
             slot.ownerGpu = 0;
@@ -745,7 +781,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
     }
 
     // AFR Odd Frame (GPU1): reuse pre-allocated spareAcquireSem0 (zero per-frame kernel syncobj churn!)
-    VkResult r = dev->radv[0].vkAcquireNextImageKHR(dev->real[0], sc->real[0], timeout, sc->spareAcquireSem0, VK_NULL_HANDLE, pImageIndex);
+    VkResult r = acquire_wsi_with_pending_guard(sc->spareAcquireSem0, VK_NULL_HANDLE);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         return r;
     }
@@ -875,6 +911,65 @@ static void maybe_dump_presented_frame(CfDevice* dev, CfQueue* q, CfSwapchain* s
     dev->radv[0].vkDestroyBuffer(dev->real[0], buf, nullptr);
 }
 
+static VkResult flush_swapchain_pending_locked(CfDevice* dev, CfQueue* q, CfSwapchain* sc) {
+    if (!sc || !sc->hasPendingOddPresent) return VK_SUCCESS;
+    uint32_t oddIdx = sc->pendingOddImgIdx;
+    bool handoffValid = sc->pendingOddHandoffValid;
+    CfQueue* submitQ = sc->pendingOddQueue ? sc->pendingOddQueue : q;
+    sc->hasPendingOddPresent = false;
+    sc->pendingOddHandoffValid = false;
+    sc->pendingOddQueue = nullptr;
+    if (!submitQ || oddIdx >= sc->slots.size()) return VK_SUCCESS;
+
+    auto& oddSlot = sc->slots[oddIdx];
+    VkSemaphore waits0[2];
+    VkPipelineStageFlags stages0[2];
+    uint32_t w0Cnt = 0;
+
+    if (handoffValid) {
+        waits0[w0Cnt] = oddSlot.handoffSem0;
+        stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        w0Cnt++;
+    } else {
+        dev->radv[1].vkQueueWaitIdle(submitQ->real[1]);
+    }
+    if (oddSlot.wsiAcquirePending && oddSlot.wsiAcquireSem0) {
+        waits0[w0Cnt] = oddSlot.wsiAcquireSem0;
+        stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        w0Cnt++;
+        oddSlot.wsiAcquirePending = false;
+    }
+
+    dev->radv[0].vkResetFences(dev->real[0], 1, &oddSlot.copyDoneFence0);
+    VkSubmitInfo si0{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si0.waitSemaphoreCount = w0Cnt;
+    si0.pWaitSemaphores = w0Cnt ? waits0 : nullptr;
+    si0.pWaitDstStageMask = w0Cnt ? stages0 : nullptr;
+    si0.commandBufferCount = 1;
+    si0.pCommandBuffers = &oddSlot.copyCb0;
+    si0.signalSemaphoreCount = 1;
+    si0.pSignalSemaphores = &oddSlot.copyDoneSem0;
+    VkResult r0 = dev->radv[0].vkQueueSubmit(submitQ->real[0], 1, &si0, oddSlot.copyDoneFence0);
+    if (r0 != VK_SUCCESS) return r0;
+    oddSlot.copyInFlight = true;
+
+    maybe_dump_presented_frame(dev, submitQ, sc, oddSlot);
+
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &oddSlot.copyDoneSem0;
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &sc->real[0];
+    pi.pImageIndices = &oddIdx;
+    return dev->radv[0].vkQueuePresentKHR(submitQ->real[0], &pi);
+}
+
+VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* qLocked) {
+    if (!dev || !dev->activeSwapchain || !dev->activeSwapchain->hasPendingOddPresent)
+        return VK_SUCCESS;
+    return flush_swapchain_pending_locked(dev, qLocked, dev->activeSwapchain);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     auto* q = reinterpret_cast<CfQueue*>(queue);
     auto* dev = q->dev;
@@ -885,6 +980,12 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     auto* sc = reinterpret_cast<CfSwapchain*>(pPresentInfo->pSwapchains[0]);
     uint32_t imgIdx = pPresentInfo->pImageIndices[0];
     auto& slot = sc->slots[imgIdx];
+
+    // Flush previous odd frame's 0.87ms GPU0 copy-in + present RIGHT HERE:
+    // Frame N+1 (even) has ALREADY submitted all its draw commands to q->real[0], so GPU0 rendered
+    // Frame N+1 in 100% overlap with GPU1's Frame N render + 4ms DMA copy-out, and Frame N still
+    // presents strictly BEFORE Frame N+1!
+    VkResult prevOddRes = flush_swapchain_pending_locked(dev, q, sc);
 
     dev->telemetry.totalFrames.fetch_add(1, std::memory_order_relaxed);
 
@@ -946,7 +1047,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
             cf_seal_and_sweep_deferred(dev, q, false);
         }
         cf_report_telemetry_if_due(dev);
-        return r;
+        return (r != VK_SUCCESS) ? r : prevOddRes;
     }
 
     // Case 2: AFR Odd Frame (GPU1) OR SFR Frame (GPU0 top + GPU1 bottom)!
@@ -1004,6 +1105,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     if (r1 != VK_SUCCESS) return r1;
 
     // Step 2: Export SYNC_FD from GPU1 -> import onto GPU0 (zero CPU stall!)
+    bool handoffImportedOk = false;
     VkSemaphoreGetFdInfoKHR sgf{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
     sgf.semaphore = slot.handoffSem1;
     sgf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
@@ -1015,13 +1117,39 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         isf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
         isf.fd = sfd;
         if (dev->radv[0].vkImportSemaphoreFdKHR(dev->real[0], &isf) == VK_SUCCESS) {
-            waits0[w0Cnt] = slot.handoffSem0;
-            stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-            w0Cnt++;
+            handoffImportedOk = true;
         } else {
             if (sfd >= 0) close(sfd);
-            dev->radv[1].vkQueueWaitIdle(q->real[1]);
         }
+    }
+
+    const auto& cfg = cf_get_config();
+    // Pipelined AFR Odd-Frame Overlap Fast Path (Pure-VRAM peer RT):
+    // Do NOT queue copyCb0 (waiting on handoffSem0) onto q->real[0] ahead of Frame N+1's draw submits!
+    // Defer copyCb0 + WSI present until Frame N+1 calls vkQueuePresentKHR (after Frame N+1's draws are queued)!
+    if (!isSfr && !sc->directPeerActive && cfg.afr_overlap_copy && !cfg.afr_pace &&
+        cfg.dump_frame < 0 && pPresentInfo->pResults == nullptr && sc->slots.size() >= 4) {
+        sc->hasPendingOddPresent = true;
+        sc->pendingOddImgIdx = imgIdx;
+        sc->pendingOddHandoffValid = handoffImportedOk;
+        sc->pendingOddQueue = q;
+        if (sc->peerReady && dev->mode == CfMode::AFR) {
+            uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+            dev->currentAfrGpu.store((int)(fnum & 1ULL), std::memory_order_relaxed);
+        }
+        if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
+            cf_seal_and_sweep_deferred(dev, q, false);
+        }
+        dev->lastPresentTime = std::chrono::steady_clock::now();
+        dev->hasLastPresent = true;
+        cf_report_telemetry_if_due(dev);
+        return prevOddRes;
+    }
+
+    if (handoffImportedOk) {
+        waits0[w0Cnt] = slot.handoffSem0;
+        stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        w0Cnt++;
     } else {
         dev->radv[1].vkQueueWaitIdle(q->real[1]);
     }

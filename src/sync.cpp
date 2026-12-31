@@ -1037,6 +1037,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit2KHR(
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueWaitIdle(VkQueue queue) {
     auto* q = reinterpret_cast<CfQueue*>(queue);
     std::lock_guard<std::mutex> lock(q->submitMutex);
+    cf_flush_pending_present(q->dev, q);
     uint64_t s0 = q->submitSerial[0].load(std::memory_order_acquire);
     uint64_t s1 = q->submitSerial[1].load(std::memory_order_acquire);
     VkResult r0 = q->dev->radv[0].vkQueueWaitIdle(q->real[0]);

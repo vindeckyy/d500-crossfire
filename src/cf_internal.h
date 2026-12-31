@@ -37,15 +37,16 @@ struct CfConfig {
     CfMode mode = CfMode::AFR;
     float sfr_split = 0.5f;
     bool sfr_dynamic = true;
-    bool direct_peer_image = true; // Max-FPS Zero-Copy-Out Direct-OPTIMAL-Userptr (+45% to +82% higher FPS at 1080p/1440p!)
-    bool swapchain_thp = false; // Disabled by default: prevents khugepaged PTE collapse on GCN 1.0 userptr!
+    bool direct_peer_image = false; // MUST default false on Tahiti+Xeon: CB/CMASK over snooped PCIe deadlocks bus!
+    bool swapchain_thp = false;     // Disabled by default: prevents khugepaged PTE collapse on GCN 1.0 userptr!
+    bool afr_overlap_copy = true;   // Pipelined AFR odd-frame copy: overlaps GPU1 4ms DMA out with GPU0 next-frame render!
     bool single_gpu_record = true;
     bool hazard_sync = false;
     bool stats = false;
     bool debug = false;
     bool afr_pace = false;
     bool force_min_swap_images = true;
-    uint32_t min_swap_images = 4;
+    uint32_t min_swap_images = 5;
     bool min_swap_images_explicit = false;
     int force_present_mode = -1; // -1=app default, 0=IMMEDIATE, 1=MAILBOX, 2=FIFO
     int dump_frame = -1;
@@ -541,6 +542,15 @@ struct CfSwapchain {
     bool peerReady = false;
     bool directPeerActive = false;
 
+    // Pipelined AFR Odd-Frame Present Overlap:
+    // Defers GPU0's 0.87ms copyCb0 + WSI present of odd Frame N until AFTER even Frame N+1's
+    // draw commands are queued on q->real[0] (eliminating the 4.1ms GPU0 stall on handoffSem0
+    // while preserving strict 0, 1, 2, 3... in-order presentation!).
+    bool hasPendingOddPresent = false;
+    uint32_t pendingOddImgIdx = 0;
+    bool pendingOddHandoffValid = false;
+    CfQueue* pendingOddQueue = nullptr;
+
     // Dynamic SFR hardware timestamp load balancing
     VkQueryPool sfrQueryPool[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE}; // 4 queries per slot (0=rpStart,1=rpEnd,2=copyStart,3=copyEnd)
     float timestampPeriodNs[2] = {1.0f, 1.0f};
@@ -612,6 +622,7 @@ void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll);
 void cf_destroy_defer_fences(CfDevice* dev);
 void cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_t ser1);
 void cf_drain_all_queues_and_deferred(CfDevice* dev);
+VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* qLocked);
 void cf_advance_queue_completed_serial(CfQueue* q, int g, uint64_t ser);
 bool cf_bridge_semaphore_to_gpu(CfDevice* dev, CfSemaphore* s, int dstGpu);
 void cf_run_parallel_gpu1(CfDevice* dev, std::function<void()> gpu1Task, std::function<void()> gpu0Task);

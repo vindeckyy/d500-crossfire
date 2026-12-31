@@ -513,6 +513,8 @@ void cf_drain_all_queues_and_deferred(CfDevice* dev) {
     qLocks.reserve(qs.size());
     for (auto* q : qs) qLocks.emplace_back(q->submitMutex);
 
+    if (!qs.empty()) cf_flush_pending_present(dev, qs[0]);
+
     if (dev->radv[0].vkDeviceWaitIdle) dev->radv[0].vkDeviceWaitIdle(dev->real[0]);
     if (dev->radv[1].vkDeviceWaitIdle) dev->radv[1].vkDeviceWaitIdle(dev->real[1]);
 
