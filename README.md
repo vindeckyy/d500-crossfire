@@ -1,5 +1,11 @@
 # D500-CrossFire (`d500-crossfire`)
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#quick-start)
+[![Vulkan](https://img.shields.io/badge/Vulkan-1.3%20ICD%20v5-red.svg)](#v22-architecture-highlights)
+[![GPUs](https://img.shields.io/badge/fuses-2%C3%97%20AMD%20GCN%201.0-important.svg)](#the-payoff)
+[![Speedup](https://img.shields.io/badge/GPU--bound-1.72%C3%97%20FPS-brightgreen.svg)](#the-payoff)
+
 A custom Linux **Virtual Multi-GPU Vulkan ICD driver** (`libvulkan_d500_crossfire.so`) that fuses two AMD FirePro D500 GPUs (GCN 1.0 Tahiti LE, Mac Pro 6,1 — or any identical dual-RADV AMD setup) into a **single virtual Vulkan 1.3 GPU** (`AMD FirePro D500 x2 (CrossFire-VK)`).
 
 It performs **real hardware dual-GPU rendering** — **Alternate Frame Rendering (AFR)** and **Split Frame Rendering (SFR)** — **not** frame generation or interpolation.
@@ -26,20 +32,29 @@ around 33 FPS and one that holds ~56 FPS. That is a class change, not a tweak �
 and it comes from *using the second GPU you already own*, not from upscaling,
 frame generation, or lowered settings.
 
-**Read this before trusting the big tables further down.** The gain is real but
-conditional, and this project would rather under-promise:
+That is the GPU-bound case, which is where dual-GPU rendering pays. Light
+workloads gain less (~1.2×) because a fixed handoff cost dominates once frames
+get cheap, and a title that is CPU-limited or frame-capped will sit at ~1.0× no
+matter what the driver does. Every caveat lives in one place: **[Limits &
+compatibility](#limits--compatibility)**.
 
-- **1.7× is the GPU-bound case.** If a title is CPU-limited or frame-capped, the
-  second GPU has nothing to do and you get ~1.0×. Check with
-  [Troubleshooting](#troubleshooting) before assuming the driver is at fault.
-- **Light workloads gain less** (~1.2×), because a fixed ~3.5 ms cross-GPU
-  handoff dominates once frames get cheap. See
-  [Choosing a mode](#choosing-a-mode-afr-vs-sfr).
-- **The higher figures later in this file (up to 1.95×) are NOT reachable on
-  Tahiti.** They require the direct zero-copy peer path, which is disabled for
-  device IDs `0x6780..0x679f` because it trips the Apple SMC reset. 1.72× is the
-  honest ceiling for the stable configuration — details in
-  [section 1b](#1b-stability-vs-throughput-on-tahiti-gcn-10-what-is-actually-reachable).
+## Highlights
+
+- **One GPU as far as your game is concerned.** Both D500s are presented as a
+  single Vulkan 1.3 device (`AMD FirePro D500 x2`). No app changes, no per-title
+  patches, no launcher hacks.
+- **Real rendering, not interpolation.** Whole frames alternate between the GPUs
+  (AFR) or each frame is split across both (SFR) — genuine parallel hardware work,
+  never frame generation.
+- **Works with what you already run.** Vulkan, DXVK (DX8–11), VKD3D-Proton (DX12),
+  Unity, and OpenGL through Mesa Zink. Steam `pressure-vessel` / Linux Runtime ready.
+- **Diagnosable by design.** FPS logged every 10 s with no configuration, per-GPU
+  render/copy/idle telemetry on demand, and a one-command `d500-cf-doctor` that
+  tells you *why* something is not working.
+- **No root, no daemons, no permanent changes.** User-level install, one file to
+  write and one file to delete. `--uninstall` reverts to stock RADV.
+
+## Quick start
 
 **Requirements:** a 64-bit Linux with Mesa RADV, `cmake` + a C++20 compiler, and **two identical AMD GPUs**. On Arch:
 
@@ -122,9 +137,9 @@ There are two dual-GPU modes, plus `single` as a single-GPU fallback. **Start wi
   uniform — at the cost of throughput, as the numbers above show.
 - You want the lowest *single-frame* latency and can afford the FPS.
 
-Neither mode is a free lunch, and on the stable Tahiti profile AFR measured better
-on throughput **and** median latency at both loads. SFR is a fix for an AFR-specific
-visual problem, not a general speed-up.
+On this hardware AFR measured better on throughput *and* median latency at both
+loads, so treat SFR as a fix for an AFR-specific visual problem rather than a
+speed-up.
 
 `single` is **not** a performance mode — it runs everything on GPU0 so you can A/B
 against stock behaviour when diagnosing. See the Troubleshooting section.
@@ -160,12 +175,8 @@ every 10 s:
 
 ---
 
-> **Read this first.** Rows labelled `Direct-OPTIMAL-THP` / `Direct` were measured
-> on the zero-copy peer path that is **disabled on Tahiti** (device IDs
-> `0x6780..0x679f`) because it causes hard reboots. Those rows show what the
-> design can do, **not** what you will get. The reachable figure is the
-> `2-copy` row: **1.72× GPU-bound, ~1.20× at light load**. See
-> [section 1b](#1b-stability-vs-throughput-on-tahiti-gcn-10-what-is-actually-reachable).
+*Rows marked `Direct` need hardware without the Tahiti guard; the shipping
+`2-copy` rows are what you will measure yourself — see [section 1b](#1b-stability-vs-throughput-on-tahiti-gcn-10-what-is-actually-reachable).*
 
 ## Measured Benchmarks (Apple Mac Pro 6,1 — Dual FirePro D500, Linux 7.3 + Mesa 26.3 RADV)
 
@@ -361,7 +372,7 @@ export D500_CF_STATS=0
 
 ---
 
-## Honest Compatibility Notes & Limitations
+## Limits & compatibility
 
 Transparent multi-GPU rendering delivers strong real FPS gains on GPU-bound Vulkan, DXVK (DX8–11), Unity, and Zink (OpenGL) titles, but inherits the fundamental physical trade-offs of CrossFire/SLI:
 
