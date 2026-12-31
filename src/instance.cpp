@@ -648,7 +648,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* pSurfaceCapabilities) {
     auto* pd = reinterpret_cast<CfPhysicalDevice*>(physicalDevice);
     VkResult r = pd->inst->radv.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd->real[0], surface, pSurfaceCapabilities);
-    if (r == VK_SUCCESS && cf_get_config().mode == CfMode::AFR && cf_get_config().force_min_swap_images) {
+    if (r == VK_SUCCESS && cf_get_config().mode != CfMode::SINGLE && cf_get_config().force_min_swap_images) {
         uint32_t minImg = cf_get_config().min_swap_images;
         if (pSurfaceCapabilities->maxImageCount == 0 || minImg <= pSurfaceCapabilities->maxImageCount) {
             if (pSurfaceCapabilities->minImageCount < minImg)
@@ -663,7 +663,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetPhysicalDeviceSurfaceCapabilities2KHR(
     VkSurfaceCapabilities2KHR* pSurfaceCapabilities) {
     auto* pd = reinterpret_cast<CfPhysicalDevice*>(physicalDevice);
     VkResult r = pd->inst->radv.vkGetPhysicalDeviceSurfaceCapabilities2KHR(pd->real[0], pSurfaceInfo, pSurfaceCapabilities);
-    if (r == VK_SUCCESS && cf_get_config().mode == CfMode::AFR && cf_get_config().force_min_swap_images) {
+    if (r == VK_SUCCESS && cf_get_config().mode != CfMode::SINGLE && cf_get_config().force_min_swap_images) {
         auto& cap = pSurfaceCapabilities->surfaceCapabilities;
         uint32_t minImg = cf_get_config().min_swap_images;
         if (cap.maxImageCount == 0 || minImg <= cap.maxImageCount) {

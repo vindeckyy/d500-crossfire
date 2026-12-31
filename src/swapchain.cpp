@@ -5,6 +5,27 @@
 #include <cmath>
 #include <thread>
 
+// --- CPU-side per-frame cost probes (diagnostic only) -----------------------
+// Frame time exceeds the GPU-executed render+copy windows by several ms. These
+// separate "the ICD is doing CPU/syscall work" from "the frames are idle", which
+// the GPU timestamps alone cannot distinguish.
+static std::atomic<int64_t> g_cpuAcquireNs{0};
+static std::atomic<int64_t> g_cpuPresentNs{0};
+static std::atomic<uint64_t> g_cpuFrameCount{0};
+
+struct CfScopedTimer {
+    std::atomic<int64_t>* slot;
+    std::chrono::steady_clock::time_point t0;
+    explicit CfScopedTimer(std::atomic<int64_t>* s)
+        : slot(s), t0(std::chrono::steady_clock::now()) {}
+    ~CfScopedTimer() {
+        slot->fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0).count(),
+                        std::memory_order_relaxed);
+    }
+};
+
+
 // =============================================================================
 // CrossFire-VK v2.0 Zero-Copy-Out Direct-to-Userptr OPTIMAL Swapchain Engine!
 // - GPU0 (06:00.0): Owns the real WSI VkSwapchainKHR & presents every frame in order.
@@ -504,6 +525,16 @@ static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwa
 
 static void update_sfr_dynamic_balance(CfDevice* dev, CfSwapchain* sc, uint32_t slotIdx) {
     const auto& cfg = cf_get_config();
+    if (cfg.stats || cfg.debug) {
+        static std::atomic<uint32_t> seen{0};
+        if (seen.fetch_add(1, std::memory_order_relaxed) < 3)
+            CF_INFO("SFR balancer entry: mode=%s dynamic=%d hasOneTimeCb=%d qp=%p/%p "
+                    "slotIdx=%u writtenSize=%zu written=%d",
+                    cf_mode_name(dev->mode), (int)cfg.sfr_dynamic, (int)sc->sfrHasOneTimeCb,
+                    (void*)sc->sfrQueryPool[0], (void*)sc->sfrQueryPool[1], slotIdx,
+                    sc->sfrQueryWritten.size(),
+                    slotIdx < sc->sfrQueryWritten.size() ? (int)sc->sfrQueryWritten[slotIdx] : -1);
+    }
     if (dev->mode != CfMode::SFR || !cfg.sfr_dynamic || !sc->sfrHasOneTimeCb) return;
     if (!sc->sfrQueryPool[0] || !sc->sfrQueryPool[1]) return;
     if (slotIdx >= sc->sfrQueryWritten.size() || !sc->sfrQueryWritten[slotIdx]) return;
@@ -524,13 +555,38 @@ static void update_sfr_dynamic_balance(CfDevice* dev, CfSwapchain* sc, uint32_t 
         }
         return;
     }
-    if (q0[1] <= q0[0] || q1[1] <= q1[0]) return;
+    if (q0[1] <= q0[0] || q1[1] <= q1[0]) {
+        if (cfg.stats || cfg.debug) {
+            static std::atomic<uint32_t> zero{0};
+            if (zero.fetch_add(1, std::memory_order_relaxed) < 3)
+                CF_INFO("SFR balancer timestamps unusable: q0=[%llu %llu %llu %llu] "
+                        "q1=[%llu %llu] period0=%.4f period1=%.4f",
+                        (unsigned long long)q0[0], (unsigned long long)q0[1],
+                        (unsigned long long)q0[2], (unsigned long long)q0[3],
+                        (unsigned long long)q1[0], (unsigned long long)q1[1],
+                        sc->timestampPeriodNs[0], sc->timestampPeriodNs[1]);
+        }
+        return;
+    }
 
     double g0RenderMs = (double)(q0[1] - q0[0]) * sc->timestampPeriodNs[0] * 1e-6;
     double g0CopyMs   = (q0[3] > q0[2]) ? ((double)(q0[3] - q0[2]) * sc->timestampPeriodNs[0] * 1e-6) : 0.0;
     double g0TotalMs  = g0RenderMs + g0CopyMs;
     double g1TotalMs  = (double)(q1[1] - q1[0]) * sc->timestampPeriodNs[1] * 1e-6;
-    if (g0TotalMs <= 0.05 || g1TotalMs <= 0.05 || g0TotalMs > 250.0 || g1TotalMs > 250.0) return;
+    if (g0TotalMs <= 0.05 || g1TotalMs <= 0.05 || g0TotalMs > 250.0 || g1TotalMs > 250.0) {
+        if (cfg.stats || cfg.debug) {
+            static std::atomic<uint32_t> rng{0};
+            if (rng.fetch_add(1, std::memory_order_relaxed) < 3)
+                CF_INFO("SFR balancer out of range: g0 render=%.3f copy=%.3f total=%.3f "
+                        "g1=%.3f ms (period=%.4f/%.4f) q0=[%llu %llu %llu %llu] q1=[%llu %llu]",
+                        g0RenderMs, g0CopyMs, g0TotalMs, g1TotalMs,
+                        sc->timestampPeriodNs[0], sc->timestampPeriodNs[1],
+                        (unsigned long long)q0[0], (unsigned long long)q0[1],
+                        (unsigned long long)q0[2], (unsigned long long)q0[3],
+                        (unsigned long long)q1[0], (unsigned long long)q1[1]);
+        }
+        return;
+    }
 
     sc->emaGpu0Ms = (sc->emaGpu0Ms == 0.0) ? g0TotalMs : (0.85 * sc->emaGpu0Ms + 0.15 * g0TotalMs);
     sc->emaGpu1Ms = (sc->emaGpu1Ms == 0.0) ? g1TotalMs : (0.85 * sc->emaGpu1Ms + 0.15 * g1TotalMs);
@@ -542,9 +598,9 @@ static void update_sfr_dynamic_balance(CfDevice* dev, CfSwapchain* sc, uint32_t 
         static std::atomic<uint32_t> dbgTick{0};
         if ((dbgTick.fetch_add(1, std::memory_order_relaxed) % 64) == 0)
             CF_INFO("STATS [%s] GPU0 render=%.2f ms copy=%.2f ms total=%.2f ms | "
-                    "GPU1 render=%.2f ms | split=%.2f",
+                    "GPU1 render=%.2f ms | splitY=%u/%u",
                     cf_mode_name(dev->mode), g0RenderMs, g0CopyMs, g0TotalMs,
-                    g1TotalMs, sc->sfrSplitY);
+                    g1TotalMs, sc->sfrSplitY, sc->extent.height);
     }
 
     if (++sc->sfrFramesSinceAdjust < 16) return;
@@ -757,6 +813,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetSwapchainImagesKHR(
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
     VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
     VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex) {
+    CfScopedTimer _acqTimer(&g_cpuAcquireNs);
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* sc = reinterpret_cast<CfSwapchain*>(swapchain);
     auto* cfSem = reinterpret_cast<CfSemaphore*>(semaphore);
@@ -906,6 +963,15 @@ void cf_report_telemetry_if_due(CfDevice* dev) {
             (unsigned long long)t.hazardDetections.load(std::memory_order_relaxed),
             (unsigned long long)t.hazardSyncs.load(std::memory_order_relaxed));
 
+    {
+        const int64_t aq = g_cpuAcquireNs.exchange(0, std::memory_order_relaxed);
+        const int64_t pr = g_cpuPresentNs.exchange(0, std::memory_order_relaxed);
+        const uint64_t cf = g_cpuFrameCount.exchange(0, std::memory_order_relaxed);
+        const double denom = (double)(cf ? cf : 1);
+        CF_INFO("STATS cpu/frame: acquire=%.3f ms  present=%.3f ms  (calls=%llu)",
+                (double)aq / 1e6 / denom, (double)pr / 1e6 / denom,
+                (unsigned long long)cf);
+    }
     t.lastReport = now;
     t.lastTotalFrames = tot;
     t.lastGpu0Frames = g0;
@@ -1047,6 +1113,8 @@ static inline void cf_afr_advance_gpu(CfDevice* dev) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
+    CfScopedTimer _presTimer(&g_cpuPresentNs);
+    g_cpuFrameCount.fetch_add(1, std::memory_order_relaxed);
     auto* q = reinterpret_cast<CfQueue*>(queue);
     auto* dev = q->dev;
     std::unique_lock<std::mutex> lock(q->submitMutex);
