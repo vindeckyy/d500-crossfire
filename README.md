@@ -38,6 +38,10 @@ systemd `environment.d`, whichever you have). Then:
 traps that otherwise look like the driver doing nothing. Exit code is `0` when
 healthy, so it is safe in scripts.
 
+It defaults to **AFR**, the faster of the two dual-GPU modes. If a game flickers
+or looks uneven, read [Choosing a mode](#choosing-a-mode-afr-vs-sfr) before
+changing anything — it has the measured trade-off for both.
+
 Useful flags:
 
 | command | effect |
@@ -54,6 +58,64 @@ Steam launch option instead:
 ```
 
 ---
+
+
+---
+
+## Choosing a mode: `afr` vs `sfr`
+
+There are two dual-GPU modes, plus `single` as a single-GPU fallback. **Start with
+`afr`.** The table is here so the choice is informed, not guessed.
+
+| | `afr` — Alternate Frame Rendering **(default)** | `sfr` — Split Frame Rendering |
+|---|---|---|
+| Split | whole frame N on one GPU, frame N+1 on the other | every frame halved horizontally; both GPUs render in parallel |
+| Cross-GPU traffic | one **full** frame per odd frame (~3.5 ms at 1080p) | half a frame per frame, but **every** frame pays a merge + sync |
+| Measured 1080p, GPU-bound | **56.4 FPS · p50 17.2 ms** | 50.9 FPS · p50 19.6 ms |
+| Measured 1080p, light load | **202 FPS · p50 4.9 ms** | 139 FPS · p50 7.2 ms |
+| Per-frame latency | one full GPU frame time | roughly half of one |
+| Characteristic artefact | temporal effects (TAA, SSR, auto-exposure, TAA-style particles) can flicker or ghost, because frame N reads frame N-1 produced on the *other* GPU | possible horizontal seam where full-screen effects sample across the split line; vertex and shadow work is duplicated on both GPUs |
+
+### Pick `afr` when
+
+- You want the highest frame rate. It won on **both** loads measured here — this is
+  the default for that reason.
+- The title has few temporal effects, or you can turn them off.
+- You are unsure. Start here and only move if something looks wrong.
+
+### Pick `sfr` when
+
+- A title visibly **flickers or ghosts** under AFR and disabling TAA/SSR/auto-exposure
+  fixes it but you'd rather keep them on.
+- Motion looks **uneven** because consecutive frames come from different GPUs (a
+  "beating" cadence). SFR renders every frame with both GPUs, so its cadence is
+  uniform — at the cost of throughput, as the numbers above show.
+- You want the lowest *single-frame* latency and can afford the FPS.
+
+Neither mode is a free lunch, and on the stable Tahiti profile AFR measured better
+on throughput **and** median latency at both loads. SFR is a fix for an AFR-specific
+visual problem, not a general speed-up.
+
+`single` is **not** a performance mode — it runs everything on GPU0 so you can A/B
+against stock behaviour when diagnosing. See the Troubleshooting section.
+
+### Switching
+
+```bash
+# Globally, in your session environment file (see Quick start):
+export D500_CF_MODE=sfr
+
+# Or per game, in Steam launch options, without touching anything global:
+D500_CF_MODE=sfr %command%
+```
+
+Confirm which mode is actually live — the driver logs it on init and repeats it
+every 10 s:
+
+```
+[d500-cf] Initialized Virtual Dual-GPU ICD | Mode: AFR (Alternate Frame Rendering) | ...
+[d500-cf] FPS [AFR (Alternate Frame Rendering)] 56.3 (17.76 ms/frame) | GPU0=... GPU1=...
+```
 
 ## v2.2 Architecture Highlights
 
@@ -192,6 +254,7 @@ Look for `Checked dual-GPU queue submission enabled` in stderr or Unity's `Playe
 ./scripts/d500-cf-run vulkaninfo --summary
 
 # Run a Vulkan app in AFR (default) or SFR mode
+# (not sure which? see "Choosing a mode" above for measured trade-offs)
 ./scripts/d500-cf-run vkcube --present_mode 0
 D500_CF_MODE=sfr ./scripts/d500-cf-run vkcube --present_mode 0
 
@@ -235,7 +298,7 @@ export D500_CF_STATS=0
 
 | Variable | Default | Description |
 |---|---|---|
-| `D500_CF_MODE` | `afr` | `afr` (Alternate Frame Rendering — highest FPS), `sfr` (Split Frame Rendering), or `single` (GPU0 baseline) |
+| `D500_CF_MODE` | `afr` | `afr` (Alternate Frame Rendering — highest FPS), `sfr` (Split Frame Rendering — lower single-frame latency, can flicker less with temporal effects), or `single` (GPU0 baseline, for A/B diagnosis). **See [Choosing a mode](#choosing-a-mode-afr-vs-sfr)** for measured numbers and when to pick each. |
 | `D500_CF_FORCE_ALL` | `0` | `1` disables the utility-process bypass so *every* process gets the fused dual-GPU device, including lightweight utility processes that would otherwise stay single-GPU and never contend for the peer queues, PCIe DMA or GART while a game is running. |
 | `D500_CF_DIRECT_PEER` | `0` | `0` renders peer frames in local VRAM. Direct host-backed rendering is disabled by default on Tahiti. |
 | `D500_CF_OVERLAP_COPY` | `1` | `1` defers the odd-frame GPU0 copy and WSI present until the next `vkQueuePresentKHR` (or blocking acquire) so GPU1's DMA copy-out overlaps GPU0's next frame. |
@@ -340,10 +403,11 @@ frame-capping itself. Per-GPU engine time is readable from
 `/proc/<pid>/fdinfo` (`drm-engine-gfx`). Also see the CPU-bound/SFR notes in
 [ARCHITECTURE.md](ARCHITECTURE.md) §4.
 
-**SFR is slower than AFR.** Expected. SFR halves the cross-GPU transfer but pays
-a per-frame merge; the transfer is the same ~3.5 ms/frame either way, so AFR
-wins on both throughput and latency. Use `sfr` only if the seam or AFR's
-alternating-frame latency bothers you.
+**SFR is slower than AFR.** Expected, and measured rather than incidental: SFR halves
+the cross-GPU transfer but pays a per-frame merge, and the ~3.5 ms/frame transfer
+cost applies either way, so AFR wins on both throughput and median latency. Use
+`sfr` only to fix an AFR-specific visual problem (temporal flicker, uneven cadence)
+— see [Choosing a mode](#choosing-a-mode-afr-vs-sfr).
 
 **Screen goes black, artefacts, or the machine hard-reboots.** Stop and read the
 next section. Do not set `D500_CF_DIRECT_PEER=1`; that path is disabled on Tahiti
