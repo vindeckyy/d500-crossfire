@@ -1,6 +1,7 @@
 #define VK_USE_PLATFORM_XCB_KHR
 #include <vulkan/vulkan.h>
 #include <xcb/xcb.h>
+#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,6 +54,8 @@ int main(int argc, char** argv) {
 #endif
     const char* spvDir = CF_BENCH_SPV_DIR;
     int fixedTime = 0;
+    int fullscreen = 0;
+    int gpuIndex = -1;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) W = atoi(argv[++i]);
@@ -62,6 +65,8 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmupFrames = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lag") == 0 && i + 1 < argc) maxLag = atoi(argv[++i]);
         else if (strcmp(argv[i], "--fixed-time") == 0) fixedTime = 1;
+        else if (strcmp(argv[i], "--fullscreen") == 0) fullscreen = 1;
+        else if (strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) gpuIndex = atoi(argv[++i]);
         else if (strcmp(argv[i], "--spv-dir") == 0 && i + 1 < argc) spvDir = argv[++i];
     }
 
@@ -84,7 +89,35 @@ int main(int argc, char** argv) {
                       0, 0, (uint16_t)W, (uint16_t)H, 0,
                       XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, vals);
     xcb_map_window(conn, win);
+    if (fullscreen) {
+        auto get_atom = [&](const char* name) {
+            auto c = xcb_intern_atom(conn, 0, (uint16_t)strlen(name), name);
+            auto* r = xcb_intern_atom_reply(conn, c, nullptr);
+            xcb_atom_t a = r ? r->atom : XCB_ATOM_NONE;
+            free(r);
+            return a;
+        };
+        xcb_atom_t wmState = get_atom("_NET_WM_STATE");
+        xcb_atom_t wmFs = get_atom("_NET_WM_STATE_FULLSCREEN");
+        xcb_client_message_event_t ev{};
+        ev.response_type = XCB_CLIENT_MESSAGE;
+        ev.format = 32;
+        ev.window = win;
+        ev.type = wmState;
+        ev.data.data32[0] = 1; // _NET_WM_STATE_ADD
+        ev.data.data32[1] = wmFs;
+        ev.data.data32[2] = 0;
+        ev.data.data32[3] = 1;
+        xcb_send_event(conn, 0, screen->root,
+                       XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                       reinterpret_cast<const char*>(&ev));
+    }
     xcb_flush(conn);
+    if (fullscreen) {
+        usleep(200000);
+        xcb_generic_event_t* e = nullptr;
+        while ((e = xcb_poll_for_event(conn)) != nullptr) free(e);
+    }
 
     // Instance
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -107,7 +140,7 @@ int main(int argc, char** argv) {
     VK_CHECK(vkEnumeratePhysicalDevices(inst, &pdCnt, nullptr));
     std::vector<VkPhysicalDevice> pds(pdCnt);
     VK_CHECK(vkEnumeratePhysicalDevices(inst, &pdCnt, pds.data()));
-    VkPhysicalDevice pd = pds[0];
+    VkPhysicalDevice pd = pds[(gpuIndex >= 0 && (uint32_t)gpuIndex < pdCnt) ? gpuIndex : 0];
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(pd, &props);
     VkPhysicalDeviceMemoryProperties mp{};

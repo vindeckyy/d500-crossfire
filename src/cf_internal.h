@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -34,12 +36,16 @@ enum class CfMode {
 struct CfConfig {
     CfMode mode = CfMode::AFR;
     float sfr_split = 0.5f;
+    bool sfr_dynamic = true;
+    bool direct_peer_image = true;
+    bool single_gpu_record = true;
     bool hazard_sync = false;
     bool stats = false;
     bool debug = false;
-    bool afr_pace = true;
+    bool afr_pace = false;
     bool force_min_swap_images = true;
-    uint32_t min_swap_images = 3;
+    uint32_t min_swap_images = 4;
+    bool min_swap_images_explicit = false;
     int force_present_mode = -1; // -1=app default, 0=IMMEDIATE, 1=MAILBOX, 2=FIFO
     int dump_frame = -1;
     std::string dump_path;
@@ -136,6 +142,7 @@ struct CfCommandPool;
 struct CfDescriptorPool;
 struct CfDescriptorSet;
 struct CfDescriptorUpdateTemplate;
+struct CfQueryPool;
 
 // Dispatchable handles MUST have VK_LOADER_DATA at offset 0!
 struct CfPhysicalDevice {
@@ -186,11 +193,17 @@ struct CfDevice {
     VkDevice real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     CfPhysicalDevice* physDev = nullptr;
     RadvDeviceDispatch radv[2]{};
+    // Cached hot-path config flags (1-cycle L1 read, zero atomic call_once per vkCmd*)
+    CfMode mode = CfMode::AFR;
+    bool hasPeer = false;
+    bool trackHazards = false;
+    bool singleGpuRecord = true;
+
     std::mutex mutex;
     std::vector<CfQueue*> queues;
     CfQueue* primaryQueue = nullptr;
 
-    // Internal helper pools for cross-GPU DMA-BUF transfers & hazard sync
+    // Internal helper pools for cross-GPU transfers & hazard sync
     VkCommandPool internalPool[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkCommandBuffer hazardCb[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkSemaphore hazardSem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -204,19 +217,36 @@ struct CfDevice {
     std::mutex liveImgMutex;
     std::unordered_set<CfImage*> liveRtImages;
 
-    // 3-frame deferred destruction queue (prevents AFR Frame N-1 GPU VM faults on asset unload!)
-    struct DeferredDestroy {
-        uint64_t retireFrame;
-        std::function<void()> fn;
+    // Hardware fence-tracked non-stalling deferred destruction (zero vkDeviceWaitIdle bubbles!)
+    struct DeferredBatch {
+        VkFence fence[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        size_t bytesHeld = 0;
+        std::vector<std::function<void()>> fns;
+    };
+    struct DeferFencePair {
+        VkFence f[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     };
     std::mutex deferMutex;
-    std::vector<DeferredDestroy> deferredDestroys;
+    std::vector<std::function<void()>> pendingDeferFns;
+    size_t pendingDeferBytes = 0;
+    size_t totalDeferredBytes = 0;
+    std::vector<DeferredBatch> activeDeferBatches;
+    std::vector<DeferFencePair> freeDeferFences;
 
     // Current AFR scheduling state
     std::atomic<uint64_t> frameCounter{0};
     std::atomic<int> currentAfrGpu{0};
     CfSwapchain* activeSwapchain = nullptr;
     CfTelemetry telemetry{};
+
+    // Persistent peer worker thread for parallel dual-GPU pipeline compilation (2x faster PSO compile!)
+    std::mutex psoWorkerMutex;
+    std::condition_variable psoWorkerCv;
+    std::condition_variable psoWorkerDoneCv;
+    std::function<void()> psoWorkerTask;
+    bool psoWorkerBusy = false;
+    bool psoWorkerStop = false;
+    std::thread psoWorkerThread;
 
     // AFR Frame Pacer state (Catalyst-style half-period pacing)
     std::chrono::steady_clock::time_point lastPresentTime{};
@@ -233,11 +263,19 @@ struct CfCommandBuffer {
     CfCommandPool* pool = nullptr;
     VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 
-    // Classification state reset on vkBeginCommandBuffer
+    // Classification & single-GPU AFR recording state reset on vkBeginCommandBuffer
     bool recording = false;
+    bool oneTimeSubmit = false;
+    bool uploadCbActive[2] = {false, false};
+    bool uploadCbDirty[2] = {false, false};
+    VkCommandBufferUsageFlags beginFlags = 0;
+    int activeRecordGpu = -1; // -1 = record both GPUs, 0 = GPU0 only, 1 = GPU1 only
+    int recordedForGpu = -1;  // -1 = valid on both GPUs, 0/1 = ONLY recorded on that GPU!
     bool inRenderPass = false;
     bool currentPassIsSwapchain = false;
     bool currentPassSfrEligible = false;
+    bool sfrTimestampActive = false;
+    uint32_t sfrTimestampSlot = 0;
     VkExtent2D currentPassExtent{0, 0};
 
     bool hasDrawOrDispatch = false;
@@ -261,6 +299,7 @@ struct CfDeviceMemory {
     VkDeviceSize size = 0;
     size_t hostAllocSize = 0;
     void* hostAllocPtr = nullptr; // Shared page-aligned RAM imported via VK_EXT_external_memory_host (zero dma_resv coupling!)
+    bool hostAllocIsMalloc = false;
     uint32_t appMemTypeIndex = 0;
     uint32_t realMemTypeIndex[2] = {0, 0};
     bool isHostVisible = false;
@@ -360,6 +399,12 @@ struct CfDescriptorUpdateTemplate {
     size_t maxDataSize = 0;
 };
 
+struct CfQueryPool {
+    VkQueryPool real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    uint32_t queryCount = 0;
+    std::vector<int8_t> ownerGpu; // 0 = GPU0, 1 = GPU1, -1 = both/default GPU0
+};
+
 struct CfFence {
     VkFence real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     // ownerGpu: 0 = GPU0, 1 = GPU1, -1 = BOTH GPUs, -2 = unused/virtual
@@ -380,12 +425,19 @@ struct CfSemaphore {
 struct CfSwapchainSlot {
     CfImage* cfImage = nullptr;
     VkImage realSwapImage0 = VK_NULL_HANDLE;
-    VkImage peerSwapImage1 = VK_NULL_HANDLE;      // GPU1 PURE LOCAL VRAM render target (zero dma_resv coupling!)
+    VkImage peerSwapImage1 = VK_NULL_HANDLE;      // GPU1 render target (OPTIMAL userptr zero-copy-out OR pure VRAM fallback)
     VkDeviceMemory peerSwapMem1 = VK_NULL_HANDLE;
 
-    // Shared page-aligned host RAM buffer imported independently on GPU0 & GPU1 via VK_EXT_external_memory_host!
+    // Direct-to-Userptr OPTIMAL fast path: GPU0 OPTIMAL image bound to the EXACT SAME 2MB THP RAM!
+    bool directUserptrImage = false;
+    VkImage peerSwapImage0 = VK_NULL_HANDLE;
+    VkDeviceMemory peerSwapMem0 = VK_NULL_HANDLE;
+
+    // Shared 2MB-THP RAM buffer imported independently on GPU0 & GPU1 via VK_EXT_external_memory_host (zero dma_resv!)
     void* xferHostPtr = nullptr;
     size_t xferHostBytes = 0;
+    bool xferHostIsMalloc = false;
+    // Fallback 2-copy transfer buffers (only allocated when directUserptrImage == false)
     VkBuffer xferBuf[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceMemory xferMem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
 
@@ -394,12 +446,14 @@ struct CfSwapchainSlot {
     VkSemaphore handoffSem1 = VK_NULL_HANDLE;     // Exportable SYNC_FD on GPU1
     VkSemaphore handoffSem0 = VK_NULL_HANDLE;     // Temporary SYNC_FD import target on GPU0
     VkSemaphore copyDoneSem0 = VK_NULL_HANDLE;    // Signaled by GPU0 copy -> waited by WSI present
-    VkFence copyDoneFence0 = VK_NULL_HANDLE;      // Guards reuse of peerSwapImage1 + xferBuf
+    VkFence copyDoneFence0 = VK_NULL_HANDLE;      // Guards reuse of peerSwapImage1 + xferHostPtr
     bool copyInFlight = false;
 
-    VkCommandBuffer releaseCb1 = VK_NULL_HANDLE;  // GPU1 copy peerSwapImage1 -> xferBuf[1]
-    VkCommandBuffer copyCb0 = VK_NULL_HANDLE;     // GPU0 copy xferBuf[0] -> realSwapImage0
+    VkCommandBuffer releaseCb1 = VK_NULL_HANDLE;  // GPU1 cache-flush (direct) OR copy-out (fallback)
+    VkCommandBuffer copyCb0 = VK_NULL_HANDLE;     // GPU0 copy peerSwapImage0/xferBuf[0] -> realSwapImage0
 
+    uint32_t frameSplitY = 0;        // SFR splitY recorded for the frame in this slot
+    uint32_t recordedCopySplitY = 0; // SFR splitY currently encoded in copyCb0
     int ownerGpu = 0; // 0 = GPU0, 1 = GPU1, -1 = SFR (both)
 };
 
@@ -414,6 +468,16 @@ struct CfSwapchain {
     VkSemaphore spareAcquireSem0 = VK_NULL_HANDLE; // Rotated into slots without per-frame create/destroy!
     uint32_t sfrSplitY = 0;
     bool peerReady = false;
+    bool directPeerActive = false;
+
+    // Dynamic SFR hardware timestamp load balancing
+    VkQueryPool sfrQueryPool[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE}; // 4 queries per slot (0=rpStart,1=rpEnd,2=copyStart,3=copyEnd)
+    float timestampPeriodNs[2] = {1.0f, 1.0f};
+    double emaGpu0Ms = 0.0;
+    double emaGpu1Ms = 0.0;
+    uint64_t sfrFramesSinceAdjust = 0;
+    bool sfrHasOneTimeCb = false;
+    std::vector<bool> sfrQueryWritten;
 };
 
 // =============================================================================
@@ -448,8 +512,11 @@ PFN_vkVoidFunction cf_lookup_physdev_proc(const char* name);
 PFN_vkVoidFunction cf_lookup_device_proc(const char* name);
 
 void cf_sync_all_shadow_memories(CfDevice* dev);
-void cf_defer_destroy(CfDevice* dev, std::function<void()> fn);
+void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld = 0);
+void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll);
 void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll);
+void cf_destroy_defer_fences(CfDevice* dev);
+void cf_run_parallel_gpu1(CfDevice* dev, std::function<void()> gpu1Task, std::function<void()> gpu0Task);
 bool cf_sync_image_hazard(CfDevice* dev, CfQueue* q, CfImage* img, int srcGpu, int dstGpu);
 void cf_report_telemetry_if_due(CfDevice* dev);
 

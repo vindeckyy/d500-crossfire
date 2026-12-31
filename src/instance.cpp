@@ -412,6 +412,13 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDevice(
     auto* dev = new CfDevice();
     set_loader_magic_value(&dev->loaderData);
     dev->physDev = pd;
+    {
+        const auto& cfg = cf_get_config();
+        dev->mode = cfg.mode;
+        dev->hasPeer = pd->hasPeer;
+        dev->trackHazards = (cfg.hazard_sync || cfg.stats);
+        dev->singleGpuRecord = cfg.single_gpu_record;
+    }
 
     for (int g = 0; g < 2; ++g) {
         VkResult r = inst->radv.vkCreateDevice(pd->real[g], &dci, pAllocator, &dev->real[g]);
@@ -447,18 +454,70 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDevice(
         dev->radv[g].vkCreateFence(dev->real[g], &fci, nullptr, &dev->hazardFence[g]);
     }
 
+    // Start persistent peer PSO compilation worker thread in dual-GPU modes
+    if (dev->hasPeer && dev->mode != CfMode::SINGLE) {
+        dev->psoWorkerThread = std::thread([dev]() {
+            std::unique_lock<std::mutex> lk(dev->psoWorkerMutex);
+            while (true) {
+                dev->psoWorkerCv.wait(lk, [dev]() { return dev->psoWorkerBusy || dev->psoWorkerStop; });
+                if (dev->psoWorkerStop && !dev->psoWorkerBusy) break;
+                auto fn = std::move(dev->psoWorkerTask);
+                lk.unlock();
+                if (fn) fn();
+                lk.lock();
+                dev->psoWorkerBusy = false;
+                dev->psoWorkerDoneCv.notify_one();
+            }
+        });
+    }
+
     CF_LOG("Created virtual dual-D500 VkDevice (dev0=%p dev1=%p)", (void*)dev->real[0], (void*)dev->real[1]);
     *pDevice = reinterpret_cast<VkDevice>(dev);
     return VK_SUCCESS;
 }
 
+void cf_run_parallel_gpu1(CfDevice* dev, std::function<void()> gpu1Task, std::function<void()> gpu0Task) {
+    if (!dev->psoWorkerThread.joinable()) {
+        gpu0Task();
+        gpu1Task();
+        return;
+    }
+    // Serialize access to the single peer worker (if multiple app threads compile pipelines at once,
+    // one uses the worker while others run inline cleanly without contention!)
+    std::unique_lock<std::mutex> lk(dev->psoWorkerMutex, std::try_to_lock);
+    if (!lk.owns_lock() || dev->psoWorkerBusy) {
+        if (lk.owns_lock()) lk.unlock();
+        gpu0Task();
+        gpu1Task();
+        return;
+    }
+    dev->psoWorkerTask = std::move(gpu1Task);
+    dev->psoWorkerBusy = true;
+    lk.unlock();
+    dev->psoWorkerCv.notify_one();
+
+    gpu0Task();
+
+    lk.lock();
+    dev->psoWorkerDoneCv.wait(lk, [dev]() { return !dev->psoWorkerBusy; });
+}
+
 VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     if (!device) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
+    if (dev->psoWorkerThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(dev->psoWorkerMutex);
+            dev->psoWorkerStop = true;
+        }
+        dev->psoWorkerCv.notify_one();
+        dev->psoWorkerThread.join();
+    }
     for (int g = 0; g < 2; ++g) {
         if (dev->radv[g].vkDeviceWaitIdle) dev->radv[g].vkDeviceWaitIdle(dev->real[g]);
     }
     cf_flush_deferred_destroys(dev, true);
+    cf_destroy_defer_fences(dev);
     for (int g = 0; g < 2; ++g) {
         if (dev->hazardFence[g]) dev->radv[g].vkDestroyFence(dev->real[g], dev->hazardFence[g], nullptr);
         if (dev->hazardSem[g]) dev->radv[g].vkDestroySemaphore(dev->real[g], dev->hazardSem[g], nullptr);

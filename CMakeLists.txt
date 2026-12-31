@@ -60,7 +60,7 @@ target_include_directories(vulkan_d500_crossfire PRIVATE
 )
 
 target_compile_options(vulkan_d500_crossfire PRIVATE
-    -O2
+    -O3
     -Wall
     -Wextra
     -Wno-unused-parameter

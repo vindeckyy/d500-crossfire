@@ -6,12 +6,63 @@ extern void cf_unwrap_template_data(CfArena& arena, const CfDescriptorUpdateTemp
                                     const void* pData, int gpu, const void** outData);
 
 // =============================================================================
-// Command Pools & Dual Command Buffer Allocation
-// Each virtual CfCommandBuffer owns:
-//   - real[0], real[1]: full command stream for GPU0 & GPU1
-//   - uploadCb[0], uploadCb[1]: upload/transfer/barrier-only mirror for peer GPU
-//     so mid-frame texture/buffer uploads stay synced across both GPUs in AFR!
+// CrossFire-VK v2.0 Command Buffers:
+//   1. Single-GPU AFR Command Recording: On ONE_TIME_SUBMIT primary CBs in AFR,
+//      locks `activeRecordGpu` to the target GPU at first render pass/dispatch ->
+//      cuts driver CPU command-encoding work in HALF (~2x faster CPU path)!
+//   2. Lazy `uploadCb`: Never begins/ends/resets companion upload-mirror CBs
+//      unless an actual mid-frame upload or non-RT texture barrier occurs!
+//   3. Zero-Alloc Hot Paths: Avoids 4KB CfArena on POD draw/scissor/bind calls.
+//   4. Dynamic SFR Timestamp Probes: Measures exact GPU0 vs GPU1 render duration
+//      on SFR swapchain passes to auto-balance the horizontal split line.
 // =============================================================================
+
+static inline void get_gpu_range(const CfCommandBuffer* cb, int& gStart, int& gEnd) {
+    if (cb->activeRecordGpu >= 0) {
+        gStart = cb->activeRecordGpu;
+        gEnd = gStart + 1;
+    } else {
+        gStart = 0;
+        gEnd = 2;
+    }
+}
+
+static inline void maybe_lock_afr_gpu(CfCommandBuffer* cb, int preferredGpu) {
+    if (cb->recordedForGpu >= 0) return;
+    if (!cb->oneTimeSubmit || cb->dev->mode != CfMode::AFR || !cb->dev->hasPeer || !cb->dev->singleGpuRecord)
+        return;
+    int g = (preferredGpu == 0 || preferredGpu == 1)
+            ? preferredGpu
+            : cb->dev->currentAfrGpu.load(std::memory_order_relaxed);
+    cb->activeRecordGpu = g;
+    cb->recordedForGpu = g;
+}
+
+static inline bool can_mirror_upload(const CfCommandBuffer* cb) {
+    return (!cb->inRenderPass && cb->dev->mode == CfMode::AFR && cb->dev->hasPeer && cb->uploadCb[0] != VK_NULL_HANDLE);
+}
+
+static inline void ensure_upload_cb_begun(CfCommandBuffer* cb, int g) {
+    if (cb->uploadCbActive[g] || !cb->uploadCb[g]) return;
+    VkCommandBufferBeginInfo ubi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    ubi.flags = cb->beginFlags;
+    cb->dev->radv[g].vkBeginCommandBuffer(cb->uploadCb[g], &ubi);
+    cb->uploadCbActive[g] = true;
+    cb->uploadCbDirty[g] = true;
+}
+
+// Determine which peer uploadCb(s) should receive mirrored uploads:
+// - If recordedForGpu >= 0, ONLY peer = 1 - recordedForGpu can ever submit uploadCb!
+// - If recordedForGpu == -1, both uploadCb[0] and uploadCb[1] may be needed if a render pass appears later.
+static inline void get_upload_mirror_range(const CfCommandBuffer* cb, int& uStart, int& uEnd) {
+    if (cb->recordedForGpu >= 0) {
+        uStart = 1 - cb->recordedForGpu;
+        uEnd = uStart + 1;
+    } else {
+        uStart = 0;
+        uEnd = 2;
+    }
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateCommandPool(
     VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo,
@@ -38,7 +89,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyCommandPool(
     if (!commandPool) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* cp = reinterpret_cast<CfCommandPool*>(commandPool);
-    if (cf_get_config().mode != CfMode::SINGLE && dev->physDev->hasPeer && !pAllocator) {
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
         cf_defer_destroy(dev, [dev, cp]() {
             for (int g = 0; g < 2; ++g)
                 if (cp->real[g]) dev->radv[g].vkDestroyCommandPool(dev->real[g], cp->real[g], nullptr);
@@ -61,9 +112,15 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandPool(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* cp = reinterpret_cast<CfCommandPool*>(commandPool);
     VkResult res = VK_SUCCESS;
-    for (int g = 0; g < 2; ++g) {
+    int gEnd = (dev->mode == CfMode::SINGLE) ? 1 : 2;
+    for (int g = 0; g < gEnd; ++g) {
         VkResult r = dev->radv[g].vkResetCommandPool(dev->real[g], cp->real[g], flags);
         if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+    }
+    std::lock_guard<std::mutex> lock(cp->mutex);
+    for (auto* cb : cp->allocated) {
+        cb->uploadCbActive[0] = cb->uploadCbActive[1] = false;
+        cb->uploadCbDirty[0] = cb->uploadCbDirty[1] = false;
     }
     return res;
 }
@@ -88,8 +145,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateCommandBuffers(
         return r1;
     }
 
-    // Allocate companion upload-mirror primary CBs for primary CBs
-    if (pAllocateInfo->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+    // Companion lazy upload-mirror primary CBs (only needed in AFR mode!)
+    if (pAllocateInfo->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && dev->mode == CfMode::AFR && dev->hasPeer) {
         ai.commandPool = cp->real[0];
         dev->radv[0].vkAllocateCommandBuffers(dev->real[0], &ai, up0.data());
         ai.commandPool = cp->real[1];
@@ -138,30 +195,45 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeCommandBuffers(
     if (!r1.empty()) dev->radv[1].vkFreeCommandBuffers(dev->real[1], cp->real[1], (uint32_t)r1.size(), r1.data());
 }
 
-static void reset_cb_state(CfCommandBuffer* cb) {
+static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->recording = false;
+    cb->oneTimeSubmit = false;
+    cb->uploadCbActive[0] = false;
+    cb->uploadCbActive[1] = false;
+    cb->beginFlags = 0;
+    cb->activeRecordGpu = -1;
+    cb->recordedForGpu = -1;
     cb->inRenderPass = false;
     cb->currentPassIsSwapchain = false;
     cb->currentPassSfrEligible = false;
+    cb->sfrTimestampActive = false;
+    cb->sfrTimestampSlot = 0;
     cb->currentPassExtent = {0, 0};
     cb->hasDrawOrDispatch = false;
     cb->hasUploadCommands = false;
     cb->touchesSwapchain = false;
     cb->swapchainImageIndex = -1;
     cb->targetSwapchain = nullptr;
-    cb->writtenImages.clear();
-    cb->readImages.clear();
+    if (!cb->writtenImages.empty()) cb->writtenImages.clear();
+    if (!cb->readImages.empty()) cb->readImages.clear();
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandBuffer(
     VkCommandBuffer commandBuffer, VkCommandBufferResetFlags flags) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    bool dirty0 = cb->uploadCbDirty[0];
+    bool dirty1 = cb->uploadCbDirty[1];
     reset_cb_state(cb);
+    cb->uploadCbDirty[0] = false;
+    cb->uploadCbDirty[1] = false;
+
+    int gEnd = (cb->dev->mode == CfMode::SINGLE) ? 1 : 2;
     VkResult res = VK_SUCCESS;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = 0; g < gEnd; ++g) {
         VkResult r = cb->dev->radv[g].vkResetCommandBuffer(cb->real[g], flags);
         if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
-        if (cb->uploadCb[g]) cb->dev->radv[g].vkResetCommandBuffer(cb->uploadCb[g], flags);
+        bool wasDirty = (g == 0) ? dirty0 : dirty1;
+        if (wasDirty && cb->uploadCb[g]) cb->dev->radv[g].vkResetCommandBuffer(cb->uploadCb[g], flags);
     }
     return res;
 }
@@ -171,17 +243,33 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkBeginCommandBuffer(
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     reset_cb_state(cb);
     cb->recording = true;
+    cb->beginFlags = pBeginInfo->flags;
+    cb->oneTimeSubmit = (cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) &&
+                        ((pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0);
 
+    // SINGLE mode: record ONLY on GPU0! Zero GPU1 work!
+    if (cb->dev->mode == CfMode::SINGLE || !cb->dev->hasPeer) {
+        cb->activeRecordGpu = 0;
+        cb->recordedForGpu = 0;
+        if (!pBeginInfo->pInheritanceInfo && !pBeginInfo->pNext) {
+            return cb->dev->radv[0].vkBeginCommandBuffer(cb->real[0], pBeginInfo);
+        }
+        CfArena arena;
+        const auto* u = cf_unwrap_VkCommandBufferBeginInfo(arena, pBeginInfo, 0);
+        return cb->dev->radv[0].vkBeginCommandBuffer(cb->real[0], u);
+    }
+
+    // Dual-GPU mode: begin real[0] & real[1]; keep uploadCb[0..1] LAZY until an upload happens!
+    if (!pBeginInfo->pInheritanceInfo && !pBeginInfo->pNext) {
+        VkResult r0 = cb->dev->radv[0].vkBeginCommandBuffer(cb->real[0], pBeginInfo);
+        if (r0 != VK_SUCCESS) return r0;
+        return cb->dev->radv[1].vkBeginCommandBuffer(cb->real[1], pBeginInfo);
+    }
     CfArena arena;
     for (int g = 0; g < 2; ++g) {
         const auto* u = cf_unwrap_VkCommandBufferBeginInfo(arena, pBeginInfo, g);
         VkResult r = cb->dev->radv[g].vkBeginCommandBuffer(cb->real[g], u);
         if (r != VK_SUCCESS) return r;
-        if (cb->uploadCb[g]) {
-            VkCommandBufferBeginInfo ubi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-            ubi.flags = pBeginInfo->flags;
-            cb->dev->radv[g].vkBeginCommandBuffer(cb->uploadCb[g], &ubi);
-        }
     }
     return VK_SUCCESS;
 }
@@ -189,20 +277,28 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkBeginCommandBuffer(
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->recording = false;
+
+    if (cb->dev->mode == CfMode::SINGLE || !cb->dev->hasPeer) {
+        return cb->dev->radv[0].vkEndCommandBuffer(cb->real[0]);
+    }
+
     VkResult res = VK_SUCCESS;
     for (int g = 0; g < 2; ++g) {
         VkResult r = cb->dev->radv[g].vkEndCommandBuffer(cb->real[g]);
         if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
-        if (cb->uploadCb[g]) cb->dev->radv[g].vkEndCommandBuffer(cb->uploadCb[g]);
+        if (cb->uploadCbActive[g]) {
+            cb->dev->radv[g].vkEndCommandBuffer(cb->uploadCb[g]);
+            cb->uploadCbActive[g] = false;
+        }
     }
     return res;
 }
 
 // =============================================================================
-// SFR Half-Screen Rect Clamping Helper
+// SFR Half-Screen Rect Clamping & Timestamp Helpers
 // =============================================================================
 
-static VkRect2D clamp_rect_for_sfr(const VkRect2D& r, uint32_t H, uint32_t splitY, int gpu) {
+static inline VkRect2D clamp_rect_for_sfr(const VkRect2D& r, uint32_t H, uint32_t splitY, int gpu) {
     int32_t y0 = r.offset.y;
     int32_t y1 = r.offset.y + (int32_t)r.extent.height;
     int32_t band0 = (gpu == 0) ? 0 : (int32_t)splitY;
@@ -220,14 +316,52 @@ static VkRect2D clamp_rect_for_sfr(const VkRect2D& r, uint32_t H, uint32_t split
     return out;
 }
 
-static uint32_t get_sfr_split_y(CfCommandBuffer* cb) {
-    if (cb->targetSwapchain && cb->targetSwapchain->sfrSplitY > 0)
-        return cb->targetSwapchain->sfrSplitY;
+static inline uint32_t get_sfr_split_y(CfCommandBuffer* cb) {
+    if (cb->targetSwapchain) {
+        if (cb->swapchainImageIndex >= 0 && cb->swapchainImageIndex < (int)cb->targetSwapchain->slots.size()) {
+            uint32_t sy = cb->targetSwapchain->slots[cb->swapchainImageIndex].frameSplitY;
+            if (sy > 0 && sy < cb->currentPassExtent.height) return sy;
+        }
+        if (cb->targetSwapchain->sfrSplitY > 0 && cb->targetSwapchain->sfrSplitY < cb->currentPassExtent.height)
+            return cb->targetSwapchain->sfrSplitY;
+    }
     uint32_t h = cb->currentPassExtent.height;
     return std::max(1u, std::min(h - 1, (uint32_t)(h * cf_get_config().sfr_split)));
 }
 
-static void record_unique_img(std::vector<CfImage*>& vec, CfImage* img) {
+static inline void maybe_begin_sfr_timestamps(CfCommandBuffer* cb) {
+    cb->sfrTimestampActive = false;
+    if (!cb->currentPassSfrEligible || !cb->targetSwapchain || cb->swapchainImageIndex < 0) return;
+    auto* sc = cb->targetSwapchain;
+    if (cb->oneTimeSubmit) sc->sfrHasOneTimeCb = true;
+    // Stamp slot.frameSplitY so copyCb0 ALWAYS matches the exact split used during recording!
+    uint32_t idx = (uint32_t)cb->swapchainImageIndex;
+    if (idx < sc->slots.size()) {
+        sc->slots[idx].frameSplitY = sc->sfrSplitY;
+    }
+    if (!sc->sfrQueryPool[0] || !sc->sfrQueryPool[1] || !cb->oneTimeSubmit) return;
+    for (int g = 0; g < 2; ++g) {
+        cb->dev->radv[g].vkCmdResetQueryPool(cb->real[g], sc->sfrQueryPool[g], idx * 4, 2);
+        cb->dev->radv[g].vkCmdWriteTimestamp(cb->real[g], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                             sc->sfrQueryPool[g], idx * 4 + 0);
+    }
+    cb->sfrTimestampActive = true;
+    cb->sfrTimestampSlot = idx;
+}
+
+static inline void maybe_end_sfr_timestamps(CfCommandBuffer* cb) {
+    if (!cb->sfrTimestampActive || !cb->targetSwapchain) return;
+    auto* sc = cb->targetSwapchain;
+    uint32_t idx = cb->sfrTimestampSlot;
+    for (int g = 0; g < 2; ++g) {
+        cb->dev->radv[g].vkCmdWriteTimestamp(cb->real[g], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                             sc->sfrQueryPool[g], idx * 4 + 1);
+    }
+    if (idx < sc->sfrQueryWritten.size()) sc->sfrQueryWritten[idx] = true;
+    cb->sfrTimestampActive = false;
+}
+
+static inline void record_unique_img(std::vector<CfImage*>& vec, CfImage* img) {
     if (!img || img->isSwapchain) return;
     if (std::find(vec.begin(), vec.end(), img) == vec.end())
         vec.push_back(img);
@@ -247,46 +381,73 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass(
     cb->currentPassExtent = {fb ? fb->width : pRenderPassBegin->renderArea.extent.width,
                              fb ? fb->height : pRenderPassBegin->renderArea.extent.height};
 
+    int preferredGpu = -1;
     if (fb && fb->isSwapchain) {
         cb->touchesSwapchain = true;
         cb->swapchainImageIndex = fb->swapchainImageIndex;
         cb->targetSwapchain = fb->swapchain;
-    }
-
-    // Track non-swapchain attachment writes/reads for hazard detection
-    if (fb && rp) {
-        for (size_t i = 0; i < fb->attachments.size(); ++i) {
-            CfImage* img = fb->attachments[i];
-            if (!img || img->isSwapchain) continue;
-            if (i < rp->attachmentLoadOps.size() && rp->attachmentLoadOps[i] == VK_ATTACHMENT_LOAD_OP_LOAD) {
-                record_unique_img(cb->readImages, img);
-            }
-            if (i < rp->attachmentStoreOps.size() && rp->attachmentStoreOps[i] == VK_ATTACHMENT_STORE_OP_STORE) {
-                record_unique_img(cb->writtenImages, img);
-            }
+        if (fb->swapchain && fb->swapchainImageIndex >= 0 &&
+            fb->swapchainImageIndex < (int)fb->swapchain->slots.size()) {
+            preferredGpu = fb->swapchain->slots[fb->swapchainImageIndex].ownerGpu;
         }
     }
 
-    // Also inspect imageless framebuffer attachments in pNext (VkRenderPassAttachmentBeginInfo)
-    for (auto* p = reinterpret_cast<const VkBaseInStructure*>(pRenderPassBegin->pNext); p; p = p->pNext) {
-        if (p->sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
-            auto* abi = reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(p);
-            for (uint32_t i = 0; i < abi->attachmentCount; ++i) {
-                auto* iv = reinterpret_cast<CfImageView*>(abi->pAttachments[i]);
-                if (iv && iv->image && iv->image->isSwapchain) {
-                    cb->currentPassIsSwapchain = true;
-                    cb->touchesSwapchain = true;
-                    cb->swapchainImageIndex = iv->image->swapchainIndex;
-                    cb->targetSwapchain = iv->image->swapchain;
+    if (cb->dev->trackHazards && fb && rp) {
+        for (size_t i = 0; i < fb->attachments.size(); ++i) {
+            CfImage* img = fb->attachments[i];
+            if (!img || img->isSwapchain) continue;
+            if (i < rp->attachmentLoadOps.size() && rp->attachmentLoadOps[i] == VK_ATTACHMENT_LOAD_OP_LOAD)
+                record_unique_img(cb->readImages, img);
+            if (i < rp->attachmentStoreOps.size() && rp->attachmentStoreOps[i] == VK_ATTACHMENT_STORE_OP_STORE)
+                record_unique_img(cb->writtenImages, img);
+        }
+    }
+
+    if (pRenderPassBegin->pNext) {
+        for (auto* p = reinterpret_cast<const VkBaseInStructure*>(pRenderPassBegin->pNext); p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
+                auto* abi = reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(p);
+                for (uint32_t i = 0; i < abi->attachmentCount; ++i) {
+                    auto* iv = reinterpret_cast<CfImageView*>(abi->pAttachments[i]);
+                    if (iv && iv->image && iv->image->isSwapchain) {
+                        cb->currentPassIsSwapchain = true;
+                        cb->touchesSwapchain = true;
+                        cb->swapchainImageIndex = iv->image->swapchainIndex;
+                        cb->targetSwapchain = iv->image->swapchain;
+                        if (iv->image->swapchain && iv->image->swapchainIndex >= 0 &&
+                            iv->image->swapchainIndex < (int)iv->image->swapchain->slots.size()) {
+                            preferredGpu = iv->image->swapchain->slots[iv->image->swapchainIndex].ownerGpu;
+                        }
+                    }
                 }
             }
         }
     }
 
-    cb->currentPassSfrEligible = (cf_get_config().mode == CfMode::SFR && cb->currentPassIsSwapchain && cb->currentPassExtent.height >= 4);
+    // Lock single-GPU AFR recording BEFORE calling vkCmdBeginRenderPass!
+    maybe_lock_afr_gpu(cb, preferredGpu);
+
+    cb->currentPassSfrEligible = (cb->dev->mode == CfMode::SFR && cb->currentPassIsSwapchain && cb->currentPassExtent.height >= 4);
+    maybe_begin_sfr_timestamps(cb);
+
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+
+    if (!pRenderPassBegin->pNext) {
+        for (int g = gStart; g < gEnd; ++g) {
+            VkRenderPassBeginInfo bi = *pRenderPassBegin;
+            bi.renderPass = rp ? rp->real[g] : VK_NULL_HANDLE;
+            bi.framebuffer = fb ? fb->real[g] : VK_NULL_HANDLE;
+            if (cb->currentPassSfrEligible) {
+                bi.renderArea = clamp_rect_for_sfr(bi.renderArea, cb->currentPassExtent.height, get_sfr_split_y(cb), g);
+            }
+            cb->dev->radv[g].vkCmdBeginRenderPass(cb->real[g], &bi, contents);
+        }
+        return;
+    }
 
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         VkRenderPassBeginInfo bi = *cf_unwrap_VkRenderPassBeginInfo(arena, pRenderPassBegin, g);
         if (cb->currentPassSfrEligible) {
             bi.renderArea = clamp_rect_for_sfr(bi.renderArea, cb->currentPassExtent.height, get_sfr_split_y(cb), g);
@@ -303,15 +464,24 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass2(
     cb->currentPassIsSwapchain = (fb && fb->isSwapchain);
     cb->currentPassExtent = {fb ? fb->width : pRenderPassBegin->renderArea.extent.width,
                              fb ? fb->height : pRenderPassBegin->renderArea.extent.height};
+    int preferredGpu = -1;
     if (fb && fb->isSwapchain) {
         cb->touchesSwapchain = true;
         cb->swapchainImageIndex = fb->swapchainImageIndex;
         cb->targetSwapchain = fb->swapchain;
+        if (fb->swapchain && fb->swapchainImageIndex >= 0 &&
+            fb->swapchainImageIndex < (int)fb->swapchain->slots.size()) {
+            preferredGpu = fb->swapchain->slots[fb->swapchainImageIndex].ownerGpu;
+        }
     }
-    cb->currentPassSfrEligible = (cf_get_config().mode == CfMode::SFR && cb->currentPassIsSwapchain && cb->currentPassExtent.height >= 4);
+    maybe_lock_afr_gpu(cb, preferredGpu);
+    cb->currentPassSfrEligible = (cb->dev->mode == CfMode::SFR && cb->currentPassIsSwapchain && cb->currentPassExtent.height >= 4);
+    maybe_begin_sfr_timestamps(cb);
 
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         VkRenderPassBeginInfo bi = *cf_unwrap_VkRenderPassBeginInfo(arena, pRenderPassBegin, g);
         if (cb->currentPassSfrEligible) {
             bi.renderArea = clamp_rect_for_sfr(bi.renderArea, cb->currentPassExtent.height, get_sfr_split_y(cb), g);
@@ -327,21 +497,27 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderPass2KHR(
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
+        cb->dev->radv[g].vkCmdEndRenderPass(cb->real[g]);
+    maybe_end_sfr_timestamps(cb);
     cb->inRenderPass = false;
     cb->currentPassIsSwapchain = false;
     cb->currentPassSfrEligible = false;
-    for (int g = 0; g < 2; ++g)
-        cb->dev->radv[g].vkCmdEndRenderPass(cb->real[g]);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderPass2(
     VkCommandBuffer commandBuffer, const VkSubpassEndInfo* pSubpassEndInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
+        cb->dev->radv[g].vkCmdEndRenderPass2(cb->real[g], pSubpassEndInfo);
+    maybe_end_sfr_timestamps(cb);
     cb->inRenderPass = false;
     cb->currentPassIsSwapchain = false;
     cb->currentPassSfrEligible = false;
-    for (int g = 0; g < 2; ++g)
-        cb->dev->radv[g].vkCmdEndRenderPass2(cb->real[g], pSubpassEndInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderPass2KHR(
@@ -351,13 +527,17 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderPass2KHR(
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents contents) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    for (int g = 0; g < 2; ++g) cb->dev->radv[g].vkCmdNextSubpass(cb->real[g], contents);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) cb->dev->radv[g].vkCmdNextSubpass(cb->real[g], contents);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdNextSubpass2(
     VkCommandBuffer commandBuffer, const VkSubpassBeginInfo* pSubpassBeginInfo, const VkSubpassEndInfo* pSubpassEndInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    for (int g = 0; g < 2; ++g) cb->dev->radv[g].vkCmdNextSubpass2(cb->real[g], pSubpassBeginInfo, pSubpassEndInfo);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) cb->dev->radv[g].vkCmdNextSubpass2(cb->real[g], pSubpassBeginInfo, pSubpassEndInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdNextSubpass2KHR(
@@ -372,6 +552,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRendering(
     cb->currentPassIsSwapchain = false;
     cb->currentPassExtent = pRenderingInfo->renderArea.extent;
 
+    int preferredGpu = -1;
     for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
         const auto& att = pRenderingInfo->pColorAttachments[i];
         auto* iv = reinterpret_cast<CfImageView*>(att.imageView);
@@ -381,16 +562,24 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRendering(
                 cb->touchesSwapchain = true;
                 cb->swapchainImageIndex = iv->image->swapchainIndex;
                 cb->targetSwapchain = iv->image->swapchain;
-            } else {
+                if (iv->image->swapchain && iv->image->swapchainIndex >= 0 &&
+                    iv->image->swapchainIndex < (int)iv->image->swapchain->slots.size()) {
+                    preferredGpu = iv->image->swapchain->slots[iv->image->swapchainIndex].ownerGpu;
+                }
+            } else if (cb->dev->trackHazards) {
                 if (att.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) record_unique_img(cb->readImages, iv->image);
                 if (att.storeOp == VK_ATTACHMENT_STORE_OP_STORE) record_unique_img(cb->writtenImages, iv->image);
             }
         }
     }
-    cb->currentPassSfrEligible = (cf_get_config().mode == CfMode::SFR && cb->currentPassIsSwapchain && cb->currentPassExtent.height >= 4);
+    maybe_lock_afr_gpu(cb, preferredGpu);
+    cb->currentPassSfrEligible = (cb->dev->mode == CfMode::SFR && cb->currentPassIsSwapchain && cb->currentPassExtent.height >= 4);
+    maybe_begin_sfr_timestamps(cb);
 
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         VkRenderingInfo ri = *cf_unwrap_VkRenderingInfo(arena, pRenderingInfo, g);
         if (cb->currentPassSfrEligible) {
             ri.renderArea = clamp_rect_for_sfr(ri.renderArea, cb->currentPassExtent.height, get_sfr_split_y(cb), g);
@@ -406,10 +595,13 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginRenderingKHR(
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) cb->dev->radv[g].vkCmdEndRendering(cb->real[g]);
+    maybe_end_sfr_timestamps(cb);
     cb->inRenderPass = false;
     cb->currentPassIsSwapchain = false;
     cb->currentPassSfrEligible = false;
-    for (int g = 0; g < 2; ++g) cb->dev->radv[g].vkCmdEndRendering(cb->real[g]);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderingKHR(VkCommandBuffer commandBuffer) {
@@ -417,40 +609,52 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndRenderingKHR(VkCommandBuffer commandBuffer
 }
 
 // =============================================================================
-// SFR Scissor & Pipeline Bind Hooks
+// SFR Scissor & Pipeline Bind Hooks (Zero-Arena Fast Path!)
 // =============================================================================
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetScissor(
     VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    CfArena arena;
-    for (int g = 0; g < 2; ++g) {
-        if (cb->currentPassSfrEligible && scissorCount > 0) {
-            VkRect2D* clamped = arena.alloc<VkRect2D>(scissorCount);
-            uint32_t splitY = get_sfr_split_y(cb);
-            for (uint32_t i = 0; i < scissorCount; ++i)
-                clamped[i] = clamp_rect_for_sfr(pScissors[i], cb->currentPassExtent.height, splitY, g);
-            cb->dev->radv[g].vkCmdSetScissor(cb->real[g], firstScissor, scissorCount, clamped);
-        } else {
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+
+    if (!cb->currentPassSfrEligible || scissorCount == 0) {
+        for (int g = gStart; g < gEnd; ++g)
             cb->dev->radv[g].vkCmdSetScissor(cb->real[g], firstScissor, scissorCount, pScissors);
-        }
+        return;
+    }
+
+    VkRect2D stackClamped[8];
+    CfArena arena;
+    VkRect2D* clamped = (scissorCount <= 8) ? stackClamped : arena.alloc<VkRect2D>(scissorCount);
+    uint32_t splitY = get_sfr_split_y(cb);
+    for (int g = gStart; g < gEnd; ++g) {
+        for (uint32_t i = 0; i < scissorCount; ++i)
+            clamped[i] = clamp_rect_for_sfr(pScissors[i], cb->currentPassExtent.height, splitY, g);
+        cb->dev->radv[g].vkCmdSetScissor(cb->real[g], firstScissor, scissorCount, clamped);
     }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetScissorWithCount(
     VkCommandBuffer commandBuffer, uint32_t scissorCount, const VkRect2D* pScissors) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    CfArena arena;
-    for (int g = 0; g < 2; ++g) {
-        if (cb->currentPassSfrEligible && scissorCount > 0) {
-            VkRect2D* clamped = arena.alloc<VkRect2D>(scissorCount);
-            uint32_t splitY = get_sfr_split_y(cb);
-            for (uint32_t i = 0; i < scissorCount; ++i)
-                clamped[i] = clamp_rect_for_sfr(pScissors[i], cb->currentPassExtent.height, splitY, g);
-            cb->dev->radv[g].vkCmdSetScissorWithCount(cb->real[g], scissorCount, clamped);
-        } else {
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+
+    if (!cb->currentPassSfrEligible || scissorCount == 0) {
+        for (int g = gStart; g < gEnd; ++g)
             cb->dev->radv[g].vkCmdSetScissorWithCount(cb->real[g], scissorCount, pScissors);
-        }
+        return;
+    }
+
+    VkRect2D stackClamped[8];
+    CfArena arena;
+    VkRect2D* clamped = (scissorCount <= 8) ? stackClamped : arena.alloc<VkRect2D>(scissorCount);
+    uint32_t splitY = get_sfr_split_y(cb);
+    for (int g = gStart; g < gEnd; ++g) {
+        for (uint32_t i = 0; i < scissorCount; ++i)
+            clamped[i] = clamp_rect_for_sfr(pScissors[i], cb->currentPassExtent.height, splitY, g);
+        cb->dev->radv[g].vkCmdSetScissorWithCount(cb->real[g], scissorCount, clamped);
     }
 }
 
@@ -463,7 +667,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindPipeline(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     auto* cp = reinterpret_cast<CfPipeline*>(pipeline);
-    for (int g = 0; g < 2; ++g) {
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         cb->dev->radv[g].vkCmdBindPipeline(cb->real[g], pipelineBindPoint, cp ? cp->real[g] : VK_NULL_HANDLE);
     }
     if (cp && cp->forcedDynamicScissor && !cp->staticScissors.empty()) {
@@ -472,7 +678,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindPipeline(
 }
 
 // =============================================================================
-// Descriptor Binding (Hazard Read Tracking)
+// Descriptor Binding (Fast Stack Unwrap + Optional Hazard Tracking)
 // =============================================================================
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
@@ -480,17 +686,34 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
     uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets,
     uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    for (uint32_t i = 0; i < descriptorSetCount; ++i) {
-        auto* ds = reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]);
-        if (!ds) continue;
-        for (auto* img : ds->sampledImages) record_unique_img(cb->readImages, img);
-        for (auto* img : ds->storageImages) {
-            record_unique_img(cb->readImages, img);
-            record_unique_img(cb->writtenImages, img);
+    if (cb->dev->trackHazards) {
+        for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+            auto* ds = reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]);
+            if (!ds) continue;
+            for (auto* img : ds->sampledImages) record_unique_img(cb->readImages, img);
+            for (auto* img : ds->storageImages) {
+                record_unique_img(cb->readImages, img);
+                record_unique_img(cb->writtenImages, img);
+            }
         }
     }
+
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    if (descriptorSetCount <= 8) {
+        VkDescriptorSet stackSets[8];
+        for (int g = gStart; g < gEnd; ++g) {
+            for (uint32_t i = 0; i < descriptorSetCount; ++i)
+                stackSets[i] = cf_unwrap_handle(pDescriptorSets[i], g);
+            cb->dev->radv[g].vkCmdBindDescriptorSets(
+                cb->real[g], pipelineBindPoint, cf_unwrap_handle(layout, g),
+                firstSet, descriptorSetCount, stackSets, dynamicOffsetCount, pDynamicOffsets);
+        }
+        return;
+    }
+
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const auto* sets = cf_unwrap_handle_array(arena, pDescriptorSets, descriptorSetCount, g);
         cb->dev->radv[g].vkCmdBindDescriptorSets(
             cb->real[g], pipelineBindPoint, cf_unwrap_handle(layout, g),
@@ -501,8 +724,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets2(
     VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo* pInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const auto* u = cf_unwrap_VkBindDescriptorSetsInfo(arena, pInfo, g);
         cb->dev->radv[g].vkCmdBindDescriptorSets2(cb->real[g], u);
     }
@@ -517,8 +742,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSet(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
     uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         auto* uw = arena.alloc<VkWriteDescriptorSet>(descriptorWriteCount);
         for (uint32_t i = 0; i < descriptorWriteCount; ++i)
             uw[i] = *cf_unwrap_VkWriteDescriptorSet(arena, &pDescriptorWrites[i], g);
@@ -531,8 +758,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetKHR(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
     uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         auto* uw = arena.alloc<VkWriteDescriptorSet>(descriptorWriteCount);
         for (uint32_t i = 0; i < descriptorWriteCount; ++i)
             uw[i] = *cf_unwrap_VkWriteDescriptorSet(arena, &pDescriptorWrites[i], g);
@@ -546,8 +775,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetWithTemplate(
     VkPipelineLayout layout, uint32_t set, const void* pData) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     auto* tpl = reinterpret_cast<CfDescriptorUpdateTemplate*>(descriptorUpdateTemplate);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const void* uData = nullptr;
         cf_unwrap_template_data(arena, tpl, pData, g, &uData);
         cb->dev->radv[g].vkCmdPushDescriptorSetWithTemplate(
@@ -560,8 +791,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetWithTemplateKHR(
     VkPipelineLayout layout, uint32_t set, const void* pData) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     auto* tpl = reinterpret_cast<CfDescriptorUpdateTemplate*>(descriptorUpdateTemplate);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const void* uData = nullptr;
         cf_unwrap_template_data(arena, tpl, pData, g, &uData);
         cb->dev->radv[g].vkCmdPushDescriptorSetWithTemplateKHR(
@@ -570,7 +803,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetWithTemplateKHR(
 }
 
 // =============================================================================
-// Draw & Dispatch Hooks (Marks CB as Render/Compute Work!)
+// Draw & Dispatch Hooks (Single-GPU AFR Fast Path!)
 // =============================================================================
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdDraw(
@@ -578,7 +811,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDraw(
     uint32_t firstVertex, uint32_t firstInstance) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    for (int g = 0; g < 2; ++g)
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdDraw(cb->real[g], vertexCount, instanceCount, firstVertex, firstInstance);
 }
 
@@ -587,7 +822,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexed(
     uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    for (int g = 0; g < 2; ++g)
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdDrawIndexed(cb->real[g], indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 
@@ -595,7 +832,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndirect(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    for (int g = 0; g < 2; ++g)
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdDrawIndirect(cb->real[g], cf_unwrap_handle(buffer, g), offset, drawCount, stride);
 }
 
@@ -603,7 +842,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexedIndirect(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    for (int g = 0; g < 2; ++g)
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdDrawIndexedIndirect(cb->real[g], cf_unwrap_handle(buffer, g), offset, drawCount, stride);
 }
 
@@ -612,7 +853,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndirectCount(
     VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    for (int g = 0; g < 2; ++g)
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdDrawIndirectCount(cb->real[g], cf_unwrap_handle(buffer, g), offset,
             cf_unwrap_handle(countBuffer, g), countBufferOffset, maxDrawCount, stride);
 }
@@ -630,7 +873,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexedIndirectCount(
     VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    for (int g = 0; g < 2; ++g)
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdDrawIndexedIndirectCount(cb->real[g], cf_unwrap_handle(buffer, g), offset,
             cf_unwrap_handle(countBuffer, g), countBufferOffset, maxDrawCount, stride);
 }
@@ -647,14 +892,20 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDispatch(
     VkCommandBuffer commandBuffer, uint32_t x, uint32_t y, uint32_t z) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    for (int g = 0; g < 2; ++g) cb->dev->radv[g].vkCmdDispatch(cb->real[g], x, y, z);
+    maybe_lock_afr_gpu(cb, -1);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) cb->dev->radv[g].vkCmdDispatch(cb->real[g], x, y, z);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdDispatchIndirect(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    for (int g = 0; g < 2; ++g)
+    maybe_lock_afr_gpu(cb, -1);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdDispatchIndirect(cb->real[g], cf_unwrap_handle(buffer, g), offset);
 }
 
@@ -662,7 +913,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDispatchBase(
     VkCommandBuffer commandBuffer, uint32_t bx, uint32_t by, uint32_t bz, uint32_t x, uint32_t y, uint32_t z) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     cb->hasDrawOrDispatch = true;
-    for (int g = 0; g < 2; ++g) cb->dev->radv[g].vkCmdDispatchBase(cb->real[g], bx, by, bz, x, y, z);
+    maybe_lock_afr_gpu(cb, -1);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) cb->dev->radv[g].vkCmdDispatchBase(cb->real[g], bx, by, bz, x, y, z);
 }
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdDispatchBaseKHR(
     VkCommandBuffer cb, uint32_t bx, uint32_t by, uint32_t bz, uint32_t x, uint32_t y, uint32_t z) {
@@ -670,7 +924,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDispatchBaseKHR(
 }
 
 // =============================================================================
-// Transfer & Barrier Hooks (Mirrors Asset Uploads into uploadCb[0..1]!)
+// Transfer & Barrier Hooks (Lazy uploadCb Mirroring!)
 // =============================================================================
 
 static inline VkImageLayout remap_barrier_layout_gpu1(CfImage* img, VkImageLayout l) {
@@ -685,25 +939,40 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBuffer(
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     auto* src = reinterpret_cast<CfBuffer*>(srcBuffer);
     auto* dst = reinterpret_cast<CfBuffer*>(dstBuffer);
-    // Mirror uploads from host-visible staging or non-render buffers into uploadCb!
-    bool isUpload = (!cb->inRenderPass && cb->uploadCb[0] != VK_NULL_HANDLE);
-    if (isUpload) cb->hasUploadCommands = true;
-    for (int g = 0; g < 2; ++g) {
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         cb->dev->radv[g].vkCmdCopyBuffer(cb->real[g], src->real[g], dst->real[g], regionCount, pRegions);
-        if (isUpload)
+    }
+    if (can_mirror_upload(cb)) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
             cb->dev->radv[g].vkCmdCopyBuffer(cb->uploadCb[g], src->real[g], dst->real[g], regionCount, pRegions);
+        }
     }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2* pCopyBufferInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    bool isUpload = (!cb->inRenderPass && cb->uploadCb[0] != VK_NULL_HANDLE);
-    if (isUpload) cb->hasUploadCommands = true;
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const auto* u = cf_unwrap_VkCopyBufferInfo2(arena, pCopyBufferInfo, g);
         cb->dev->radv[g].vkCmdCopyBuffer2(cb->real[g], u);
-        if (isUpload) cb->dev->radv[g].vkCmdCopyBuffer2(cb->uploadCb[g], u);
+    }
+    if (can_mirror_upload(cb)) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            const auto* u = cf_unwrap_VkCopyBufferInfo2(arena, pCopyBufferInfo, g);
+            cb->dev->radv[g].vkCmdCopyBuffer2(cb->uploadCb[g], u);
+        }
     }
 }
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBuffer2KHR(VkCommandBuffer cb, const VkCopyBufferInfo2* info) {
@@ -720,13 +989,21 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBufferToImage(
         cb->swapchainImageIndex = dst->swapchainIndex;
         cb->targetSwapchain = dst->swapchain;
     }
-    bool isUpload = (!cb->inRenderPass && cb->uploadCb[0] && dst && !dst->isSwapchain);
-    if (isUpload) cb->hasUploadCommands = true;
-    for (int g = 0; g < 2; ++g) {
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         VkImageLayout l = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
         cb->dev->radv[g].vkCmdCopyBufferToImage(cb->real[g], cf_unwrap_handle(srcBuffer, g), dst->real[g], l, regionCount, pRegions);
-        if (isUpload)
+    }
+    if (can_mirror_upload(cb) && dst && !dst->isSwapchain) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            VkImageLayout l = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
             cb->dev->radv[g].vkCmdCopyBufferToImage(cb->uploadCb[g], cf_unwrap_handle(srcBuffer, g), dst->real[g], l, regionCount, pRegions);
+        }
     }
 }
 
@@ -736,14 +1013,25 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBufferToImage2(
     auto* dst = reinterpret_cast<CfImage*>(pInfo->dstImage);
     if (dst && dst->isSwapchain) {
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
+        if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
+            maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     }
-    bool isUpload = (!cb->inRenderPass && cb->uploadCb[0] && dst && !dst->isSwapchain);
-    if (isUpload) cb->hasUploadCommands = true;
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const auto* u = cf_unwrap_VkCopyBufferToImageInfo2(arena, pInfo, g);
         cb->dev->radv[g].vkCmdCopyBufferToImage2(cb->real[g], u);
-        if (isUpload) cb->dev->radv[g].vkCmdCopyBufferToImage2(cb->uploadCb[g], u);
+    }
+    if (can_mirror_upload(cb) && dst && !dst->isSwapchain) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            const auto* u = cf_unwrap_VkCopyBufferToImageInfo2(arena, pInfo, g);
+            cb->dev->radv[g].vkCmdCopyBufferToImage2(cb->uploadCb[g], u);
+        }
     }
 }
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBufferToImage2KHR(VkCommandBuffer cb, const VkCopyBufferToImageInfo2* pInfo) {
@@ -755,7 +1043,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImageToBuffer(
     VkBuffer dstBuffer, uint32_t regionCount, const VkBufferImageCopy* pRegions) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     auto* src = reinterpret_cast<CfImage*>(srcImage);
-    for (int g = 0; g < 2; ++g) {
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         VkImageLayout l = (g == 1) ? remap_barrier_layout_gpu1(src, srcImageLayout) : srcImageLayout;
         cb->dev->radv[g].vkCmdCopyImageToBuffer(cb->real[g], src->real[g], l, cf_unwrap_handle(dstBuffer, g), regionCount, pRegions);
     }
@@ -764,8 +1054,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImageToBuffer(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImageToBuffer2(
     VkCommandBuffer commandBuffer, const VkCopyImageToBufferInfo2* pInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const auto* u = cf_unwrap_VkCopyImageToBufferInfo2(arena, pInfo, g);
         cb->dev->radv[g].vkCmdCopyImageToBuffer2(cb->real[g], u);
     }
@@ -782,17 +1074,30 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImage(
     auto* dst = reinterpret_cast<CfImage*>(dstImage);
     if (dst && dst->isSwapchain) {
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
+        if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
+            maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     }
-    record_unique_img(cb->readImages, src);
-    record_unique_img(cb->writtenImages, dst);
-    bool isUpload = (!cb->inRenderPass && cb->uploadCb[0] && dst && !dst->isSwapchain && src && !src->isRenderTarget);
-    if (isUpload) cb->hasUploadCommands = true;
-    for (int g = 0; g < 2; ++g) {
+    if (cb->dev->trackHazards) {
+        record_unique_img(cb->readImages, src);
+        record_unique_img(cb->writtenImages, dst);
+    }
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         VkImageLayout sl = (g == 1) ? remap_barrier_layout_gpu1(src, srcImageLayout) : srcImageLayout;
         VkImageLayout dl = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
         cb->dev->radv[g].vkCmdCopyImage(cb->real[g], src->real[g], sl, dst->real[g], dl, regionCount, pRegions);
-        if (isUpload)
+    }
+    if (can_mirror_upload(cb) && dst && !dst->isSwapchain && src && !src->isRenderTarget) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            VkImageLayout sl = (g == 1) ? remap_barrier_layout_gpu1(src, srcImageLayout) : srcImageLayout;
+            VkImageLayout dl = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
             cb->dev->radv[g].vkCmdCopyImage(cb->uploadCb[g], src->real[g], sl, dst->real[g], dl, regionCount, pRegions);
+        }
     }
 }
 
@@ -801,9 +1106,13 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImage2(VkCommandBuffer commandBuffer, con
     auto* dst = reinterpret_cast<CfImage*>(pInfo->dstImage);
     if (dst && dst->isSwapchain) {
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
+        if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
+            maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     }
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const auto* u = cf_unwrap_VkCopyImageInfo2(arena, pInfo, g);
         cb->dev->radv[g].vkCmdCopyImage2(cb->real[g], u);
     }
@@ -820,10 +1129,16 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBlitImage(
     auto* dst = reinterpret_cast<CfImage*>(dstImage);
     if (dst && dst->isSwapchain) {
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
+        if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
+            maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     }
-    record_unique_img(cb->readImages, src);
-    record_unique_img(cb->writtenImages, dst);
-    for (int g = 0; g < 2; ++g) {
+    if (cb->dev->trackHazards) {
+        record_unique_img(cb->readImages, src);
+        record_unique_img(cb->writtenImages, dst);
+    }
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         VkImageLayout sl = (g == 1) ? remap_barrier_layout_gpu1(src, srcImageLayout) : srcImageLayout;
         VkImageLayout dl = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
         cb->dev->radv[g].vkCmdBlitImage(cb->real[g], src->real[g], sl, dst->real[g], dl, regionCount, pRegions, filter);
@@ -835,9 +1150,13 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBlitImage2(VkCommandBuffer commandBuffer, con
     auto* dst = reinterpret_cast<CfImage*>(pInfo->dstImage);
     if (dst && dst->isSwapchain) {
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
+        if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
+            maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     }
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const auto* u = cf_unwrap_VkBlitImageInfo2(arena, pInfo, g);
         cb->dev->radv[g].vkCmdBlitImage2(cb->real[g], u);
     }
@@ -854,8 +1173,12 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResolveImage(
     auto* dst = reinterpret_cast<CfImage*>(dstImage);
     if (dst && dst->isSwapchain) {
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
+        if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
+            maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     }
-    for (int g = 0; g < 2; ++g) {
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         VkImageLayout sl = (g == 1) ? remap_barrier_layout_gpu1(src, srcImageLayout) : srcImageLayout;
         VkImageLayout dl = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
         cb->dev->radv[g].vkCmdResolveImage(cb->real[g], src->real[g], sl, dst->real[g], dl, regionCount, pRegions);
@@ -867,9 +1190,13 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResolveImage2(VkCommandBuffer commandBuffer, 
     auto* dst = reinterpret_cast<CfImage*>(pInfo->dstImage);
     if (dst && dst->isSwapchain) {
         cb->touchesSwapchain = true; cb->swapchainImageIndex = dst->swapchainIndex; cb->targetSwapchain = dst->swapchain;
+        if (dst->swapchain && dst->swapchainIndex >= 0 && dst->swapchainIndex < (int)dst->swapchain->slots.size())
+            maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     }
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const auto* u = cf_unwrap_VkResolveImageInfo2(arena, pInfo, g);
         cb->dev->radv[g].vkCmdResolveImage2(cb->real[g], u);
     }
@@ -881,24 +1208,38 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResolveImage2KHR(VkCommandBuffer cb, const Vk
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdUpdateBuffer(
     VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize dataSize, const void* pData) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    bool isUpload = (!cb->inRenderPass && cb->uploadCb[0] != VK_NULL_HANDLE);
-    if (isUpload) cb->hasUploadCommands = true;
-    for (int g = 0; g < 2; ++g) {
-        VkBuffer b = cf_unwrap_handle(dstBuffer, g);
-        cb->dev->radv[g].vkCmdUpdateBuffer(cb->real[g], b, dstOffset, dataSize, pData);
-        if (isUpload) cb->dev->radv[g].vkCmdUpdateBuffer(cb->uploadCb[g], b, dstOffset, dataSize, pData);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
+        cb->dev->radv[g].vkCmdUpdateBuffer(cb->real[g], cf_unwrap_handle(dstBuffer, g), dstOffset, dataSize, pData);
+    }
+    if (can_mirror_upload(cb)) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            cb->dev->radv[g].vkCmdUpdateBuffer(cb->uploadCb[g], cf_unwrap_handle(dstBuffer, g), dstOffset, dataSize, pData);
+        }
     }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdFillBuffer(
     VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize size, uint32_t data) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    bool isUpload = (!cb->inRenderPass && cb->uploadCb[0] != VK_NULL_HANDLE);
-    if (isUpload) cb->hasUploadCommands = true;
-    for (int g = 0; g < 2; ++g) {
-        VkBuffer b = cf_unwrap_handle(dstBuffer, g);
-        cb->dev->radv[g].vkCmdFillBuffer(cb->real[g], b, dstOffset, size, data);
-        if (isUpload) cb->dev->radv[g].vkCmdFillBuffer(cb->uploadCb[g], b, dstOffset, size, data);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
+        cb->dev->radv[g].vkCmdFillBuffer(cb->real[g], cf_unwrap_handle(dstBuffer, g), dstOffset, size, data);
+    }
+    if (can_mirror_upload(cb)) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            cb->dev->radv[g].vkCmdFillBuffer(cb->uploadCb[g], cf_unwrap_handle(dstBuffer, g), dstOffset, size, data);
+        }
     }
 }
 
@@ -910,7 +1251,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdClearColorImage(
     if (img && img->isSwapchain) {
         cb->touchesSwapchain = true; cb->swapchainImageIndex = img->swapchainIndex; cb->targetSwapchain = img->swapchain;
     }
-    for (int g = 0; g < 2; ++g) {
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         VkImageLayout l = (g == 1) ? remap_barrier_layout_gpu1(img, imageLayout) : imageLayout;
         cb->dev->radv[g].vkCmdClearColorImage(cb->real[g], img->real[g], l, pColor, rangeCount, pRanges);
     }
@@ -921,7 +1264,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdClearDepthStencilImage(
     const VkClearDepthStencilValue* pDepthStencil, uint32_t rangeCount, const VkImageSubresourceRange* pRanges) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
     auto* img = reinterpret_cast<CfImage*>(image);
-    for (int g = 0; g < 2; ++g) {
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         cb->dev->radv[g].vkCmdClearDepthStencilImage(cb->real[g], img->real[g], imageLayout, pDepthStencil, rangeCount, pRanges);
     }
 }
@@ -933,11 +1278,44 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
     uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers,
     uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+
+    // Check if we need lazy uploadCb mirroring (ONLY for non-RT texture barriers or after an upload began!)
+    bool hasNonRtImg = false;
+    bool mirrorEligible = can_mirror_upload(cb);
+    if (mirrorEligible && imageMemoryBarrierCount > 0) {
+        for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
+            auto* img = reinterpret_cast<CfImage*>(pImageMemoryBarriers[i].image);
+            if (img && !img->isSwapchain && !img->isRenderTarget) {
+                hasNonRtImg = true;
+                break;
+            }
+        }
+    }
+    bool doMirror = mirrorEligible && (hasNonRtImg || (cb->hasUploadCommands && (bufferMemoryBarrierCount > 0 || memoryBarrierCount > 0)));
+
+    // Fast path: zero buffer & image barriers (pure memory barrier)
+    if (bufferMemoryBarrierCount == 0 && imageMemoryBarrierCount == 0) {
+        for (int g = gStart; g < gEnd; ++g) {
+            cb->dev->radv[g].vkCmdPipelineBarrier(cb->real[g], srcStageMask, dstStageMask, dependencyFlags,
+                memoryBarrierCount, pMemoryBarriers, 0, nullptr, 0, nullptr);
+        }
+        if (doMirror && memoryBarrierCount > 0) {
+            int uStart, uEnd;
+            get_upload_mirror_range(cb, uStart, uEnd);
+            for (int g = uStart; g < uEnd; ++g) {
+                ensure_upload_cb_begun(cb, g);
+                cb->dev->radv[g].vkCmdPipelineBarrier(cb->uploadCb[g], srcStageMask, dstStageMask, dependencyFlags,
+                    memoryBarrierCount, pMemoryBarriers, 0, nullptr, 0, nullptr);
+            }
+        }
+        return;
+    }
+
     CfArena arena;
-
-    bool mirrorUploadBarrier = (!cb->inRenderPass && cb->uploadCb[0] != VK_NULL_HANDLE);
-
-    for (int g = 0; g < 2; ++g) {
+    auto record_for_gpu = [&](int g, bool toReal, bool toUpload) {
         VkBufferMemoryBarrier* bb = nullptr;
         if (bufferMemoryBarrierCount > 0) {
             bb = arena.alloc<VkBufferMemoryBarrier>(bufferMemoryBarrierCount);
@@ -951,7 +1329,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
         uint32_t upIbCount = 0;
         if (imageMemoryBarrierCount > 0) {
             ib = arena.alloc<VkImageMemoryBarrier>(imageMemoryBarrierCount);
-            upIb = arena.alloc<VkImageMemoryBarrier>(imageMemoryBarrierCount);
+            if (toUpload) upIb = arena.alloc<VkImageMemoryBarrier>(imageMemoryBarrierCount);
             for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
                 auto* img = reinterpret_cast<CfImage*>(pImageMemoryBarriers[i].image);
                 ib[i] = pImageMemoryBarriers[i];
@@ -960,33 +1338,64 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
                     ib[i].oldLayout = remap_barrier_layout_gpu1(img, ib[i].oldLayout);
                     ib[i].newLayout = remap_barrier_layout_gpu1(img, ib[i].newLayout);
                 }
-                if (mirrorUploadBarrier && img && !img->isSwapchain && !img->isRenderTarget) {
+                if (toUpload && img && !img->isSwapchain && !img->isRenderTarget) {
                     upIb[upIbCount++] = ib[i];
                 }
             }
         }
-        cb->dev->radv[g].vkCmdPipelineBarrier(
-            cb->real[g], srcStageMask, dstStageMask, dependencyFlags,
-            memoryBarrierCount, pMemoryBarriers,
-            bufferMemoryBarrierCount, bb,
-            imageMemoryBarrierCount, ib);
-        if (mirrorUploadBarrier && (bufferMemoryBarrierCount > 0 || upIbCount > 0 || memoryBarrierCount > 0)) {
+        if (toReal) {
+            cb->dev->radv[g].vkCmdPipelineBarrier(
+                cb->real[g], srcStageMask, dstStageMask, dependencyFlags,
+                memoryBarrierCount, pMemoryBarriers,
+                bufferMemoryBarrierCount, bb,
+                imageMemoryBarrierCount, ib);
+        }
+        if (toUpload && (bufferMemoryBarrierCount > 0 || upIbCount > 0 || memoryBarrierCount > 0)) {
+            ensure_upload_cb_begun(cb, g);
             cb->dev->radv[g].vkCmdPipelineBarrier(
                 cb->uploadCb[g], srcStageMask, dstStageMask, dependencyFlags,
                 memoryBarrierCount, pMemoryBarriers,
                 bufferMemoryBarrierCount, bb,
                 upIbCount, upIb);
         }
+    };
+
+    int uStart = 0, uEnd = 0;
+    if (doMirror) get_upload_mirror_range(cb, uStart, uEnd);
+    for (int g = 0; g < 2; ++g) {
+        bool toReal = (g >= gStart && g < gEnd);
+        bool toUpload = (doMirror && g >= uStart && g < uEnd);
+        if (toReal || toUpload) record_for_gpu(g, toReal, toUpload);
     }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier2(
     VkCommandBuffer commandBuffer, const VkDependencyInfo* pDependencyInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    CfArena arena;
-    bool mirrorUploadBarrier = (!cb->inRenderPass && cb->uploadCb[0] != VK_NULL_HANDLE);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
 
+    bool hasNonRtImg = false;
+    bool mirrorEligible = can_mirror_upload(cb);
+    if (mirrorEligible && pDependencyInfo->imageMemoryBarrierCount > 0) {
+        for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
+            auto* img = reinterpret_cast<CfImage*>(pDependencyInfo->pImageMemoryBarriers[i].image);
+            if (img && !img->isSwapchain && !img->isRenderTarget) {
+                hasNonRtImg = true;
+                break;
+            }
+        }
+    }
+    bool doMirror = mirrorEligible && (hasNonRtImg || (cb->hasUploadCommands && (pDependencyInfo->bufferMemoryBarrierCount > 0 || pDependencyInfo->memoryBarrierCount > 0)));
+    int uStart = 0, uEnd = 0;
+    if (doMirror) get_upload_mirror_range(cb, uStart, uEnd);
+
+    CfArena arena;
     for (int g = 0; g < 2; ++g) {
+        bool toReal = (g >= gStart && g < gEnd);
+        bool toUpload = (doMirror && g >= uStart && g < uEnd);
+        if (!toReal && !toUpload) continue;
+
         VkDependencyInfo di = *cf_unwrap_VkDependencyInfo(arena, pDependencyInfo, g);
         if (g == 1 && di.imageMemoryBarrierCount > 0) {
             auto* ib = arena.alloc<VkImageMemoryBarrier2>(di.imageMemoryBarrierCount);
@@ -998,9 +1407,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier2(
             }
             di.pImageMemoryBarriers = ib;
         }
-        cb->dev->radv[g].vkCmdPipelineBarrier2(cb->real[g], &di);
-        if (mirrorUploadBarrier) {
-            // Filter out swapchain/RT image barriers for uploadCb
+        if (toReal) cb->dev->radv[g].vkCmdPipelineBarrier2(cb->real[g], &di);
+        if (toUpload) {
             VkDependencyInfo udi = di;
             if (pDependencyInfo->imageMemoryBarrierCount > 0) {
                 auto* uib = arena.alloc<VkImageMemoryBarrier2>(pDependencyInfo->imageMemoryBarrierCount);
@@ -1015,6 +1423,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier2(
                 udi.pImageMemoryBarriers = uib;
             }
             if (udi.memoryBarrierCount > 0 || udi.bufferMemoryBarrierCount > 0 || udi.imageMemoryBarrierCount > 0) {
+                ensure_upload_cb_begun(cb, g);
                 cb->dev->radv[g].vkCmdPipelineBarrier2(cb->uploadCb[g], &udi);
             }
         }
@@ -1034,12 +1443,84 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdExecuteCommands(
         if (!sec) continue;
         if (sec->hasDrawOrDispatch) cb->hasDrawOrDispatch = true;
         if (sec->hasUploadCommands) cb->hasUploadCommands = true;
-        for (auto* img : sec->readImages) record_unique_img(cb->readImages, img);
-        for (auto* img : sec->writtenImages) record_unique_img(cb->writtenImages, img);
+        if (cb->dev->trackHazards) {
+            for (auto* img : sec->readImages) record_unique_img(cb->readImages, img);
+            for (auto* img : sec->writtenImages) record_unique_img(cb->writtenImages, img);
+        }
     }
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = gStart; g < gEnd; ++g) {
         const auto* cbs = cf_unwrap_cb_array(arena, pCommandBuffers, commandBufferCount, g);
         cb->dev->radv[g].vkCmdExecuteCommands(cb->real[g], commandBufferCount, cbs);
     }
+}
+
+// =============================================================================
+// Query Pool Command Hooks (Tracks Per-Query GPU Ownership for AFR!)
+// =============================================================================
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetQueryPool(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    int8_t tag = (cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : -1;
+    for (uint32_t i = firstQuery; i < firstQuery + queryCount && i < qp->ownerGpu.size(); ++i)
+        qp->ownerGpu[i] = tag;
+    for (int g = gStart; g < gEnd; ++g)
+        cb->dev->radv[g].vkCmdResetQueryPool(cb->real[g], qp->real[g], firstQuery, queryCount);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginQuery(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, VkQueryControlFlags flags) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    if (query < qp->ownerGpu.size())
+        qp->ownerGpu[query] = (cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed);
+    for (int g = gStart; g < gEnd; ++g)
+        cb->dev->radv[g].vkCmdBeginQuery(cb->real[g], qp->real[g], query, flags);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndQuery(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
+        cb->dev->radv[g].vkCmdEndQuery(cb->real[g], qp->real[g], query);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage, VkQueryPool queryPool, uint32_t query) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    if (query < qp->ownerGpu.size())
+        qp->ownerGpu[query] = (cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed);
+    for (int g = gStart; g < gEnd; ++g)
+        cb->dev->radv[g].vkCmdWriteTimestamp(cb->real[g], pipelineStage, qp->real[g], query);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp2(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    if (query < qp->ownerGpu.size())
+        qp->ownerGpu[query] = (cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed);
+    for (int g = gStart; g < gEnd; ++g)
+        cb->dev->radv[g].vkCmdWriteTimestamp2(cb->real[g], stage, qp->real[g], query);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp2KHR(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query) {
+    cf_vkCmdWriteTimestamp2(commandBuffer, stage, queryPool, query);
 }

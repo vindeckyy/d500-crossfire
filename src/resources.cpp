@@ -427,6 +427,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyRenderPass(
     if (!renderPass) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* rp = reinterpret_cast<CfRenderPass*>(renderPass);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
+        cf_defer_destroy(dev, [dev, rp]() {
+            for (int g = 0; g < 2; ++g)
+                if (rp->real[g]) dev->radv[g].vkDestroyRenderPass(dev->real[g], rp->real[g], nullptr);
+            delete rp;
+        });
+        return;
+    }
     for (int g = 0; g < 2; ++g) {
         if (rp->real[g]) dev->radv[g].vkDestroyRenderPass(dev->real[g], rp->real[g], pAllocator);
     }
@@ -555,8 +563,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateGraphicsPipelines(
     auto* arr0 = build_unwrapped(0);
     auto* arr1 = build_unwrapped(1);
 
-    VkResult r0 = dev->radv[0].vkCreateGraphicsPipelines(dev->real[0], pc0, createInfoCount, arr0, pAllocator, raw0.data());
-    VkResult r1 = dev->radv[1].vkCreateGraphicsPipelines(dev->real[1], pc1, createInfoCount, arr1, pAllocator, raw1.data());
+    VkResult r0 = VK_SUCCESS, r1 = VK_SUCCESS;
+    cf_run_parallel_gpu1(dev,
+        [&]() { r1 = dev->radv[1].vkCreateGraphicsPipelines(dev->real[1], pc1, createInfoCount, arr1, pAllocator, raw1.data()); },
+        [&]() { r0 = dev->radv[0].vkCreateGraphicsPipelines(dev->real[0], pc0, createInfoCount, arr0, pAllocator, raw0.data()); }
+    );
 
     for (uint32_t i = 0; i < createInfoCount; ++i) {
         if (raw0[i] != VK_NULL_HANDLE && raw1[i] != VK_NULL_HANDLE) {
@@ -588,8 +599,15 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateComputePipelines(
             arr[i] = *cf_unwrap_VkComputePipelineCreateInfo(arena, &pCreateInfos[i], g);
         return arr;
     };
-    VkResult r0 = dev->radv[0].vkCreateComputePipelines(dev->real[0], cf_unwrap_handle(pipelineCache, 0), createInfoCount, build(0), pAllocator, raw0.data());
-    VkResult r1 = dev->radv[1].vkCreateComputePipelines(dev->real[1], cf_unwrap_handle(pipelineCache, 1), createInfoCount, build(1), pAllocator, raw1.data());
+    auto* arr0 = build(0);
+    auto* arr1 = build(1);
+    VkPipelineCache pc0 = cf_unwrap_handle(pipelineCache, 0);
+    VkPipelineCache pc1 = cf_unwrap_handle(pipelineCache, 1);
+    VkResult r0 = VK_SUCCESS, r1 = VK_SUCCESS;
+    cf_run_parallel_gpu1(dev,
+        [&]() { r1 = dev->radv[1].vkCreateComputePipelines(dev->real[1], pc1, createInfoCount, arr1, pAllocator, raw1.data()); },
+        [&]() { r0 = dev->radv[0].vkCreateComputePipelines(dev->real[0], pc0, createInfoCount, arr0, pAllocator, raw0.data()); }
+    );
 
     for (uint32_t i = 0; i < createInfoCount; ++i) {
         if (raw0[i] && raw1[i]) {
@@ -747,7 +765,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkUpdateDescriptorSets(
     uint32_t descriptorCopyCount, const VkCopyDescriptorSet* pDescriptorCopies) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     // Only track sampled/storage RT images when hazard tracking or stats telemetry is active
-    if (cf_get_config().hazard_sync || cf_get_config().stats) {
+    if (dev->trackHazards) {
         for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
             const auto& w = pDescriptorWrites[i];
             auto* ds = reinterpret_cast<CfDescriptorSet*>(w.dstSet);
@@ -911,12 +929,91 @@ VKAPI_ATTR void VKAPI_CALL cf_vkUpdateDescriptorSetWithTemplateKHR(
 // Query Pools, Pipeline Caches & Debug Markers
 // =============================================================================
 
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateQueryPool(
+    VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkQueryPool* pQueryPool) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* qp = new CfQueryPool();
+    qp->queryCount = pCreateInfo->queryCount;
+    qp->ownerGpu.assign(pCreateInfo->queryCount, -1);
+    for (int g = 0; g < 2; ++g) {
+        VkResult r = dev->radv[g].vkCreateQueryPool(dev->real[g], pCreateInfo, pAllocator, &qp->real[g]);
+        if (r != VK_SUCCESS) {
+            if (g == 1) dev->radv[0].vkDestroyQueryPool(dev->real[0], qp->real[0], pAllocator);
+            delete qp;
+            return r;
+        }
+    }
+    *pQueryPool = reinterpret_cast<VkQueryPool>(qp);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkDestroyQueryPool(
+    VkDevice device, VkQueryPool queryPool, const VkAllocationCallbacks* pAllocator) {
+    if (!queryPool) return;
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
+        cf_defer_destroy(dev, [dev, qp]() {
+            for (int g = 0; g < 2; ++g)
+                if (qp->real[g]) dev->radv[g].vkDestroyQueryPool(dev->real[g], qp->real[g], nullptr);
+            delete qp;
+        });
+        return;
+    }
+    for (int g = 0; g < 2; ++g) {
+        if (qp->real[g]) dev->radv[g].vkDestroyQueryPool(dev->real[g], qp->real[g], pAllocator);
+    }
+    delete qp;
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkResetQueryPool(
+    VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount) {
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
+    for (uint32_t i = firstQuery; i < firstQuery + queryCount && i < qp->ownerGpu.size(); ++i)
+        qp->ownerGpu[i] = -1;
+    for (int g = 0; g < 2; ++g) {
+        if (dev->radv[g].vkResetQueryPool)
+            dev->radv[g].vkResetQueryPool(dev->real[g], qp->real[g], firstQuery, queryCount);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkResetQueryPoolEXT(
+    VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount) {
+    cf_vkResetQueryPool(device, queryPool, firstQuery, queryCount);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetQueryPoolResults(
     VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount,
     size_t dataSize, void* pData, VkDeviceSize stride, VkQueryResultFlags flags) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
-    return dev->radv[0].vkGetQueryPoolResults(
-        dev->real[0], cf_unwrap_handle(queryPool, 0), firstQuery, queryCount, dataSize, pData, stride, flags);
+    auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
+    if (queryCount == 0) return VK_SUCCESS;
+
+    int firstOwner = (firstQuery < qp->ownerGpu.size() && qp->ownerGpu[firstQuery] == 1) ? 1 : 0;
+    bool uniform = true;
+    for (uint32_t i = 1; i < queryCount && (firstQuery + i) < qp->ownerGpu.size(); ++i) {
+        int og = (qp->ownerGpu[firstQuery + i] == 1) ? 1 : 0;
+        if (og != firstOwner) { uniform = false; break; }
+    }
+    if (uniform) {
+        return dev->radv[firstOwner].vkGetQueryPoolResults(
+            dev->real[firstOwner], qp->real[firstOwner], firstQuery, queryCount, dataSize, pData, stride, flags);
+    }
+
+    // Mixed per-query GPU ownership: fetch each query from the GPU that actually wrote it!
+    VkResult res = VK_SUCCESS;
+    uint8_t* dst = reinterpret_cast<uint8_t*>(pData);
+    for (uint32_t i = 0; i < queryCount; ++i) {
+        uint32_t qIdx = firstQuery + i;
+        int og = (qIdx < qp->ownerGpu.size() && qp->ownerGpu[qIdx] == 1) ? 1 : 0;
+        size_t elemSz = (stride > 0) ? (size_t)stride : (dataSize / queryCount);
+        VkResult r = dev->radv[og].vkGetQueryPoolResults(
+            dev->real[og], qp->real[og], qIdx, 1, elemSz, dst + i * elemSz, stride, flags);
+        if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+    }
+    return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetPipelineCacheData(

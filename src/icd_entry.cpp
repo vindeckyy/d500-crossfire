@@ -18,8 +18,17 @@ const CfConfig& cf_get_config() {
         }
         if (const char* sp = std::getenv("D500_CF_SPLIT")) {
             float v = std::strtof(sp, nullptr);
-            if (v >= 0.1f && v <= 0.9f) g_config.sfr_split = v;
+            if (v >= 0.1f && v <= 0.9f) {
+                g_config.sfr_split = v;
+                g_config.sfr_dynamic = false; // explicit static split disables auto-tuning unless overridden
+            }
         }
+        if (const char* sd = std::getenv("D500_CF_SFR_DYNAMIC"))
+            g_config.sfr_dynamic = (std::atoi(sd) != 0);
+        if (const char* dp = std::getenv("D500_CF_DIRECT_PEER"))
+            g_config.direct_peer_image = (std::atoi(dp) != 0);
+        if (const char* sr = std::getenv("D500_CF_SINGLE_RECORD"))
+            g_config.single_gpu_record = (std::atoi(sr) != 0);
         if (const char* hs = std::getenv("D500_CF_HAZARD_SYNC"))
             g_config.hazard_sync = (std::atoi(hs) != 0);
         if (const char* st = std::getenv("D500_CF_STATS"))
@@ -42,7 +51,10 @@ const CfConfig& cf_get_config() {
             g_config.dump_path = dp;
         if (const char* ms = std::getenv("D500_CF_MIN_IMAGES")) {
             int v = std::atoi(ms);
-            if (v >= 2 && v <= 8) g_config.min_swap_images = (uint32_t)v;
+            if (v >= 2 && v <= 8) {
+                g_config.min_swap_images = (uint32_t)v;
+                g_config.min_swap_images_explicit = true;
+            }
         }
     });
     return g_config;
