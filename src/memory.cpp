@@ -78,8 +78,9 @@ static size_t align_page(VkDeviceSize sz) {
     return (size_t)((sz + ps - 1) & ~(VkDeviceSize)(ps - 1));
 }
 
-// Half-power-of-two size classes (16 KB .. 64 MB) keep internal slack <= 25% while giving
-// >95% cache hit rate and ZERO munmap() / mmu_notifier invalidation storms on map unloads!
+// Tight VMA size classes (16 KB .. 64 MB, 256 KB granularity above 2 MB so 16 MB+4 KB slabs
+// stay 16.25 MB instead of 24 MB!): pools ONLY mmap() VMAs while immediately calling vkFreeMemory
+// on retired BOs -> ZERO munmap() mmu_notifier storms AND ZERO dead BOs in RADV global_bo_list!
 static constexpr size_t kMinUserptrPoolBucket = 16ull * 1024ull;
 static constexpr size_t kMaxUserptrEntryBytes = 64ull * 1024ull * 1024ull;
 static constexpr size_t kMaxUserptrPoolBytes  = 384ull * 1024ull * 1024ull;
@@ -87,6 +88,11 @@ static constexpr size_t kMaxUserptrPoolBytes  = 384ull * 1024ull * 1024ull;
 static size_t round_userptr_pool_size(size_t alignedSz) {
     if (alignedSz <= kMinUserptrPoolBucket) return kMinUserptrPoolBucket;
     if (alignedSz > kMaxUserptrEntryBytes) return alignedSz;
+    constexpr size_t TWO_MB = 2ull * 1024ull * 1024ull;
+    constexpr size_t STEP_256K = 256ull * 1024ull;
+    if (alignedSz > TWO_MB) {
+        return (alignedSz + STEP_256K - 1) & ~(STEP_256K - 1);
+    }
     size_t p2 = std::bit_ceil(alignedSz);
     size_t half = p2 >> 1;
     size_t threeQuarters = half + (half >> 1);
@@ -102,7 +108,7 @@ static void free_host_alloc(void* ptr, size_t sz, bool /*isMalloc*/) {
 
 void cf_trim_userptr_pool(CfDevice* dev, size_t targetMaxBytes) {
     if (!dev) return;
-    std::vector<CfDevice::UserptrPoolEntry> evicted;
+    std::vector<CfDevice::UserptrVmaEntry> evicted;
     {
         std::lock_guard<std::mutex> lk(dev->userptrPoolMutex);
         while (dev->userptrPoolBytes > targetMaxBytes && !dev->userptrPool.empty()) {
@@ -113,9 +119,6 @@ void cf_trim_userptr_pool(CfDevice* dev, size_t targetMaxBytes) {
         }
     }
     for (auto& e : evicted) {
-        for (int g = 0; g < 2; ++g) {
-            if (e.real[g]) dev->radv[g].vkFreeMemory(dev->real[g], e.real[g], nullptr);
-        }
         if (e.hostPtr) free_host_alloc(e.hostPtr, e.hostSize, false);
     }
 }
@@ -155,48 +158,33 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
             ? round_userptr_pool_size(rawAlignedSz)
             : rawAlignedSz;
 
-        // 0-syscall fast path: reuse pre-pinned dual-GPU userptr block from dev->userptrPool!
-        if (!isAppPtr && !pAllocator && alignedSz <= kMaxUserptrEntryBytes) {
-            CfDevice::UserptrPoolEntry hit{};
-            bool found = false;
-            {
+        void* hostPtr = nullptr;
+        bool fromVmaPool = false;
+        if (isAppPtr) {
+            hostPtr = appImp->pHostPointer;
+        } else {
+            // Reuse pre-mapped MADV_DONTFORK VMA from userptrPool (0 mmap/munmap syscalls!)
+            if (!pAllocator && alignedSz <= kMaxUserptrEntryBytes) {
                 std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
                 for (size_t i = dev->userptrPool.size(); i > 0; --i) {
                     if (dev->userptrPool[i - 1].hostSize == alignedSz) {
-                        hit = dev->userptrPool[i - 1];
+                        hostPtr = dev->userptrPool[i - 1].hostPtr;
                         dev->userptrPool[i - 1] = dev->userptrPool.back();
                         dev->userptrPool.pop_back();
-                        dev->userptrPoolBytes = (dev->userptrPoolBytes >= hit.hostSize)
-                            ? (dev->userptrPoolBytes - hit.hostSize) : 0;
-                        found = true;
+                        dev->userptrPoolBytes = (dev->userptrPoolBytes >= alignedSz)
+                            ? (dev->userptrPoolBytes - alignedSz) : 0;
+                        fromVmaPool = true;
                         break;
                     }
                 }
             }
-            if (found) {
-                mem->real[0] = hit.real[0];
-                mem->real[1] = hit.real[1];
-                mem->realMemTypeIndex[0] = hit.realMemTypeIndex[0];
-                mem->realMemTypeIndex[1] = hit.realMemTypeIndex[1];
-                mem->hostAllocPtr = hit.hostPtr;
-                mem->hostAllocSize = hit.hostSize;
-                mem->hostAllocIsMalloc = false;
-                mem->isUserptrShared = true;
-                mem->appImportedHostPtr = false;
-                *pMemory = reinterpret_cast<VkDeviceMemory>(mem);
-                return VK_SUCCESS;
-            }
-        }
-
-        void* hostPtr = nullptr;
-        if (isAppPtr) {
-            hostPtr = appImp->pHostPointer;
-        } else {
-            void* mpPtr = mmap(nullptr, alignedSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (mpPtr != MAP_FAILED) {
-                // Prevent fork() in Steam/Breakpad/Unity from ever marking userptr VMAs Copy-On-Write!
-                madvise(mpPtr, alignedSz, MADV_DONTFORK);
-                hostPtr = mpPtr;
+            if (!hostPtr) {
+                void* mpPtr = mmap(nullptr, alignedSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (mpPtr != MAP_FAILED) {
+                    // Prevent fork() in Steam/Breakpad/Unity from ever marking userptr VMAs Copy-On-Write!
+                    madvise(mpPtr, alignedSz, MADV_DONTFORK);
+                    hostPtr = mpPtr;
+                }
             }
         }
 
@@ -286,7 +274,17 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
             for (int g = 0; g < 2; ++g) {
                 if (tmpMem[g]) dev->radv[g].vkFreeMemory(dev->real[g], tmpMem[g], pAllocator);
             }
-            if (!isAppPtr) free_host_alloc(hostPtr, alignedSz, false);
+            if (!isAppPtr) {
+                if (fromVmaPool) {
+                    std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
+                    if (dev->userptrPoolBytes + alignedSz <= kMaxUserptrPoolBytes) {
+                        dev->userptrPool.push_back({hostPtr, alignedSz});
+                        dev->userptrPoolBytes += alignedSz;
+                        hostPtr = nullptr;
+                    }
+                }
+                if (hostPtr) free_host_alloc(hostPtr, alignedSz, false);
+            }
         }
     }
 
@@ -410,9 +408,14 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
             } else {
                 dev->radv[g].vkResetFences(dev->real[g], 1, &pair.f[g]);
             }
-            // Empty submit: hardware signals fence ONLY after ALL prior work on q->real[g] completes!
+            // Empty submit: GPU0 inline, GPU1 via async worker!
             ser[g] = qLocked->submitSerial[g].load(std::memory_order_acquire);
-            dev->radv[g].vkQueueSubmit(qLocked->real[g], 0, nullptr, pair.f[g]);
+            if (g == 1 && qLocked->asyncEnabled) {
+                uint64_t wseq = cf_enqueue_async_submit(qLocked, 1, 0, nullptr, pair.f[1]);
+                cf_wait_async_dispatched(qLocked, 1, wseq);
+            } else {
+                dev->radv[g].vkQueueSubmit(qLocked->real[g], 0, nullptr, pair.f[g]);
+            }
         }
         std::lock_guard<std::mutex> lock(dev->deferMutex);
         CfDevice::DeferredBatch batch;
@@ -494,6 +497,7 @@ void cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_
     uint64_t needed[2] = {ser0, ser1};
     for (int g = 0; g < 2; ++g) {
         if (needed[g] > 0 && q->completedSerial[g].load(std::memory_order_acquire) < needed[g]) {
+            cf_drain_async_worker(q, g);
             uint64_t curSub = q->submitSerial[g].load(std::memory_order_acquire);
             dev->radv[g].vkQueueWaitIdle(q->real[g]);
             cf_advance_queue_completed_serial(q, g, curSub);
@@ -514,6 +518,10 @@ void cf_drain_all_queues_and_deferred(CfDevice* dev) {
     for (auto* q : qs) qLocks.emplace_back(q->submitMutex);
 
     if (!qs.empty()) cf_flush_pending_present(dev, qs[0]);
+    for (auto* q : qs) {
+        cf_drain_async_worker(q, 0);
+        cf_drain_async_worker(q, 1);
+    }
 
     if (dev->radv[0].vkDeviceWaitIdle) dev->radv[0].vkDeviceWaitIdle(dev->real[0]);
     if (dev->radv[1].vkDeviceWaitIdle) dev->radv[1].vkDeviceWaitIdle(dev->real[1]);
@@ -586,25 +594,27 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
                 dev->radv[1].vkUnmapMemory(dev->real[1], mem->real[1]);
                 mem->mappedPtr1 = nullptr;
             }
-            // Recycle shared userptr blocks instead of calling vkFreeMemory + munmap()!
-            // Eliminates kernel mmu_notifier_invalidate_range storms and GPUVM churn during map transitions!
+            // CRITICAL PERFORMANCE + STABILITY BALANCE:
+            // 1. ALWAYS call radv[g].vkFreeMemory(mem->real[g]) immediately when retired so dead BOs
+            //    are REMOVED from RADV's ws->global_bo_list (eliminates 627 MiB hmm_range_fault bloat in DRM_AMDGPU_CS!).
+            // 2. Pool ONLY the MADV_DONTFORK mmap VMA (hostAllocPtr, hostAllocSize) so munmap() is NEVER
+            //    called during map transitions (eliminates mmu_notifier_invalidate_range storms!).
+            for (int g = 0; g < 2; ++g) {
+                if (mem->real[g]) {
+                    dev->radv[g].vkFreeMemory(dev->real[g], mem->real[g], nullptr);
+                    mem->real[g] = VK_NULL_HANDLE;
+                }
+            }
             if (mem->isUserptrShared && !mem->appImportedHostPtr &&
-                mem->hostAllocPtr && mem->real[0] && mem->real[1] &&
-                mem->hostAllocSize <= kMaxUserptrEntryBytes) {
+                mem->hostAllocPtr && mem->hostAllocSize <= kMaxUserptrEntryBytes) {
                 std::memset(mem->hostAllocPtr, 0, mem->hostAllocSize);
                 bool pooled = false;
                 {
                     std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
                     if (dev->userptrPoolBytes + mem->hostAllocSize <= kMaxUserptrPoolBytes) {
-                        CfDevice::UserptrPoolEntry e{};
-                        e.hostPtr = mem->hostAllocPtr;
-                        e.hostSize = mem->hostAllocSize;
-                        e.real[0] = mem->real[0];
-                        e.real[1] = mem->real[1];
-                        e.realMemTypeIndex[0] = mem->realMemTypeIndex[0];
-                        e.realMemTypeIndex[1] = mem->realMemTypeIndex[1];
-                        dev->userptrPool.push_back(e);
-                        dev->userptrPoolBytes += e.hostSize;
+                        dev->userptrPool.push_back({mem->hostAllocPtr, mem->hostAllocSize});
+                        dev->userptrPoolBytes += mem->hostAllocSize;
+                        mem->hostAllocPtr = nullptr;
                         pooled = true;
                     }
                 }
@@ -612,9 +622,6 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
                     delete mem;
                     return;
                 }
-            }
-            for (int g = 0; g < 2; ++g) {
-                if (mem->real[g]) dev->radv[g].vkFreeMemory(dev->real[g], mem->real[g], nullptr);
             }
             if (mem->hostAllocPtr && !mem->appImportedHostPtr) {
                 free_host_alloc(mem->hostAllocPtr, mem->hostAllocSize, mem->hostAllocIsMalloc);

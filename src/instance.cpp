@@ -525,6 +525,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDevice(VkDevice device, const VkAllocatio
         dev->psoWorkerThread.join();
     }
     cf_drain_all_queues_and_deferred(dev);
+    cf_stop_queue_workers(dev);
     cf_trim_userptr_pool(dev, 0);
     cf_destroy_defer_fences(dev);
     for (int g = 0; g < 2; ++g) {
@@ -553,6 +554,95 @@ static CfQueue* get_or_create_queue(CfDevice* dev, uint32_t familyIndex, uint32_
     q->queueIndex = queueIndex;
     for (int g = 0; g < 2; ++g) {
         dev->radv[g].vkGetDeviceQueue(dev->real[g], familyIndex, queueIndex, &q->real[g]);
+    }
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer && cf_get_config().async_submit) {
+        q->asyncEnabled = true;
+        // Dedicated async kernel-CS worker ONLY for headless peer GPU1 (g = 1)!
+        // Keeping WSI-owning GPU0 inline eliminates all WSI Acquire/Present thread ping-pong,
+        // while offloading 100% of GPU1's DRM_IOCTL_AMDGPU_CS syscalls (odd frames, broadcast
+        // uploads, uploadCb mirrors, releaseCb1) onto a second Xeon core in true parallel!
+        for (int g = 1; g < 2; ++g) {
+            q->worker[g].thread = std::thread([q, dev, g]() {
+                auto& w = q->worker[g];
+                while (true) {
+                    CfAsyncTask task;
+                    {
+                        std::unique_lock<std::mutex> lk(w.mtx);
+                        w.cvWork.wait(lk, [&]() { return !w.queue.empty() || w.stop; });
+                        if (w.stop && w.queue.empty()) break;
+                        task = std::move(w.queue.front());
+                        w.queue.pop_front();
+                    }
+
+                    if (task.isPresent) {
+                        const VkSemaphore* pw = (task.presentWaitCnt <= 8)
+                            ? task.inlinePresentWaits : task.heapPresentWaits.data();
+                        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                        pi.waitSemaphoreCount = task.presentWaitCnt;
+                        pi.pWaitSemaphores = task.presentWaitCnt ? pw : nullptr;
+                        pi.swapchainCount = 1;
+                        pi.pSwapchains = &task.realSwapchain0;
+                        pi.pImageIndices = &task.imageIndex;
+                        VkResult pr = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
+                        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr < 0)
+                            w.lastPresentRes.store((int)pr, std::memory_order_release);
+                    } else if (task.batchCnt == 0) {
+                        if (task.fence != VK_NULL_HANDLE)
+                            dev->radv[g].vkQueueSubmit(q->real[g], 0, nullptr, task.fence);
+                    } else {
+                        VkSubmitInfo stackSubs[2];
+                        VkTimelineSemaphoreSubmitInfo stackTls[2];
+                        std::vector<VkSubmitInfo> heapSubs;
+                        std::vector<VkTimelineSemaphoreSubmitInfo> heapTls;
+                        VkSubmitInfo* subs = stackSubs;
+                        VkTimelineSemaphoreSubmitInfo* tls = stackTls;
+                        if (task.batchCnt > 2) {
+                            heapSubs.resize(task.batchCnt);
+                            heapTls.resize(task.batchCnt);
+                            subs = heapSubs.data();
+                            tls = heapTls.data();
+                        }
+                        const CfAsyncBatch* srcB = (task.batchCnt <= 2) ? task.inlineBatches : task.heapBatches.data();
+                        for (uint32_t i = 0; i < task.batchCnt; ++i) {
+                            const auto& b = srcB[i];
+                            subs[i] = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                            if (b.waitCnt > 0) {
+                                subs[i].waitSemaphoreCount = b.waitCnt;
+                                subs[i].pWaitSemaphores = (b.waitCnt <= 8) ? b.inlineWaits : b.heapWaits.data();
+                                subs[i].pWaitDstStageMask = (b.waitCnt <= 8) ? b.inlineStages : b.heapStages.data();
+                            }
+                            if (b.cbCnt > 0) {
+                                subs[i].commandBufferCount = b.cbCnt;
+                                subs[i].pCommandBuffers = (b.cbCnt <= 8) ? b.inlineCbs : b.heapCbs.data();
+                            }
+                            if (b.sigCnt > 0) {
+                                subs[i].signalSemaphoreCount = b.sigCnt;
+                                subs[i].pSignalSemaphores = (b.sigCnt <= 8) ? b.inlineSigs : b.heapSigs.data();
+                            }
+                            if (b.hasTimeline) {
+                                tls[i] = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+                                if (b.waitCnt > 0) {
+                                    tls[i].waitSemaphoreValueCount = b.waitCnt;
+                                    tls[i].pWaitSemaphoreValues = (b.waitCnt <= 8) ? b.inlineWaitVals : b.heapWaitVals.data();
+                                }
+                                if (b.sigCnt > 0) {
+                                    tls[i].signalSemaphoreValueCount = b.sigCnt;
+                                    tls[i].pSignalSemaphoreValues = (b.sigCnt <= 8) ? b.inlineSigVals : b.heapSigVals.data();
+                                }
+                                subs[i].pNext = &tls[i];
+                            }
+                        }
+                        dev->radv[g].vkQueueSubmit(q->real[g], task.batchCnt, subs, task.fence);
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lk(w.mtx);
+                        w.completedSeq.store(task.seq, std::memory_order_release);
+                    }
+                    w.cvDone.notify_all();
+                }
+            });
+        }
     }
     dev->queues.push_back(q);
     if (!dev->primaryQueue) dev->primaryQueue = q;

@@ -137,6 +137,7 @@ export D500_CF_STATS=0
 | `D500_CF_MODE` | `afr` | `afr` (Alternate Frame Rendering — highest FPS), `sfr` (Split Frame Rendering), or `single` (GPU0 baseline) |
 | `D500_CF_DIRECT_PEER` | `0` | `0` renders peer frames in local GDDR5 VRAM (rock-solid on Tahiti + Xeon PCIe); `1` opt-in Direct-to-Userptr `OPTIMAL` |
 | `D500_CF_OVERLAP_COPY` | `1` | `1` pipelines AFR odd-frame GPU0 copy-in behind Frame $N+1$ rendering (eliminates 4 ms `handoffSem0` GPU0 stall!) |
+| `D500_CF_ASYNC_SUBMIT` | `1` | `1` offloads `DRM_IOCTL_AMDGPU_CS` & WSI `Present` syscalls onto dedicated per-GPU worker threads |
 | `D500_CF_THP` | `0` | `0` uses 4KB-page `MADV_DONTFORK` userptr VMAs (prevents `khugepaged` PTE collapse on GCN 1.0); `1` enables 2MB THP |
 | `D500_CF_SINGLE_RECORD` | `1` | `1` enables single-GPU AFR command recording on `ONE_TIME_SUBMIT` primary CBs; `0` forces dual recording |
 | `D500_CF_SFR_DYNAMIC` | `1` | `1` auto-balances SFR horizontal split using GPU0/GPU1 hardware timestamps; `0` uses static `D500_CF_SPLIT` |

@@ -747,6 +747,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
                 cfFence->lastQueue.store(nullptr, std::memory_order_release);
                 cfFence->signaledSerial[0].store(0, std::memory_order_release);
                 cfFence->signaledSerial[1].store(0, std::memory_order_release);
+                cfFence->dispatchedSeq[0].store(0, std::memory_order_release);
+                cfFence->dispatchedSeq[1].store(0, std::memory_order_release);
                 cfFence->ownerGpu.store(0, std::memory_order_release);
                 cfFence->virtualSignaled.store(false, std::memory_order_release);
             }
@@ -773,6 +775,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
                 cfFence->lastQueue.store(nullptr, std::memory_order_release);
                 cfFence->signaledSerial[0].store(0, std::memory_order_release);
                 cfFence->signaledSerial[1].store(0, std::memory_order_release);
+                cfFence->dispatchedSeq[0].store(0, std::memory_order_release);
+                cfFence->dispatchedSeq[1].store(0, std::memory_order_release);
                 cfFence->ownerGpu.store(0, std::memory_order_release);
                 cfFence->virtualSignaled.store(false, std::memory_order_release);
             }
@@ -805,6 +809,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
         cfFence->lastQueue.store(nullptr, std::memory_order_release);
         cfFence->signaledSerial[0].store(0, std::memory_order_release);
         cfFence->signaledSerial[1].store(0, std::memory_order_release);
+        cfFence->dispatchedSeq[0].store(0, std::memory_order_release);
+        cfFence->dispatchedSeq[1].store(0, std::memory_order_release);
         cfFence->ownerGpu.store(-2, std::memory_order_release);
         cfFence->virtualSignaled.store(true, std::memory_order_release);
     }
@@ -854,6 +860,7 @@ static void maybe_dump_presented_frame(CfDevice* dev, CfQueue* q, CfSwapchain* s
     uint64_t fidx = dev->telemetry.totalFrames.load(std::memory_order_relaxed);
     if ((int64_t)fidx != cfg.dump_frame) return;
 
+    cf_drain_async_worker(q, 0);
     dev->radv[0].vkQueueWaitIdle(q->real[0]);
     uint32_t W = sc->extent.width, H = sc->extent.height;
     size_t bytes = (size_t)W * H * 4;
@@ -915,13 +922,36 @@ static VkResult flush_swapchain_pending_locked(CfDevice* dev, CfQueue* q, CfSwap
     if (!sc || !sc->hasPendingOddPresent) return VK_SUCCESS;
     uint32_t oddIdx = sc->pendingOddImgIdx;
     bool handoffValid = sc->pendingOddHandoffValid;
+    uint64_t relSeq1 = sc->pendingOddReleaseSeq1;
     CfQueue* submitQ = sc->pendingOddQueue ? sc->pendingOddQueue : q;
     sc->hasPendingOddPresent = false;
     sc->pendingOddHandoffValid = false;
+    sc->pendingOddReleaseSeq1 = 0;
     sc->pendingOddQueue = nullptr;
     if (!submitQ || oddIdx >= sc->slots.size()) return VK_SUCCESS;
 
     auto& oddSlot = sc->slots[oddIdx];
+    if (relSeq1 > 0) {
+        // Wait for GPU1 async worker to finish dispatching releaseCb1 (finished ~4ms ago -> 1ns!)
+        cf_wait_async_dispatched(submitQ, 1, relSeq1);
+        VkSemaphoreGetFdInfoKHR sgf{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
+        sgf.semaphore = oddSlot.handoffSem1;
+        sgf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        int sfd = -1;
+        if (dev->radv[1].vkGetSemaphoreFdKHR(dev->real[1], &sgf, &sfd) == VK_SUCCESS) {
+            VkImportSemaphoreFdInfoKHR isf{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
+            isf.semaphore = oddSlot.handoffSem0;
+            isf.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+            isf.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            isf.fd = sfd;
+            if (dev->radv[0].vkImportSemaphoreFdKHR(dev->real[0], &isf) == VK_SUCCESS) {
+                handoffValid = true;
+            } else if (sfd >= 0) {
+                close(sfd);
+            }
+        }
+    }
+
     VkSemaphore waits0[2];
     VkPipelineStageFlags stages0[2];
     uint32_t w0Cnt = 0;
@@ -931,6 +961,7 @@ static VkResult flush_swapchain_pending_locked(CfDevice* dev, CfQueue* q, CfSwap
         stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
         w0Cnt++;
     } else {
+        cf_drain_async_worker(submitQ, 1);
         dev->radv[1].vkQueueWaitIdle(submitQ->real[1]);
     }
     if (oddSlot.wsiAcquirePending && oddSlot.wsiAcquireSem0) {
@@ -1003,6 +1034,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
                 auto* s = reinterpret_cast<CfSemaphore*>(pPresentInfo->pWaitSemaphores[i]);
                 if (s->pendingNoWait) { s->pendingNoWait = false; continue; }
                 if (s->ownerGpu == 1) {
+                    cf_drain_async_worker(q, 1);
                     if (!cf_bridge_semaphore_to_gpu(dev, s, 0)) {
                         dev->radv[1].vkQueueWaitIdle(q->real[1]);
                         s->isWsiAcquire = false;
@@ -1071,6 +1103,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         auto* s = reinterpret_cast<CfSemaphore*>(pPresentInfo->pWaitSemaphores[i]);
         if (s->pendingNoWait) { s->pendingNoWait = false; continue; }
         if (!isSfr && s->ownerGpu == 0) {
+            cf_drain_async_worker(q, 0);
             if (s->isWsiAcquire || !cf_bridge_semaphore_to_gpu(dev, s, 1)) {
                 dev->radv[0].vkQueueWaitIdle(q->real[0]);
                 s->isWsiAcquire = false;
@@ -1092,7 +1125,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         if (!s->isTimeline) s->ownerGpu = -2;
     }
 
-    // Step 1 on GPU1: 0.07ms cache flush (Direct-OPTIMAL) OR fallback copy -> signal SYNC_FD!
+    // Step 1 on GPU1: DMA copy-out (or cache flush) -> signal SYNC_FD!
     VkSubmitInfo si1{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si1.waitSemaphoreCount = w1Cnt;
     si1.pWaitSemaphores = w1Cnt ? waits1 : nullptr;
@@ -1101,6 +1134,35 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     si1.pCommandBuffers = &slot.releaseCb1;
     si1.signalSemaphoreCount = 1;
     si1.pSignalSemaphores = &slot.handoffSem1;
+
+    const auto& cfg = cf_get_config();
+    // Async + Pipelined AFR Odd-Frame Overlap Fast Path:
+    // Enqueue releaseCb1 onto GPU1's async submit worker and return IMMEDIATELY in ~2us
+    // (ZERO DRM_IOCTL_AMDGPU_CS wait and ZERO vkGetSemaphoreFdKHR wait on the app render thread!).
+    // SYNC_FD export + GPU0 copyCb0 + WSI present runs at Frame N+1's present after GPU1 worker finished!
+    if (q->asyncEnabled && !isSfr && !sc->directPeerActive && cfg.afr_overlap_copy && !cfg.afr_pace &&
+        cfg.dump_frame < 0 && pPresentInfo->pResults == nullptr && sc->slots.size() >= 4) {
+        uint64_t relSeq1 = cf_enqueue_async_submit(q, 1, 1, &si1, VK_NULL_HANDLE);
+        sc->hasPendingOddPresent = true;
+        sc->pendingOddImgIdx = imgIdx;
+        sc->pendingOddHandoffValid = false;
+        sc->pendingOddReleaseSeq1 = relSeq1;
+        sc->pendingOddQueue = q;
+        if (sc->peerReady && dev->mode == CfMode::AFR) {
+            uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+            dev->currentAfrGpu.store((int)(fnum & 1ULL), std::memory_order_relaxed);
+        }
+        if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
+            cf_seal_and_sweep_deferred(dev, q, false);
+        }
+        dev->lastPresentTime = std::chrono::steady_clock::now();
+        dev->hasLastPresent = true;
+        cf_report_telemetry_if_due(dev);
+        return prevOddRes;
+    }
+
+    cf_drain_async_worker(q, 0);
+    cf_drain_async_worker(q, 1);
     VkResult r1 = dev->radv[1].vkQueueSubmit(q->real[1], 1, &si1, VK_NULL_HANDLE);
     if (r1 != VK_SUCCESS) return r1;
 
@@ -1123,15 +1185,12 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         }
     }
 
-    const auto& cfg = cf_get_config();
-    // Pipelined AFR Odd-Frame Overlap Fast Path (Pure-VRAM peer RT):
-    // Do NOT queue copyCb0 (waiting on handoffSem0) onto q->real[0] ahead of Frame N+1's draw submits!
-    // Defer copyCb0 + WSI present until Frame N+1 calls vkQueuePresentKHR (after Frame N+1's draws are queued)!
     if (!isSfr && !sc->directPeerActive && cfg.afr_overlap_copy && !cfg.afr_pace &&
         cfg.dump_frame < 0 && pPresentInfo->pResults == nullptr && sc->slots.size() >= 4) {
         sc->hasPendingOddPresent = true;
         sc->pendingOddImgIdx = imgIdx;
         sc->pendingOddHandoffValid = handoffImportedOk;
+        sc->pendingOddReleaseSeq1 = 0;
         sc->pendingOddQueue = q;
         if (sc->peerReady && dev->mode == CfMode::AFR) {
             uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;

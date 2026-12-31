@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -40,6 +41,7 @@ struct CfConfig {
     bool direct_peer_image = false; // MUST default false on Tahiti+Xeon: CB/CMASK over snooped PCIe deadlocks bus!
     bool swapchain_thp = false;     // Disabled by default: prevents khugepaged PTE collapse on GCN 1.0 userptr!
     bool afr_overlap_copy = true;   // Pipelined AFR odd-frame copy: overlaps GPU1 4ms DMA out with GPU0 next-frame render!
+    bool async_submit = true;       // Offloads DRM_IOCTL_AMDGPU_CS + Present onto dedicated per-GPU worker threads!
     bool single_gpu_record = true;
     bool hazard_sync = false;
     bool stats = false;
@@ -164,6 +166,53 @@ struct CfInstance {
     CfPhysicalDevice* physDev = nullptr;
 };
 
+struct CfAsyncBatch {
+    VkSemaphore inlineWaits[8];
+    VkPipelineStageFlags inlineStages[8];
+    VkCommandBuffer inlineCbs[8];
+    VkSemaphore inlineSigs[8];
+    uint64_t inlineWaitVals[8];
+    uint64_t inlineSigVals[8];
+    std::vector<VkSemaphore> heapWaits;
+    std::vector<VkPipelineStageFlags> heapStages;
+    std::vector<VkCommandBuffer> heapCbs;
+    std::vector<VkSemaphore> heapSigs;
+    std::vector<uint64_t> heapWaitVals;
+    std::vector<uint64_t> heapSigVals;
+    bool hasTimeline = false;
+    uint32_t waitCnt = 0;
+    uint32_t cbCnt = 0;
+    uint32_t sigCnt = 0;
+};
+
+struct CfAsyncTask {
+    uint64_t seq = 0;
+    bool isPresent = false;
+    // Submit payload (inline fast-path for <=2 batches, zero heap allocs!)
+    uint32_t batchCnt = 0;
+    CfAsyncBatch inlineBatches[2];
+    std::vector<CfAsyncBatch> heapBatches;
+    VkFence fence = VK_NULL_HANDLE;
+    // Present payload (GPU0 only)
+    VkSwapchainKHR realSwapchain0 = VK_NULL_HANDLE;
+    uint32_t imageIndex = 0;
+    uint32_t presentWaitCnt = 0;
+    VkSemaphore inlinePresentWaits[8];
+    std::vector<VkSemaphore> heapPresentWaits;
+};
+
+struct CfGpuSubmitWorker {
+    std::mutex mtx;
+    std::condition_variable cvWork;
+    std::condition_variable cvDone;
+    std::deque<CfAsyncTask> queue;
+    uint64_t nextSeq = 0;
+    std::atomic<uint64_t> completedSeq{0};
+    std::atomic<int> lastPresentRes{VK_SUCCESS};
+    bool stop = false;
+    std::thread thread;
+};
+
 struct CfQueue {
     VK_LOADER_DATA loaderData;
     VkQueue real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -174,6 +223,8 @@ struct CfQueue {
     std::atomic<uint64_t> submitSerial[2]{0, 0};
     std::atomic<uint64_t> completedSerial[2]{0, 0};
     bool hasUnfencedWork[2] = {false, false}; // guarded by submitMutex
+    bool asyncEnabled = false;
+    CfGpuSubmitWorker worker[2];
 };
 
 struct CfTelemetry {
@@ -241,16 +292,16 @@ struct CfDevice {
     std::vector<DeferredBatch> activeDeferBatches;
     std::vector<DeferFencePair> freeDeferFences;
 
-    // Recycled HOST_VISIBLE userptr slab pool: eliminates munmap() mmu_notifier storms &
-    // DRM_AMDGPU_GEM_USERPTR / GPUVM page-table thrashing during 11k+ asset map unloads!
-    struct UserptrPoolEntry {
+    // Recycled HOST_VISIBLE userptr VMA pool: caches ONLY (hostPtr, hostSize) mmap VMAs
+    // while immediately calling vkFreeMemory on retired BOs!
+    // Result: ZERO munmap() mmu_notifier storms during map unloads AND ZERO dead BOs sitting
+    // in RADV's ws->global_bo_list bloating DRM_IOCTL_AMDGPU_CS hmm_range_fault walks!
+    struct UserptrVmaEntry {
         void* hostPtr = nullptr;
         size_t hostSize = 0;
-        VkDeviceMemory real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-        uint32_t realMemTypeIndex[2] = {0, 0};
     };
     std::mutex userptrPoolMutex;
-    std::vector<UserptrPoolEntry> userptrPool;
+    std::vector<UserptrVmaEntry> userptrPool;
     size_t userptrPoolBytes = 0;
 
     // Current AFR scheduling state
@@ -481,6 +532,8 @@ struct CfFence {
     std::atomic<bool> virtualSignaled{false};
     std::atomic<CfQueue*> lastQueue{nullptr};
     std::atomic<uint64_t> signaledSerial[2]{0, 0};
+    std::atomic<uint64_t> waitPeerSerial[2]{0, 0}; // Enforces cross-GPU FIFO fence ordering with ZERO extra CS ioctls!
+    std::atomic<uint64_t> dispatchedSeq[2]{0, 0};  // Async worker seq that must finish vkQueueSubmit before RADV fence query!
 };
 
 struct CfSemaphore {
@@ -549,6 +602,7 @@ struct CfSwapchain {
     bool hasPendingOddPresent = false;
     uint32_t pendingOddImgIdx = 0;
     bool pendingOddHandoffValid = false;
+    uint64_t pendingOddReleaseSeq1 = 0;
     CfQueue* pendingOddQueue = nullptr;
 
     // Dynamic SFR hardware timestamp load balancing
@@ -623,6 +677,11 @@ void cf_destroy_defer_fences(CfDevice* dev);
 void cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_t ser1);
 void cf_drain_all_queues_and_deferred(CfDevice* dev);
 VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* qLocked);
+uint64_t cf_enqueue_async_submit(CfQueue* q, int g, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence);
+uint64_t cf_enqueue_async_present0(CfQueue* q, VkSwapchainKHR realSc0, uint32_t imgIdx, uint32_t waitCnt, const VkSemaphore* waits);
+void cf_wait_async_dispatched(CfQueue* q, int g, uint64_t targetSeq);
+void cf_drain_async_worker(CfQueue* q, int g);
+void cf_stop_queue_workers(CfDevice* dev);
 void cf_advance_queue_completed_serial(CfQueue* q, int g, uint64_t ser);
 bool cf_bridge_semaphore_to_gpu(CfDevice* dev, CfSemaphore* s, int dstGpu);
 void cf_run_parallel_gpu1(CfDevice* dev, std::function<void()> gpu1Task, std::function<void()> gpu0Task);

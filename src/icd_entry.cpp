@@ -79,6 +79,8 @@ const CfConfig& cf_get_config() {
             g_config.direct_peer_image = (std::atoi(dp) != 0);
         if (const char* oc = std::getenv("D500_CF_OVERLAP_COPY"))
             g_config.afr_overlap_copy = (std::atoi(oc) != 0);
+        if (const char* as = std::getenv("D500_CF_ASYNC_SUBMIT"))
+            g_config.async_submit = (std::atoi(as) != 0);
         if (const char* thp = std::getenv("D500_CF_THP"))
             g_config.swapchain_thp = (std::atoi(thp) != 0);
         if (const char* sr = std::getenv("D500_CF_SINGLE_RECORD"))
