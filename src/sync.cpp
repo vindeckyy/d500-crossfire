@@ -692,7 +692,8 @@ bool cf_sync_image_hazard(CfDevice* dev, CfQueue* q, CfImage* img, int srcGpu, i
 // =============================================================================
 
 static inline void decide_batch_routing(CfDevice* dev, const VkSubmitInfo& si,
-                                        bool& broadcastBoth, int& targetGpu, bool& hasMidFrameUploads) {
+                                        bool& broadcastBoth, int& targetGpu,
+                                        bool& hasMidFrameUploads, bool& touchesSwapOut) {
     bool anyDraw = false;
     bool anySwap = false;
     bool anyUpload = false;
@@ -724,6 +725,7 @@ static inline void decide_batch_routing(CfDevice* dev, const VkSubmitInfo& si,
     }
 
     hasMidFrameUploads = anyUpload;
+    touchesSwapOut = anySwap;
 
     if (!dev->hasPeer || dev->mode == CfMode::SINGLE) {
         broadcastBoth = false;
@@ -878,7 +880,22 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
         bool broadcastBoth = false;
         int targetGpu = 0;
         bool hasMidFrameUploads = false;
-        decide_batch_routing(dev, si, broadcastBoth, targetGpu, hasMidFrameUploads);
+        bool touchesSwap = false;
+        decide_batch_routing(dev, si, broadcastBoth, targetGpu, hasMidFrameUploads, touchesSwap);
+
+        // SMOOTH AFR OVERLAP PACING:
+        // Flush pending odd Frame N right BEFORE even Frame N+1's swapchain pass (AFTER all of
+        // Frame N+1's offscreen 3D/shadow/HDR submits are already queued on q->real[0]!).
+        // Prevents Frame N and Frame N+1 from presenting 10us apart back-to-back (eliminating visual stutter)
+        // while preserving full dual-GPU overlap across all offscreen 3D passes!
+        if (touchesSwap && !broadcastBoth && targetGpu == 0 &&
+            dev->activeSwapchain && dev->activeSwapchain->hasPendingOddPresent) {
+            if (vkSubCnt[0] > 0) {
+                dev->radv[0].vkQueueSubmit(q->real[0], vkSubCnt[0], vkSubs[0], VK_NULL_HANDLE);
+                vkSubCnt[0] = 0;
+            }
+            cf_flush_pending_present(dev, q);
+        }
 
         if (broadcastBoth) {
             dev->telemetry.broadcastSubmits.fetch_add(1, std::memory_order_relaxed);
