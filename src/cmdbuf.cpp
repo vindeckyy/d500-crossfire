@@ -537,16 +537,29 @@ static inline uint32_t get_sfr_split_y(CfCommandBuffer* cb) {
 
 static inline void maybe_begin_sfr_timestamps(CfCommandBuffer* cb) {
     cb->sfrTimestampActive = false;
-    if (!cb->currentPassSfrEligible || !cb->targetSwapchain || cb->swapchainImageIndex < 0) return;
+    // Timestamps are also recorded for AFR swapchain passes (diagnostics only),
+    // but strictly keep the SFR split bookkeeping below to real SFR passes: the
+    // eligibility flag drives clamp_rect_for_sfr and stamps slot.frameSplitY,
+    // which the handoff copy uses as a y-offset. Applying either during AFR
+    // would split the render and copy a single band.
+    const bool sfrPass = cb->currentPassSfrEligible;
+    const bool tsPass = sfrPass ||
+        (cb->dev->mode == CfMode::AFR && cb->currentPassIsSwapchain &&
+         cb->currentPassExtent.height >= 4);
+    if (!tsPass || !cb->targetSwapchain || cb->swapchainImageIndex < 0) return;
     auto* sc = cb->targetSwapchain;
     if (cb->oneTimeSubmit) sc->sfrHasOneTimeCb = true;
-    // Stamp slot.frameSplitY so copyCb0 ALWAYS matches the exact split used during recording!
     uint32_t idx = (uint32_t)cb->swapchainImageIndex;
-    if (idx < sc->slots.size()) {
+    if (sfrPass && idx < sc->slots.size()) {
         sc->slots[idx].frameSplitY = sc->sfrSplitY;
     }
     if (!sc->sfrQueryPool[0] || !sc->sfrQueryPool[1] || !cb->oneTimeSubmit) return;
-    for (int g = 0; g < 2; ++g) {
+    // Only stamp the GPUs this command buffer is actually recorded on. In AFR a
+    // frame is recorded on exactly one GPU, so touching both would write into a
+    // command buffer that is never submitted and read back as zero.
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         cb->dev->radv[g].vkCmdResetQueryPool(cb->real[g], sc->sfrQueryPool[g], idx * 4, 2);
         cb->dev->radv[g].vkCmdWriteTimestamp(cb->real[g], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                              sc->sfrQueryPool[g], idx * 4 + 0);
@@ -559,7 +572,9 @@ static inline void maybe_end_sfr_timestamps(CfCommandBuffer* cb) {
     if (!cb->sfrTimestampActive || !cb->targetSwapchain) return;
     auto* sc = cb->targetSwapchain;
     uint32_t idx = cb->sfrTimestampSlot;
-    for (int g = 0; g < 2; ++g) {
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g) {
         cb->dev->radv[g].vkCmdWriteTimestamp(cb->real[g], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                              sc->sfrQueryPool[g], idx * 4 + 1);
     }

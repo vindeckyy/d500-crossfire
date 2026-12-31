@@ -721,7 +721,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSwapchainKHR(
     if (r != VK_SUCCESS) return fail(r == VK_INCOMPLETE ? VK_ERROR_INITIALIZATION_FAILED : r);
 
     // Create timestamp query pools for dynamic SFR auto-balancing (4 queries per swapchain slot)
-    if (dev->mode == CfMode::SFR && cfg.sfr_dynamic && dev->hasPeer) {
+    if (dev->hasPeer && ((dev->mode == CfMode::SFR && cfg.sfr_dynamic) ||
+                         ((cfg.stats || cfg.debug) && dev->mode == CfMode::AFR))) {
         sc->sfrQueryWritten.assign(imgCount, false);
         for (int g = 0; g < 2; ++g) {
             sc->timestampPeriodNs[g] = dev->physDev->props[g].limits.timestampPeriod;
@@ -1091,6 +1092,29 @@ VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* q) {
     return result;
 }
 
+// AFR per-GPU frame-cost probe (diagnostic only). In AFR exactly one GPU records
+// the swapchain pass for a given frame, so read that GPU's timestamp pair and
+// keep an EMA. This shows whether the two producers are actually balanced, which
+// the SFR-only balancer could never reveal.
+static void cf_probe_afr_frame_cost(CfDevice* dev, CfSwapchain* sc, uint32_t slotIdx, int gpu) {
+    const auto& cfg = cf_get_config();
+    if (!(cfg.stats || cfg.debug) || dev->mode != CfMode::AFR) return;
+    if (!sc->sfrQueryPool[gpu]) return;
+    if (slotIdx >= sc->sfrQueryWritten.size() || !sc->sfrQueryWritten[slotIdx]) return;
+    sc->sfrQueryWritten[slotIdx] = false;
+    uint64_t q[2] = {};
+    VkResult r = dev->radv[gpu].vkGetQueryPoolResults(dev->real[gpu], sc->sfrQueryPool[gpu],
+        slotIdx * 4, 2, sizeof(q), q, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    if (r != VK_SUCCESS || q[1] <= q[0]) return;
+    const double ms = (double)(q[1] - q[0]) * sc->timestampPeriodNs[gpu] * 1e-6;
+    static double ema[2] = {0.0, 0.0};
+    ema[gpu] = (ema[gpu] == 0.0) ? ms : (0.85 * ema[gpu] + 0.15 * ms);
+    static std::atomic<uint32_t> tick{0};
+    if ((tick.fetch_add(1, std::memory_order_relaxed) % 32) == 0)
+        CF_INFO("STATS [AFR] GPU0 frame render=%.2f ms | GPU1 frame render=%.2f ms",
+                ema[0], ema[1]);
+}
+
 // Advance the AFR frame counter and decide which physical GPU renders the next
 // frame. At weight 0.5 this reproduces the historical strict alternation
 // (fnum & 1) exactly; other weights spread GPU0's share evenly over the
@@ -1177,6 +1201,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         dev->hasLastPresent = true;
 
         VkResult r = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
+        cf_probe_afr_frame_cost(dev, sc, imgIdx, 0);
         if (sc->peerReady && dev->mode == CfMode::AFR) {
             cf_afr_advance_gpu(dev);
         }
@@ -1309,6 +1334,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     pi.pImageIndices = &imgIdx;
 
     VkResult rp = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
+    if (!isSfr) cf_probe_afr_frame_cost(dev, sc, imgIdx, 1);
     if (!isSfr && sc->peerReady && dev->mode == CfMode::AFR) {
         cf_afr_advance_gpu(dev);
     }
