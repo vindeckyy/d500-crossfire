@@ -610,7 +610,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSwapchainKHR(
             (int)ci.presentMode, (int)pCreateInfo->presentMode,
             cf_mode_name(dev->mode),
             !sc->peerReady ? "OFF" :
-            (sc->directPeerActive ? "Direct-OPTIMAL-THP (Zero-Copy-Out!)" : "2-Copy-THP-Fallback"));
+            (sc->directPeerActive ? (cfg.swapchain_thp ? "Direct-OPTIMAL-THP (Zero-Copy-Out!)" : "Direct-OPTIMAL-Userptr (Zero-Copy-Out!)")
+                                  : "2-Copy-Userptr-Fallback"));
 
     *pSwapchain = reinterpret_cast<VkSwapchainKHR>(sc);
     return VK_SUCCESS;

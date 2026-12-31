@@ -958,6 +958,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateQueryPool(
     const VkAllocationCallbacks* pAllocator, VkQueryPool* pQueryPool) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* qp = new CfQueryPool();
+    qp->queryType = pCreateInfo->queryType;
     qp->queryCount = pCreateInfo->queryCount;
     qp->ownerGpu = std::make_unique<std::atomic<int8_t>[]>(pCreateInfo->queryCount);
     for (uint32_t i = 0; i < pCreateInfo->queryCount; ++i) qp->ownerGpu[i].store(-1, std::memory_order_relaxed);

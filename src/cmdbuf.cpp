@@ -45,6 +45,12 @@ static inline bool can_mirror_upload(const CfCommandBuffer* cb) {
     return (!cb->inRenderPass && cb->dev->mode == CfMode::AFR && cb->dev->hasPeer && cb->uploadCb[0] != VK_NULL_HANDLE);
 }
 
+// Companion uploadCb[g] is NEVER inside a render pass, so query dummy-signals & event mirrors
+// can be recorded into uploadCb[g] even while cb->real[g] IS inside a render pass!
+static inline bool can_mirror_peer_companion(const CfCommandBuffer* cb) {
+    return (cb->dev->mode == CfMode::AFR && cb->dev->hasPeer && cb->uploadCb[0] != VK_NULL_HANDLE);
+}
+
 static inline void ensure_upload_cb_begun(CfCommandBuffer* cb, int g) {
     if (!cb->uploadCb[g]) return;
     if (!cb->uploadCbActive[g]) {
@@ -233,13 +239,18 @@ static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->sfrTimestampActive = false;
     cb->sfrTimestampSlot = 0;
     cb->currentPassExtent = {0, 0};
+    cb->openQueryGpusMask = 0;
     cb->hasDrawOrDispatch = false;
     cb->hasUploadCommands = false;
+    cb->hasQueryResolve = false;
+    cb->lastResolvePool = nullptr;
+    cb->lastResolveQuery = 0;
     cb->touchesSwapchain = false;
     cb->swapchainImageIndex = -1;
     cb->targetSwapchain = nullptr;
     if (!cb->usedCmdPools.empty()) cb->usedCmdPools.clear();
     if (!cb->usedDescPools.empty()) cb->usedDescPools.clear();
+    if (!cb->writtenQueries.empty()) cb->writtenQueries.clear();
     if (!cb->writtenImages.empty()) cb->writtenImages.clear();
     if (!cb->readImages.empty()) cb->readImages.clear();
 }
@@ -1523,6 +1534,29 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdExecuteCommands(
         if (sec->hasUploadCommands) cb->hasUploadCommands = true;
         if (sec->pool) record_unique_ptr(cb->usedCmdPools, sec->pool);
         for (auto* dp : sec->usedDescPools) record_unique_ptr(cb->usedDescPools, dp);
+        for (const auto& wq : sec->writtenQueries) {
+            cb->writtenQueries.push_back(wq);
+            // Dummy-signal peer hardware query availability so PKT3_WAIT_REG_MEM can NEVER deadlock!
+            if (can_mirror_peer_companion(cb) && wq.pool) {
+                cb->hasUploadCommands = true;
+                int uStart, uEnd;
+                get_upload_mirror_range(cb, uStart, uEnd);
+                for (int g = uStart; g < uEnd; ++g) {
+                    ensure_upload_cb_begun(cb, g);
+                    for (uint32_t qOff = 0; qOff < wq.count; ++qOff) {
+                        uint32_t qIdx = wq.first + qOff;
+                        if (wq.isTimestamp) {
+                            cb->dev->radv[g].vkCmdWriteTimestamp(
+                                cb->uploadCb[g], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, wq.pool->real[g], qIdx);
+                        } else if (wq.pool->queryType == VK_QUERY_TYPE_OCCLUSION ||
+                                   wq.pool->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+                            cb->dev->radv[g].vkCmdBeginQuery(cb->uploadCb[g], wq.pool->real[g], qIdx, wq.flags);
+                            cb->dev->radv[g].vkCmdEndQuery(cb->uploadCb[g], wq.pool->real[g], qIdx);
+                        }
+                    }
+                }
+            }
+        }
         if (cb->dev->trackHazards) {
             for (auto* img : sec->readImages) record_unique_img(cb->readImages, img);
             for (auto* img : sec->writtenImages) record_unique_img(cb->writtenImages, img);
@@ -1538,7 +1572,13 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdExecuteCommands(
 }
 
 // =============================================================================
-// Query Pool Command Hooks (Tracks Per-Query GPU Ownership for AFR!)
+// Query Pool & Event Command Hooks
+// Prevents GCN 1.0 Tahiti PKT3_WAIT_REG_MEM hardware GFX ring deadlocks in AFR!
+// - Every single-GPU query/event also signals its peer hardware object via uploadCb[peer],
+//   guaranteeing availability == 1 on BOTH GPUs so WAIT_BIT / WaitEvents can NEVER stall!
+// - Exact query GPU ownership is stamped at vkQueueSubmit time (zero thread race!) and
+//   vkCmdCopyQueryPoolResults writes shared userptr readback buffers exclusively from the
+//   GPU that executed the real query (preventing dummy 0 overwrites!).
 // =============================================================================
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetQueryPool(
@@ -1552,6 +1592,16 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetQueryPool(
         qp->ownerGpu[i].store(tag, std::memory_order_relaxed);
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdResetQueryPool(cb->real[g], qp->real[g], firstQuery, queryCount);
+
+    if (can_mirror_peer_companion(cb)) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            cb->dev->radv[g].vkCmdResetQueryPool(cb->uploadCb[g], qp->real[g], firstQuery, queryCount);
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginQuery(
@@ -1560,10 +1610,24 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginQuery(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    if (query < qp->queryCount)
-        qp->ownerGpu[query].store((cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    for (int g = gStart; g < gEnd; ++g)
+    if (query < qp->queryCount && cb->activeRecordGpu >= 0)
+        qp->ownerGpu[query].store((int8_t)cb->activeRecordGpu, std::memory_order_relaxed);
+    cb->writtenQueries.push_back({qp, query, 1, flags, false});
+    for (int g = gStart; g < gEnd; ++g) {
         cb->dev->radv[g].vkCmdBeginQuery(cb->real[g], qp->real[g], query, flags);
+        cb->openQueryGpusMask |= (1 << g);
+    }
+    if (can_mirror_peer_companion(cb) &&
+        (qp->queryType == VK_QUERY_TYPE_OCCLUSION || qp->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS)) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            cb->dev->radv[g].vkCmdBeginQuery(cb->uploadCb[g], qp->real[g], query, flags);
+            cb->dev->radv[g].vkCmdEndQuery(cb->uploadCb[g], qp->real[g], query);
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndQuery(
@@ -1572,8 +1636,77 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndQuery(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    for (int g = gStart; g < gEnd; ++g)
-        cb->dev->radv[g].vkCmdEndQuery(cb->real[g], qp->real[g], query);
+    int mask = cb->openQueryGpusMask;
+    for (int g = 0; g < 2; ++g) {
+        if ((g >= gStart && g < gEnd) || (mask & (1 << g))) {
+            cb->dev->radv[g].vkCmdEndQuery(cb->real[g], qp->real[g], query);
+        }
+    }
+    cb->openQueryGpusMask = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyQueryPoolResults(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount,
+    VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize stride, VkQueryResultFlags flags) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
+    auto* dst = reinterpret_cast<CfBuffer*>(dstBuffer);
+    if (!qp || !dst || queryCount == 0) return;
+
+    cb->hasQueryResolve = true;
+    cb->lastResolvePool = qp;
+    cb->lastResolveQuery = firstQuery;
+
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+
+    // Non-AFR or non-shared destination buffer: emit directly (dummy-signaling prevents any WAIT_BIT hang!)
+    if (cb->dev->mode != CfMode::AFR || !cb->dev->hasPeer || !dst->boundMem || !dst->boundMem->isUserptrShared) {
+        for (int g = gStart; g < gEnd; ++g) {
+            cb->dev->radv[g].vkCmdCopyQueryPoolResults(
+                cb->real[g], qp->real[g], firstQuery, queryCount, dst->real[g], dstOffset, stride, flags);
+        }
+        return;
+    }
+
+    // AFR + shared userptr readback buffer: route each query strictly to the GPU that actually wrote it!
+    for (uint32_t i = 0; i < queryCount; ) {
+        uint32_t qIdx = firstQuery + i;
+        int8_t og = (qIdx < qp->queryCount) ? qp->ownerGpu[qIdx].load(std::memory_order_acquire) : -1;
+        uint32_t run = 1;
+        while (i + run < queryCount) {
+            uint32_t nIdx = firstQuery + i + run;
+            int8_t nog = (nIdx < qp->queryCount) ? qp->ownerGpu[nIdx].load(std::memory_order_acquire) : -1;
+            if (nog != og) break;
+            run++;
+        }
+        VkDeviceSize subOff = dstOffset + (VkDeviceSize)i * stride;
+        if (og == 0 || og == 1) {
+            // Known owner GPU `og`: emit on cb->real[og] (if active) AND cb->uploadCb[og] (if cb routes to peer!)
+            if (og >= gStart && og < gEnd) {
+                cb->dev->radv[og].vkCmdCopyQueryPoolResults(
+                    cb->real[og], qp->real[og], qIdx, run, dst->real[og], subOff, stride, flags);
+            }
+            if (can_mirror_peer_companion(cb)) {
+                int uStart, uEnd;
+                get_upload_mirror_range(cb, uStart, uEnd);
+                if (og >= uStart && og < uEnd) {
+                    cb->hasUploadCommands = true;
+                    ensure_upload_cb_begun(cb, og);
+                    cb->dev->radv[og].vkCmdCopyQueryPoolResults(
+                        cb->uploadCb[og], qp->real[og], qIdx, run, dst->real[og], subOff, stride, flags);
+                }
+            }
+        } else {
+            // Unsubmitted same-frame query (og == -1): record on gStart..gEnd; decide_batch_routing
+            // will route standalone resolve CBs strictly to qp->ownerGpu at vkQueueSubmit time!
+            for (int g = gStart; g < gEnd; ++g) {
+                cb->dev->radv[g].vkCmdCopyQueryPoolResults(
+                    cb->real[g], qp->real[g], qIdx, run, dst->real[g], subOff, stride, flags);
+            }
+        }
+        i += run;
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp(
@@ -1582,10 +1715,20 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    if (query < qp->queryCount)
-        qp->ownerGpu[query].store((cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    if (query < qp->queryCount && cb->activeRecordGpu >= 0)
+        qp->ownerGpu[query].store((int8_t)cb->activeRecordGpu, std::memory_order_relaxed);
+    cb->writtenQueries.push_back({qp, query, 1, 0, true});
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdWriteTimestamp(cb->real[g], pipelineStage, qp->real[g], query);
+    if (can_mirror_peer_companion(cb)) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            cb->dev->radv[g].vkCmdWriteTimestamp(cb->uploadCb[g], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp->real[g], query);
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp2(
@@ -1594,13 +1737,100 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp2(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    if (query < qp->queryCount)
-        qp->ownerGpu[query].store((cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    if (query < qp->queryCount && cb->activeRecordGpu >= 0)
+        qp->ownerGpu[query].store((int8_t)cb->activeRecordGpu, std::memory_order_relaxed);
+    cb->writtenQueries.push_back({qp, query, 1, 0, true});
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdWriteTimestamp2(cb->real[g], stage, qp->real[g], query);
+    if (can_mirror_peer_companion(cb)) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            cb->dev->radv[g].vkCmdWriteTimestamp(cb->uploadCb[g], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp->real[g], query);
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp2KHR(
     VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query) {
     cf_vkCmdWriteTimestamp2(commandBuffer, stage, queryPool, query);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetEvent(
+    VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
+        cb->dev->radv[g].vkCmdSetEvent(cb->real[g], cf_unwrap_handle(event, g), stageMask);
+    if (can_mirror_peer_companion(cb)) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            cb->dev->radv[g].vkCmdSetEvent(cb->uploadCb[g], cf_unwrap_handle(event, g), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+        }
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetEvent(
+    VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    for (int g = gStart; g < gEnd; ++g)
+        cb->dev->radv[g].vkCmdResetEvent(cb->real[g], cf_unwrap_handle(event, g), stageMask);
+    if (can_mirror_peer_companion(cb)) {
+        cb->hasUploadCommands = true;
+        int uStart, uEnd;
+        get_upload_mirror_range(cb, uStart, uEnd);
+        for (int g = uStart; g < uEnd; ++g) {
+            ensure_upload_cb_begun(cb, g);
+            cb->dev->radv[g].vkCmdResetEvent(cb->uploadCb[g], cf_unwrap_handle(event, g), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+        }
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdWaitEvents(
+    VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent* pEvents,
+    VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
+    uint32_t memoryBarrierCount, const VkMemoryBarrier* pMemoryBarriers,
+    uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers,
+    uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int gStart, gEnd;
+    get_gpu_range(cb, gStart, gEnd);
+    CfArena arena;
+    for (int g = gStart; g < gEnd; ++g) {
+        const VkEvent* evs = cf_unwrap_handle_array(arena, pEvents, eventCount, g);
+        VkBufferMemoryBarrier* bb = nullptr;
+        if (bufferMemoryBarrierCount > 0) {
+            bb = arena.alloc<VkBufferMemoryBarrier>(bufferMemoryBarrierCount);
+            for (uint32_t i = 0; i < bufferMemoryBarrierCount; ++i) {
+                bb[i] = pBufferMemoryBarriers[i];
+                bb[i].buffer = cf_unwrap_handle(bb[i].buffer, g);
+            }
+        }
+        VkImageMemoryBarrier* ib = nullptr;
+        if (imageMemoryBarrierCount > 0) {
+            ib = arena.alloc<VkImageMemoryBarrier>(imageMemoryBarrierCount);
+            for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
+                auto* img = reinterpret_cast<CfImage*>(pImageMemoryBarriers[i].image);
+                ib[i] = pImageMemoryBarriers[i];
+                ib[i].image = img ? img->real[g] : VK_NULL_HANDLE;
+                if (g == 1) {
+                    ib[i].oldLayout = remap_barrier_layout_gpu1(img, ib[i].oldLayout);
+                    ib[i].newLayout = remap_barrier_layout_gpu1(img, ib[i].newLayout);
+                }
+            }
+        }
+        cb->dev->radv[g].vkCmdWaitEvents(
+            cb->real[g], eventCount, evs, srcStageMask, dstStageMask,
+            memoryBarrierCount, pMemoryBarriers,
+            bufferMemoryBarrierCount, bb,
+            imageMemoryBarrierCount, ib);
+    }
 }

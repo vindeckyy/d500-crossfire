@@ -38,7 +38,7 @@ struct CfConfig {
     float sfr_split = 0.5f;
     bool sfr_dynamic = true;
     bool direct_peer_image = true;
-    bool swapchain_thp = true;
+    bool swapchain_thp = false; // Disabled by default: prevents khugepaged PTE collapse on GCN 1.0 userptr!
     bool single_gpu_record = true;
     bool hazard_sync = false;
     bool stats = false;
@@ -289,17 +289,29 @@ struct CfCommandBuffer {
     uint32_t sfrTimestampSlot = 0;
     VkExtent2D currentPassExtent{0, 0};
 
+    int openQueryGpusMask = 0;
     bool hasDrawOrDispatch = false;
     bool hasUploadCommands = false;
+    bool hasQueryResolve = false;
+    CfQueryPool* lastResolvePool = nullptr;
+    uint32_t lastResolveQuery = 0;
     bool touchesSwapchain = false;
     int swapchainImageIndex = -1;
     CfSwapchain* targetSwapchain = nullptr;
 
     // Hardware completion tracking for safe peer-GPU reset/reuse
+    struct WrittenQueryRange {
+        CfQueryPool* pool = nullptr;
+        uint32_t first = 0;
+        uint32_t count = 0;
+        VkQueryControlFlags flags = 0;
+        bool isTimestamp = false;
+    };
     std::atomic<CfQueue*> lastQueue{nullptr};
     std::atomic<uint64_t> lastSubmitSerial[2]{0, 0};
     std::vector<CfCommandPool*> usedCmdPools;
     std::vector<CfDescriptorPool*> usedDescPools;
+    std::vector<WrittenQueryRange> writtenQueries;
 
     // Inter-frame hazard tracking
     std::vector<CfImage*> writtenImages;
@@ -422,6 +434,7 @@ struct CfDescriptorUpdateTemplate {
 
 struct CfQueryPool {
     VkQueryPool real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkQueryType queryType = VK_QUERY_TYPE_OCCLUSION;
     uint32_t queryCount = 0;
     std::unique_ptr<std::atomic<int8_t>[]> ownerGpu; // 0 = GPU0, 1 = GPU1, -1 = both/default GPU0
 };

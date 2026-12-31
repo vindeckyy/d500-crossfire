@@ -61,6 +61,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     if (fenceCount == 1) {
         auto* f = reinterpret_cast<CfFence*>(pFences[0]);
+        if (f->ownerGpu.load(std::memory_order_acquire) != -2) {
+            cf_wait_queue_serial_done(dev, f->lastQueue.load(std::memory_order_acquire),
+                                      f->signaledSerial[0].load(std::memory_order_acquire),
+                                      f->signaledSerial[1].load(std::memory_order_acquire));
+        }
         f->ownerGpu.store(-2, std::memory_order_release);
         f->virtualSignaled.store(false, std::memory_order_release);
         f->signaledSerial[0].store(0, std::memory_order_release);
@@ -76,6 +81,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
     VkFence* f1 = (fenceCount <= 16) ? f1Stack : arena.alloc<VkFence>(fenceCount);
     for (uint32_t i = 0; i < fenceCount; ++i) {
         auto* f = reinterpret_cast<CfFence*>(pFences[i]);
+        if (f->ownerGpu.load(std::memory_order_acquire) != -2) {
+            cf_wait_queue_serial_done(dev, f->lastQueue.load(std::memory_order_acquire),
+                                      f->signaledSerial[0].load(std::memory_order_acquire),
+                                      f->signaledSerial[1].load(std::memory_order_acquire));
+        }
         f->ownerGpu.store(-2, std::memory_order_release);
         f->virtualSignaled.store(false, std::memory_order_release);
         f->signaledSerial[0].store(0, std::memory_order_release);
@@ -458,6 +468,9 @@ static inline void decide_batch_routing(CfDevice* dev, const VkSubmitInfo& si,
     bool anyDraw = false;
     bool anySwap = false;
     bool anyUpload = false;
+    bool anyQueryResolve = false;
+    CfQueryPool* resolvePool = nullptr;
+    uint32_t resolveQuery = 0;
     int swapOwner = -1;
     int forcedGpu = -1;
 
@@ -466,6 +479,11 @@ static inline void decide_batch_routing(CfDevice* dev, const VkSubmitInfo& si,
         if (cb->recordedForGpu >= 0) forcedGpu = cb->recordedForGpu;
         if (cb->hasDrawOrDispatch) anyDraw = true;
         if (cb->hasUploadCommands) anyUpload = true;
+        if (cb->hasQueryResolve && cb->lastResolvePool) {
+            anyQueryResolve = true;
+            resolvePool = cb->lastResolvePool;
+            resolveQuery = cb->lastResolveQuery;
+        }
         if (cb->touchesSwapchain && cb->targetSwapchain && cb->swapchainImageIndex >= 0 &&
             cb->swapchainImageIndex < (int)cb->targetSwapchain->slots.size()) {
             anySwap = true;
@@ -487,6 +505,17 @@ static inline void decide_batch_routing(CfDevice* dev, const VkSubmitInfo& si,
         broadcastBoth = false;
         targetGpu = forcedGpu;
         return;
+    }
+
+    // Standalone query-resolve CB in AFR -> route strictly to the GPU that executed the query!
+    if (!anyDraw && !anySwap && anyQueryResolve && dev->mode == CfMode::AFR && resolvePool &&
+        resolveQuery < resolvePool->queryCount) {
+        int8_t qog = resolvePool->ownerGpu[resolveQuery].load(std::memory_order_acquire);
+        if (qog == 0 || qog == 1) {
+            broadcastBoth = false;
+            targetGpu = (int)qog;
+            return;
+        }
     }
 
     // Pure transfer / setup CB (no draws, no dispatches, doesn't target swapchain) -> BROADCAST to BOTH GPUs!
@@ -549,7 +578,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
         q->submitSerial[0].load(std::memory_order_acquire) + 1,
         q->submitSerial[1].load(std::memory_order_acquire) + 1
     };
-    auto stamp_cb_usage = [&](CfCommandBuffer* cb, int g) {
+    auto stamp_cb_usage = [&](CfCommandBuffer* cb, int g, bool isPrimaryExec, int8_t queryOwnerTag) {
         cb->lastQueue.store(q, std::memory_order_release);
         cb->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
         if (cb->pool) {
@@ -563,6 +592,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
         for (auto* dp : cb->usedDescPools) {
             dp->lastQueue.store(q, std::memory_order_release);
             dp->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
+        }
+        if (isPrimaryExec) {
+            for (const auto& wq : cb->writtenQueries) {
+                if (!wq.pool) continue;
+                for (uint32_t i = 0; i < wq.count && (wq.first + i) < wq.pool->queryCount; ++i) {
+                    wq.pool->ownerGpu[wq.first + i].store(queryOwnerTag, std::memory_order_release);
+                }
+            }
         }
     };
 
@@ -614,7 +651,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
                     for (uint32_t c = 0; c < si.commandBufferCount; ++c) {
                         auto* cb = reinterpret_cast<CfCommandBuffer*>(si.pCommandBuffers[c]);
                         cbs[c] = cb->real[g];
-                        stamp_cb_usage(cb, g);
+                        stamp_cb_usage(cb, g, g == 0, -1);
                     }
                     dst.commandBufferCount = si.commandBufferCount;
                     dst.pCommandBuffers = cbs;
@@ -688,7 +725,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
                 for (uint32_t c = 0; c < si.commandBufferCount; ++c) {
                     auto* cb = reinterpret_cast<CfCommandBuffer*>(si.pCommandBuffers[c]);
                     cbs[c] = cb->real[g];
-                    stamp_cb_usage(cb, g);
+                    stamp_cb_usage(cb, g, true, (int8_t)g);
                 }
                 dst.commandBufferCount = si.commandBufferCount;
                 dst.pCommandBuffers = cbs;
@@ -714,7 +751,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
                     auto* cb = reinterpret_cast<CfCommandBuffer*>(si.pCommandBuffers[c]);
                     if (cb->uploadCbHasCmds[peer] && cb->uploadCb[peer]) {
                         upCbs[upCnt++] = cb->uploadCb[peer];
-                        stamp_cb_usage(cb, peer);
+                        stamp_cb_usage(cb, peer, false, (int8_t)g);
                     }
                 }
                 if (upCnt > 0) {
@@ -755,7 +792,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
         bool attach[2] = { vkSubCnt[0] > 0, vkSubCnt[1] > 0 };
         if (dev->mode != CfMode::SINGLE && dev->hasPeer) {
             for (int g = 0; g < 2; ++g) {
-                if (!attach[g] && q->hasUnfencedWork[g]) {
+                bool peerInFlight = (finalSer[g] > q->completedSerial[g].load(std::memory_order_acquire));
+                if (!attach[g] && (q->hasUnfencedWork[g] || peerInFlight)) {
                     attach[g] = true;
                     needEmptyFence[g] = true;
                 }

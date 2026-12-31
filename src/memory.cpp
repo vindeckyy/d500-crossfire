@@ -70,42 +70,64 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
         void* hostPtr = (mpPtr != MAP_FAILED) ? mpPtr : nullptr;
 
         if (hostPtr) {
-            bool ok = true;
+            bool ok = false;
             VkDeviceMemory tmpMem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
             uint32_t tmpType[2] = {0, 0};
 
-            for (int g = 0; g < 2; ++g) {
-                const auto& mp = (g == 0) ? mp0 : mp1;
-                VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-                if (dev->radv[g].vkGetMemoryHostPointerPropertiesEXT(
-                        dev->real[g], VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, hostPtr, &hp) != VK_SUCCESS) {
-                    ok = false; break;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                ok = true;
+                tmpMem[0] = tmpMem[1] = VK_NULL_HANDLE;
+                for (int g = 0; g < 2; ++g) {
+                    const auto& mp = (g == 0) ? mp0 : mp1;
+                    VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+                    if (dev->radv[g].vkGetMemoryHostPointerPropertiesEXT(
+                            dev->real[g], VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, hostPtr, &hp) != VK_SUCCESS) {
+                        ok = false; break;
+                    }
+                    uint32_t mtype = cf_find_mem_type(mp, hp.memoryTypeBits,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                    if (mtype == UINT32_MAX)
+                        mtype = cf_find_mem_type(mp, hp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+                    if (mtype == UINT32_MAX)
+                        mtype = cf_find_mem_type(mp, hp.memoryTypeBits, 0);
+                    if (mtype == UINT32_MAX) { ok = false; break; }
+
+                    const VkMemoryAllocateInfo* unwrapped = cf_unwrap_VkMemoryAllocateInfo(arena, pAllocateInfo, g);
+                    VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+                    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+                    imp.pHostPointer = hostPtr;
+                    imp.pNext = unwrapped->pNext;
+
+                    VkMemoryAllocateInfo mai = *unwrapped;
+                    mai.pNext = &imp;
+                    mai.allocationSize = alignedSz;
+                    mai.memoryTypeIndex = mtype;
+
+                    VkResult ar = dev->radv[g].vkAllocateMemory(dev->real[g], &mai, pAllocator, &tmpMem[g]);
+                    if (ar != VK_SUCCESS) {
+                        ok = false; break;
+                    }
+                    tmpType[g] = mtype;
                 }
-                uint32_t mtype = cf_find_mem_type(mp, hp.memoryTypeBits,
-                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                if (mtype == UINT32_MAX)
-                    mtype = cf_find_mem_type(mp, hp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-                if (mtype == UINT32_MAX)
-                    mtype = cf_find_mem_type(mp, hp.memoryTypeBits, 0);
-                if (mtype == UINT32_MAX) { ok = false; break; }
-
-                const VkMemoryAllocateInfo* unwrapped = cf_unwrap_VkMemoryAllocateInfo(arena, pAllocateInfo, g);
-                VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
-                imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-                imp.pHostPointer = hostPtr;
-                imp.pNext = unwrapped->pNext;
-
-                VkMemoryAllocateInfo mai = *unwrapped;
-                mai.pNext = &imp;
-                mai.allocationSize = alignedSz;
-                mai.memoryTypeIndex = mtype;
-
-                VkResult ar = dev->radv[g].vkAllocateMemory(dev->real[g], &mai, pAllocator, &tmpMem[g]);
-                if (ar != VK_SUCCESS) {
-                    ok = false; break;
+                if (ok) break;
+                for (int g = 0; g < 2; ++g) {
+                    if (tmpMem[g]) {
+                        dev->radv[g].vkFreeMemory(dev->real[g], tmpMem[g], pAllocator);
+                        tmpMem[g] = VK_NULL_HANDLE;
+                    }
                 }
-                tmpType[g] = mtype;
+                bool hasDeferred = false;
+                if (attempt == 0) {
+                    std::lock_guard<std::mutex> dl(dev->deferMutex);
+                    hasDeferred = (dev->totalDeferredBytes > 0 || !dev->pendingDeferFns.empty() || !dev->activeDeferBatches.empty());
+                }
+                if (hasDeferred) {
+                    // Reclaim deferred GART/VRAM BOs on 1024MB Tahiti GART table and retry!
+                    cf_drain_all_queues_and_deferred(dev);
+                    continue;
+                }
+                break;
             }
 
             if (ok) {
@@ -177,8 +199,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
 // Lock order invariant: dev->mutex (snapshot only) -> q->submitMutex -> dev->deferMutex
 // =============================================================================
 
-static constexpr size_t kDeferHighWaterBytes = 64ull * 1024ull * 1024ull; // 64 MB cap (safe for 3 GiB D500!)
-static constexpr size_t kDeferHighWaterCount = 2048;
+static constexpr size_t kDeferHighWaterBytes = 32ull * 1024ull * 1024ull; // 32 MB cap (protects 1024MB Tahiti GART & 3GB VRAM!)
+static constexpr size_t kDeferHighWaterCount = 512;
 
 void cf_advance_queue_completed_serial(CfQueue* q, int g, uint64_t ser) {
     if (!q || ser == 0 || g < 0 || g > 1) return;

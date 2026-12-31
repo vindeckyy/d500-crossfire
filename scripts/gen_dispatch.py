@@ -200,9 +200,13 @@ HAND_WRITTEN = {
     "vkCmdResetQueryPool",
     "vkCmdBeginQuery",
     "vkCmdEndQuery",
+    "vkCmdCopyQueryPoolResults",
     "vkCmdWriteTimestamp",
     "vkCmdWriteTimestamp2",
     "vkCmdWriteTimestamp2KHR",
+    "vkCmdSetEvent",
+    "vkCmdResetEvent",
+    "vkCmdWaitEvents",
     "vkGetPipelineCacheData",
     "vkMergePipelineCaches",
     # Command pools & buffers

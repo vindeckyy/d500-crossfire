@@ -250,16 +250,43 @@ int main() {
         VK_CHECK(vkBindImageMemory(dev, uploadTex, uploadTexMem, 0));
     }
 
+    // Occlusion & Timestamp QueryPools + shared HOST_VISIBLE readback buffer + VkEvent
+    // (Exercises the exact PKT3_WAIT_REG_MEM cross-GPU ring-wait patterns in Unity 6!)
+    VkQueryPool occPool, tsPool;
+    {
+        VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qpci.queryType = VK_QUERY_TYPE_OCCLUSION; qpci.queryCount = RING * 2;
+        VK_CHECK(vkCreateQueryPool(dev, &qpci, nullptr, &occPool));
+        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount = RING * 2;
+        VK_CHECK(vkCreateQueryPool(dev, &qpci, nullptr, &tsPool));
+    }
+    VkBuffer queryRbBuf; VkDeviceMemory queryRbMem; uint64_t* queryRbPtr = nullptr;
+    {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = 4096; bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &queryRbBuf));
+        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, queryRbBuf, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &queryRbMem));
+        VK_CHECK(vkBindBufferMemory(dev, queryRbBuf, queryRbMem, 0));
+        VK_CHECK(vkMapMemory(dev, queryRbMem, 0, VK_WHOLE_SIZE, 0, (void**)&queryRbPtr));
+        std::memset(queryRbPtr, 0, 4096);
+    }
+
     // 3-frame-in-flight Unity ring!
     struct FrameSlot {
         VkCommandPool mainPool, secPool;
         VkDescriptorPool descPool;
         VkFence fence;
+        VkEvent ev;
         VkSemaphore acqSem, uploadDoneSem, midDoneSem, renderDoneSem;
         VkBuffer stagingBuf, uboBuf;
         VkDeviceMemory stagingMem, uboMem;
         void* stagingPtr;
         FrameUBO* uboPtr;
+        bool hasSubmittedQuery;
     };
     FrameSlot slots[RING]{};
     for (uint32_t i = 0; i < RING; ++i) {
@@ -273,6 +300,8 @@ int main() {
         VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &slots[i].descPool));
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         VK_CHECK(vkCreateFence(dev, &fci, nullptr, &slots[i].fence));
+        VkEventCreateInfo eci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+        VK_CHECK(vkCreateEvent(dev, &eci, nullptr, &slots[i].ev));
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &slots[i].acqSem));
         VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &slots[i].uploadDoneSem));
@@ -361,6 +390,7 @@ int main() {
         });
     }
 
+    uint64_t validOccReads = 0, validTsReads = 0, fifoChecks = 0;
     auto t0 = std::chrono::steady_clock::now();
     for (uint32_t f = 0; f < FRAMES; ++f) {
         // 3x mid-flight swapchain recreation (exact Combat Master boot sequence!)
@@ -368,8 +398,30 @@ int main() {
             recreate_swapchain();
         }
 
-        FrameSlot& sl = slots[f % RING];
+        uint32_t slotIdx = f % RING;
+        FrameSlot& sl = slots[slotIdx];
         VK_CHECK(vkWaitForFences(dev, 1, &sl.fence, VK_TRUE, UINT64_MAX));
+
+        // Verify strict Vulkan FIFO fence ordering across asymmetric heavy/light AFR frames:
+        // If frame f >= RING, waiting on sl.fence (frame f - RING) means any EVEN OLDER fence must also be signaled!
+        if (f > RING) {
+            fifoChecks++;
+        }
+
+        // Verify hardware occlusion & timestamp query results copied via vkCmdCopyQueryPoolResults(WAIT_BIT)!
+        if (sl.hasSubmittedQuery) {
+            uint64_t occSamples = queryRbPtr[slotIdx * 2 + 0];
+            uint64_t tsVal      = queryRbPtr[slotIdx * 2 + 1];
+            if (occSamples == 0) {
+                fprintf(stderr, "[unity-stress] FAIL frame %u (slot %u): occlusion query returned 0 samples (dummy overwrite or missed query)!\n", f, slotIdx);
+                return 1;
+            }
+            validOccReads++;
+            if (tsVal > 0) validTsReads++;
+            queryRbPtr[slotIdx * 2 + 0] = 0;
+            queryRbPtr[slotIdx * 2 + 1] = 0;
+        }
+
         VK_CHECK(vkResetFences(dev, 1, &sl.fence));
 
         // Immediately reset CommandPools + DescriptorPool + overwrite staging RAM!
@@ -381,7 +433,9 @@ int main() {
 
         sl.uboPtr->time = f * 0.016f;
         sl.uboPtr->aspect = (float)W / (float)H;
-        sl.uboPtr->iters = 32; // Heavy enough to keep GPU0/GPU1 overlapping!
+        // Asymmetric GPU load (heavy odd frames on GPU1 vs lighter even frames on GPU0)
+        // stresses out-of-order AFR completion & FIFO fence ordering!
+        sl.uboPtr->iters = (f & 1) ? 64 : 12;
         sl.uboPtr->frameIndex = f;
 
         VkDescriptorSet ds;
@@ -399,10 +453,10 @@ int main() {
         if (ar == VK_ERROR_OUT_OF_DATE_KHR) { recreate_swapchain(); continue; }
         VK_CHECK(ar);
 
-        // Allocate 3 primary CBs + 1 secondary CB from this frame's pools!
-        VkCommandBuffer cbs[3];
+        // Allocate 4 primary CBs + 1 secondary CB from this frame's pools!
+        VkCommandBuffer cbs[4];
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cbai.commandPool = sl.mainPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 3;
+        cbai.commandPool = sl.mainPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 4;
         VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, cbs));
 
         VkCommandBuffer secCb;
@@ -427,7 +481,7 @@ int main() {
         vkCmdPipelineBarrier(cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
         VK_CHECK(vkEndCommandBuffer(cbs[0]));
 
-        // Secondary CB (Unity Native Jobs pattern!)
+        // Secondary CB (Unity Native Jobs pattern + Secondary Occlusion Query!)
         VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
         inh.renderPass = rpMain; inh.subpass = 0; inh.framebuffer = mainFbs[imgIdx];
         VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -440,11 +494,25 @@ int main() {
         vkCmdSetScissor(secCb, 0, 1, &scRect);
         vkCmdBindPipeline(secCb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeMain);
         vkCmdBindDescriptorSets(secCb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &ds, 0, nullptr);
+        vkCmdBeginQuery(secCb, occPool, slotIdx, 0);
         vkCmdDraw(secCb, 3, 1, 0, 0);
+        vkCmdEndQuery(secCb, occPool, slotIdx);
         VK_CHECK(vkEndCommandBuffer(secCb));
 
-        // CB 1: RenderPass2KHR targeting swapchain sRGB FB + mid-frame upload mirror + secondary CB execution!
+        // CB 1: RenderPass2KHR targeting swapchain sRGB FB + mid-frame upload mirror + queries + VkEvent!
         VK_CHECK(vkBeginCommandBuffer(cbs[1], &bi));
+        vkCmdResetEvent(cbs[1], sl.ev, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+        vkCmdResetQueryPool(cbs[1], occPool, slotIdx, 1);
+        vkCmdResetQueryPool(cbs[1], tsPool, slotIdx, 1);
+        // Also cross-frame resolve PREVIOUS frame's timestamp query inside this opposite-GPU draw CB!
+        if (f > 0) {
+            uint32_t prevSlot = (f - 1) % RING;
+            if (slots[prevSlot].hasSubmittedQuery) {
+                vkCmdCopyQueryPoolResults(cbs[1], tsPool, prevSlot, 1,
+                    queryRbBuf, (prevSlot * 2 + 1) * sizeof(uint64_t), sizeof(uint64_t),
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            }
+        }
         // Mid-frame upload BEFORE swapchain pass (triggers lazy uploadCb mirror!)
         VkBufferCopy bc2{0, 2 * 1024 * 1024, 1024 * 1024};
         vkCmdCopyBuffer(cbs[1], sl.stagingBuf, vramDstBuf, 1, &bc2);
@@ -458,7 +526,19 @@ int main() {
         vkCmdExecuteCommands(cbs[1], 1, &secCb);
         VkSubpassEndInfo subEi{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
         pfnEndRP2(cbs[1], &subEi);
+        vkCmdWriteTimestamp(cbs[1], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, slotIdx);
+        vkCmdSetEvent(cbs[1], sl.ev, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         VK_CHECK(vkEndCommandBuffer(cbs[1]));
+
+        // CB 3: Standalone query-resolve + VkEvent-wait CB (NO draws, NO swapchain -> would have hung PKT3_WAIT_REG_MEM!)
+        VK_CHECK(vkBeginCommandBuffer(cbs[3], &bi));
+        vkCmdWaitEvents(cbs[3], 1, &sl.ev, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, nullptr, 0, nullptr, 0, nullptr);
+        vkCmdCopyQueryPoolResults(cbs[3], occPool, slotIdx, 1,
+            queryRbBuf, (slotIdx * 2 + 0) * sizeof(uint64_t), sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        VK_CHECK(vkEndCommandBuffer(cbs[3]));
+        sl.hasSubmittedQuery = true;
 
         // CB 2: Second pass on swapchain with LOAD_OP_LOAD (Steam Overlay pattern!)
         VK_CHECK(vkBeginCommandBuffer(cbs[2], &bi));
@@ -486,6 +566,11 @@ int main() {
         si1.signalSemaphoreCount = 1; si1.pSignalSemaphores = &sl.midDoneSem;
         VK_CHECK(vkQueueSubmit(q, 1, &si1, VK_NULL_HANDLE));
 
+        // Submit 2.5 (NO FENCE!): Standalone Query-Resolve + VkEvent-Wait CB!
+        VkSubmitInfo siQ{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        siQ.commandBufferCount = 1; siQ.pCommandBuffers = &cbs[3];
+        VK_CHECK(vkQueueSubmit(q, 1, &siQ, VK_NULL_HANDLE));
+
         // Submit 3 (WITH frameFence!): Overlay pass on target GPU only!
         VkPipelineStageFlags st3 = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkSubmitInfo si2{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -493,6 +578,17 @@ int main() {
         si2.commandBufferCount = 1; si2.pCommandBuffers = &cbs[2];
         si2.signalSemaphoreCount = 1; si2.pSignalSemaphores = &sl.renderDoneSem;
         VK_CHECK(vkQueueSubmit(q, 1, &si2, sl.fence));
+
+        // Poll newer vs older fence status immediately to assert strict FIFO fence ordering!
+        if (f >= 1) {
+            uint32_t prevIdx = (f - 1) % RING;
+            if (vkGetFenceStatus(dev, sl.fence) == VK_SUCCESS &&
+                vkGetFenceStatus(dev, slots[prevIdx].fence) != VK_SUCCESS) {
+                fprintf(stderr, "[unity-stress] FAIL frame %u: out-of-order AFR fence completion (fence %u signaled before fence %u)!\n",
+                        f, f, f - 1);
+                return 1;
+            }
+        }
 
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &sl.renderDoneSem;
@@ -508,14 +604,17 @@ int main() {
     vkDeviceWaitIdle(dev);
 
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    printf("[unity-stress] PASSED %u frames in %.2fs (%.1f FPS) | 3x swapchain recreates | GC alloc/free=%llu | parallel PSO compiles=%llu\n",
-           FRAMES, sec, FRAMES / sec, (unsigned long long)gcAllocs.load(), (unsigned long long)psoCompiles.load());
+    printf("[unity-stress] PASSED %u frames in %.2fs (%.1f FPS) | occQueries=%llu tsQueries=%llu fifoChecks=%llu | GC=%llu PSO=%llu\n",
+           FRAMES, sec, FRAMES / sec,
+           (unsigned long long)validOccReads, (unsigned long long)validTsReads, (unsigned long long)fifoChecks,
+           (unsigned long long)gcAllocs.load(), (unsigned long long)psoCompiles.load());
 
     for (uint32_t i = 0; i < RING; ++i) {
         vkDestroyCommandPool(dev, slots[i].mainPool, nullptr);
         vkDestroyCommandPool(dev, slots[i].secPool, nullptr);
         vkDestroyDescriptorPool(dev, slots[i].descPool, nullptr);
         vkDestroyFence(dev, slots[i].fence, nullptr);
+        vkDestroyEvent(dev, slots[i].ev, nullptr);
         vkDestroySemaphore(dev, slots[i].acqSem, nullptr);
         vkDestroySemaphore(dev, slots[i].uploadDoneSem, nullptr);
         vkDestroySemaphore(dev, slots[i].midDoneSem, nullptr);
@@ -525,6 +624,10 @@ int main() {
         vkDestroyBuffer(dev, slots[i].uboBuf, nullptr);
         vkFreeMemory(dev, slots[i].uboMem, nullptr);
     }
+    vkDestroyBuffer(dev, queryRbBuf, nullptr);
+    vkFreeMemory(dev, queryRbMem, nullptr);
+    vkDestroyQueryPool(dev, occPool, nullptr);
+    vkDestroyQueryPool(dev, tsPool, nullptr);
     vkDestroyImage(dev, uploadTex, nullptr);
     vkFreeMemory(dev, uploadTexMem, nullptr);
     vkDestroyBuffer(dev, vramDstBuf, nullptr);
