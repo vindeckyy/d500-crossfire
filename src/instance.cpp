@@ -28,6 +28,10 @@ static bool is_blocked_device_ext(const char* name) {
         "VK_KHR_present_wait",
         "VK_KHR_present_id2",
         "VK_KHR_present_wait2",
+        "VK_EXT_swapchain_maintenance1",
+        "VK_KHR_swapchain_maintenance1",
+        "VK_EXT_host_image_copy",
+        "VK_EXT_present_timing",
     };
     for (const char* b : blocked) {
         if (std::strcmp(name, b) == 0) return true;
@@ -521,6 +525,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDevice(VkDevice device, const VkAllocatio
         dev->psoWorkerThread.join();
     }
     cf_drain_all_queues_and_deferred(dev);
+    cf_trim_userptr_pool(dev, 0);
     cf_destroy_defer_fences(dev);
     for (int g = 0; g < 2; ++g) {
         if (dev->hazardFence[g]) dev->radv[g].vkDestroyFence(dev->real[g], dev->hazardFence[g], nullptr);

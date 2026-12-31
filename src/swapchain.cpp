@@ -61,6 +61,7 @@ static bool alloc_thp_host_ram(size_t minBytes, void*& outPtr, size_t& outBytes,
             size_t tail = (addr + sz + TWO_MB) - (aligned + sz);
             if (tail > 0) munmap(reinterpret_cast<void*>(aligned + sz), tail);
             void* ptr = reinterpret_cast<void*>(aligned);
+            madvise(ptr, sz, MADV_DONTFORK);
             madvise(ptr, sz, MADV_HUGEPAGE);
             std::memset(ptr, 0, sz);
             outPtr = ptr;
@@ -75,6 +76,7 @@ static bool alloc_thp_host_ram(size_t minBytes, void*& outPtr, size_t& outBytes,
         outBytes = 0;
         return false;
     }
+    madvise(ptr, sz, MADV_DONTFORK);
     std::memset(ptr, 0, sz);
     outPtr = ptr;
     outBytes = sz;
@@ -611,7 +613,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSwapchainKHR(
             cf_mode_name(dev->mode),
             !sc->peerReady ? "OFF" :
             (sc->directPeerActive ? (cfg.swapchain_thp ? "Direct-OPTIMAL-THP (Zero-Copy-Out!)" : "Direct-OPTIMAL-Userptr (Zero-Copy-Out!)")
-                                  : "2-Copy-Userptr-Fallback"));
+                                  : "VRAM-Render + Userptr-DMA"));
 
     *pSwapchain = reinterpret_cast<VkSwapchainKHR>(sc);
     return VK_SUCCESS;
@@ -642,7 +644,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroySwapchainKHR(
         if (slot.peerSwapImage1) dev->radv[1].vkDestroyImage(dev->real[1], slot.peerSwapImage1, nullptr);
         if (slot.peerSwapMem1) dev->radv[1].vkFreeMemory(dev->real[1], slot.peerSwapMem1, nullptr);
         if (slot.xferHostPtr) free_thp_host_ram(slot.xferHostPtr, slot.xferHostBytes, slot.xferHostIsMalloc);
-        delete slot.cfImage;
+        if (slot.cfImage) {
+            slot.cfImage->destroyed.store(true, std::memory_order_release);
+            slot.cfImage->real[0] = VK_NULL_HANDLE;
+            slot.cfImage->real[1] = VK_NULL_HANDLE;
+            slot.cfImage->swapchain = nullptr;
+            cf_release_image(slot.cfImage);
+            slot.cfImage = nullptr;
+        }
     }
     for (int g = 0; g < 2; ++g) {
         if (sc->sfrQueryPool[g]) dev->radv[g].vkDestroyQueryPool(dev->real[g], sc->sfrQueryPool[g], nullptr);

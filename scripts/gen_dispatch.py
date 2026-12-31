@@ -219,6 +219,8 @@ HAND_WRITTEN = {
     "vkCreateCommandPool",
     "vkDestroyCommandPool",
     "vkResetCommandPool",
+    "vkTrimCommandPool",
+    "vkTrimCommandPoolKHR",
     "vkAllocateCommandBuffers",
     "vkFreeCommandBuffers",
     "vkResetCommandBuffer",
@@ -296,6 +298,15 @@ HAND_WRITTEN = {
     "vkSetDebugUtilsObjectTagEXT",
     "vkDebugMarkerSetObjectNameEXT",
     "vkDebugMarkerSetObjectTagEXT",
+    # Private data (safe wrapper-keyed slot map; never pass Cf* ptrs into RADV vk_object_base!)
+    "vkCreatePrivateDataSlot",
+    "vkCreatePrivateDataSlotEXT",
+    "vkDestroyPrivateDataSlot",
+    "vkDestroyPrivateDataSlotEXT",
+    "vkSetPrivateData",
+    "vkSetPrivateDataEXT",
+    "vkGetPrivateData",
+    "vkGetPrivateDataEXT",
 }
 
 

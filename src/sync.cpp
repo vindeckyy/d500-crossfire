@@ -406,6 +406,7 @@ bool cf_sync_image_hazard(CfDevice* dev, CfQueue* q, CfImage* img, int srcGpu, i
         img->syncHostSize = (bytes + ps - 1) & ~(ps - 1);
         img->syncHostPtr = mmap(nullptr, img->syncHostSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (img->syncHostPtr == MAP_FAILED) { img->syncHostPtr = nullptr; return false; }
+        madvise(img->syncHostPtr, img->syncHostSize, MADV_DONTFORK);
         for (int g = 0; g < 2; ++g) {
             VkExternalMemoryBufferCreateInfo extB{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
             extB.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;

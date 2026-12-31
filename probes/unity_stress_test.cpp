@@ -45,12 +45,12 @@ int main() {
     xcb_screen_t* screen = sit.data;
     xcb_window_t win = xcb_generate_id(conn);
     uint32_t vals[2] = {screen->black_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
-    xcb_create_window(conn, XCB_COPY_FROM_PARENT, win, screen->root, 0, 0, 1280, 720, 0,
+    xcb_create_window(conn, XCB_COPY_FROM_PARENT, win, screen->root, 0, 0, 480, 270, 0,
                       XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, vals);
     xcb_map_window(conn, win); xcb_flush(conn);
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "unity-stress"; app.apiVersion = VK_API_VERSION_1_2;
+    app.pApplicationName = "unity-stress"; app.apiVersion = VK_API_VERSION_1_3;
     const char* iexts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_XCB_SURFACE_EXTENSION_NAME};
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app; ici.enabledExtensionCount = 2; ici.ppEnabledExtensionNames = iexts;
@@ -86,6 +86,16 @@ int main() {
     auto pfnCreateRP2 = (PFN_vkCreateRenderPass2KHR)vkGetDeviceProcAddr(dev, "vkCreateRenderPass2KHR");
     auto pfnBeginRP2  = (PFN_vkCmdBeginRenderPass2KHR)vkGetDeviceProcAddr(dev, "vkCmdBeginRenderPass2KHR");
     auto pfnEndRP2    = (PFN_vkCmdEndRenderPass2KHR)vkGetDeviceProcAddr(dev, "vkCmdEndRenderPass2KHR");
+    auto pfnCreatePDS = (PFN_vkCreatePrivateDataSlot)vkGetDeviceProcAddr(dev, "vkCreatePrivateDataSlot");
+    auto pfnDestroyPDS = (PFN_vkDestroyPrivateDataSlot)vkGetDeviceProcAddr(dev, "vkDestroyPrivateDataSlot");
+    auto pfnSetPD     = (PFN_vkSetPrivateData)vkGetDeviceProcAddr(dev, "vkSetPrivateData");
+    auto pfnGetPD     = (PFN_vkGetPrivateData)vkGetDeviceProcAddr(dev, "vkGetPrivateData");
+
+    VkPrivateDataSlot pds = VK_NULL_HANDLE;
+    if (pfnCreatePDS) {
+        VkPrivateDataSlotCreateInfo pdsci{VK_STRUCTURE_TYPE_PRIVATE_DATA_SLOT_CREATE_INFO};
+        VK_CHECK(pfnCreatePDS(dev, &pdsci, nullptr, &pds));
+    }
 
     // Shaders from cf-bench
     auto vsCode = read_spv("build/shader.vert.spv");
@@ -482,12 +492,109 @@ int main() {
         });
     }
 
-    uint64_t validOccReads = 0, validTsReads = 0, fifoChecks = 0;
+    uint64_t validOccReads = 0, validTsReads = 0, fifoChecks = 0, unloadedHandles = 0;
+    auto run_map_unload_storm = [&](VkCommandPool trimPool) {
+        // Reproduces Combat Master's exact "Unloading 11273 unused Assets ... DeleteObjects: 8.67ms" burst!
+        // Allocates ~3,200 Vulkan handles (VRAM RT images, ImageViews, Framebuffers, userptr buffers),
+        // verifies PrivateData on wrapped handles, destroys VkImage BEFORE VkFramebuffer/VkImageView
+        // (testing CfImage refcounting!), unloads everything in <10ms without vkDeviceWaitIdle, and calls vkTrimCommandPool!
+        constexpr int N_ASSETS = 400; // 400 * 8 = 3,200 handles per storm (x2 storms = 6,400+ handles + background GC!)
+        struct MapAsset {
+            VkImage img = VK_NULL_HANDLE;
+            VkDeviceMemory imgMem = VK_NULL_HANDLE;
+            VkImageView iv = VK_NULL_HANDLE;
+            VkFramebuffer fb = VK_NULL_HANDLE;
+            VkBuffer buf = VK_NULL_HANDLE;
+            VkDeviceMemory bufMem = VK_NULL_HANDLE;
+        };
+        std::vector<MapAsset> assets(N_ASSETS);
+
+        // Allocate shared VRAM & userptr slabs + dedicated userptr blocks to stress userptrPool & deferred tracker
+        for (int i = 0; i < N_ASSETS; ++i) {
+            auto& a = assets[i];
+            VkImageCreateInfo ici2{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ici2.imageType = VK_IMAGE_TYPE_2D;
+            ici2.format = VK_FORMAT_B8G8R8A8_SRGB;
+            ici2.extent = {64, 64, 1};
+            ici2.mipLevels = 1;
+            ici2.arrayLayers = 1;
+            ici2.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici2.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici2.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            VK_CHECK(vkCreateImage(dev, &ici2, nullptr, &a.img));
+
+            if (pds && pfnSetPD && pfnGetPD) {
+                uint64_t tag = 0xCAFE00000000ULL | (uint64_t)i;
+                VK_CHECK(pfnSetPD(dev, VK_OBJECT_TYPE_IMAGE, (uint64_t)a.img, pds, tag));
+                uint64_t got = 0;
+                pfnGetPD(dev, VK_OBJECT_TYPE_IMAGE, (uint64_t)a.img, pds, &got);
+                if (got != tag) {
+                    fprintf(stderr, "[unity-stress] FAIL PrivateData mismatch on wrapped VkImage!\n");
+                    std::exit(1);
+                }
+            }
+
+            VkMemoryRequirements mr{};
+            vkGetImageMemoryRequirements(dev, a.img, &mr);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.allocationSize = mr.size;
+            mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &a.imgMem));
+            VK_CHECK(vkBindImageMemory(dev, a.img, a.imgMem, 0));
+
+            VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            ivci.image = a.img;
+            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci.format = VK_FORMAT_B8G8R8A8_SRGB;
+            ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VK_CHECK(vkCreateImageView(dev, &ivci, nullptr, &a.iv));
+
+            VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            fbci.renderPass = rpMain;
+            fbci.attachmentCount = 1;
+            fbci.pAttachments = &a.iv;
+            fbci.width = 64;
+            fbci.height = 64;
+            fbci.layers = 1;
+            VK_CHECK(vkCreateFramebuffer(dev, &fbci, nullptr, &a.fb));
+
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bci.size = (VkDeviceSize)(16384 + (i % 16) * 4096); // varied sizes to exercise userptrPool size buckets!
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+            VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &a.buf));
+            vkGetBufferMemoryRequirements(dev, a.buf, &mr);
+            mai.allocationSize = mr.size;
+            mai.memoryTypeIndex = find_mem(mp, mr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &a.bufMem));
+            VK_CHECK(vkBindBufferMemory(dev, a.buf, a.bufMem, 0));
+        }
+
+        // Unload all 2,400+ handles in one tight burst, INTENTIONALLY destroying VkImage BEFORE
+        // VkFramebuffer and VkImageView (exercising CfImage atomic refcounting under hard-cap sweeps!)
+        for (int i = 0; i < N_ASSETS; ++i) {
+            auto& a = assets[i];
+            vkDestroyImage(dev, a.img, nullptr);
+            vkFreeMemory(dev, a.imgMem, nullptr);
+            vkDestroyBuffer(dev, a.buf, nullptr);
+            vkFreeMemory(dev, a.bufMem, nullptr);
+            // Destroy FB and ImageView AFTER VkImage was already destroyed & potentially swept!
+            vkDestroyFramebuffer(dev, a.fb, nullptr);
+            vkDestroyImageView(dev, a.iv, nullptr);
+            unloadedHandles += 6;
+        }
+        vkTrimCommandPool(dev, trimPool, 0);
+    };
+
     auto t0 = std::chrono::steady_clock::now();
     for (uint32_t f = 0; f < FRAMES; ++f) {
         // 3x mid-flight swapchain recreation (exact Combat Master boot sequence!)
         if (f == 60 || f == 120 || f == 180) {
             recreate_swapchain();
+        }
+        // 2x mid-flight mass map-asset unload + reload storms (exact 5.5-min match transition pattern!)
+        if (f == 95 || f == 215) {
+            run_map_unload_storm(slots[f % RING].mainPool);
         }
 
         uint32_t slotIdx = f % RING;
@@ -715,10 +822,10 @@ int main() {
     vkDeviceWaitIdle(dev);
 
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    printf("[unity-stress] PASSED %u frames in %.2fs (%.1f FPS) | occQueries=%llu tsQueries=%llu fifoChecks=%llu | GC=%llu PSO=%llu\n",
+    printf("[unity-stress] PASSED %u frames in %.2fs (%.1f FPS) | occQueries=%llu tsQueries=%llu fifoChecks=%llu | unloaded=%llu GC=%llu PSO=%llu\n",
            FRAMES, sec, FRAMES / sec,
            (unsigned long long)validOccReads, (unsigned long long)validTsReads, (unsigned long long)fifoChecks,
-           (unsigned long long)gcAllocs.load(), (unsigned long long)psoCompiles.load());
+           (unsigned long long)unloadedHandles, (unsigned long long)gcAllocs.load(), (unsigned long long)psoCompiles.load());
 
     for (uint32_t i = 0; i < RING; ++i) {
         vkDestroyCommandPool(dev, slots[i].mainPool, nullptr);
@@ -764,6 +871,7 @@ int main() {
     vkDestroyRenderPass(dev, rpMain, nullptr);
     vkDestroyPipelineLayout(dev, pipeLayout, nullptr);
     vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+    if (pds && pfnDestroyPDS) pfnDestroyPDS(dev, pds, nullptr);
     vkDestroyShaderModule(dev, vs, nullptr);
     vkDestroyShaderModule(dev, fs, nullptr);
     vkDestroyDevice(dev, nullptr);

@@ -122,6 +122,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyImage(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* img = reinterpret_cast<CfImage*>(image);
     if (img->isSwapchain) return; // Swapchain owns its images
+    img->destroyed.store(true, std::memory_order_release);
     if (img->isRenderTarget) {
         std::lock_guard<std::mutex> lock(dev->liveImgMutex);
         dev->liveRtImages.erase(img);
@@ -129,22 +130,22 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyImage(
     if (dev->mode != CfMode::SINGLE && dev->hasPeer && !pAllocator) {
         cf_defer_destroy(dev, [dev, img]() {
             for (int g = 0; g < 2; ++g) {
-                if (img->syncBuf[g]) dev->radv[g].vkDestroyBuffer(dev->real[g], img->syncBuf[g], nullptr);
-                if (img->syncMem[g]) dev->radv[g].vkFreeMemory(dev->real[g], img->syncMem[g], nullptr);
-                if (img->real[g]) dev->radv[g].vkDestroyImage(dev->real[g], img->real[g], nullptr);
+                if (img->syncBuf[g]) { dev->radv[g].vkDestroyBuffer(dev->real[g], img->syncBuf[g], nullptr); img->syncBuf[g] = VK_NULL_HANDLE; }
+                if (img->syncMem[g]) { dev->radv[g].vkFreeMemory(dev->real[g], img->syncMem[g], nullptr); img->syncMem[g] = VK_NULL_HANDLE; }
+                if (img->real[g]) { dev->radv[g].vkDestroyImage(dev->real[g], img->real[g], nullptr); img->real[g] = VK_NULL_HANDLE; }
             }
-            if (img->syncHostPtr) munmap(img->syncHostPtr, img->syncHostSize);
-            delete img;
+            if (img->syncHostPtr) { munmap(img->syncHostPtr, img->syncHostSize); img->syncHostPtr = nullptr; }
+            cf_release_image(img);
         });
         return;
     }
     for (int g = 0; g < 2; ++g) {
-        if (img->syncBuf[g]) dev->radv[g].vkDestroyBuffer(dev->real[g], img->syncBuf[g], nullptr);
-        if (img->syncMem[g]) dev->radv[g].vkFreeMemory(dev->real[g], img->syncMem[g], nullptr);
-        if (img->real[g]) dev->radv[g].vkDestroyImage(dev->real[g], img->real[g], pAllocator);
+        if (img->syncBuf[g]) { dev->radv[g].vkDestroyBuffer(dev->real[g], img->syncBuf[g], nullptr); img->syncBuf[g] = VK_NULL_HANDLE; }
+        if (img->syncMem[g]) { dev->radv[g].vkFreeMemory(dev->real[g], img->syncMem[g], nullptr); img->syncMem[g] = VK_NULL_HANDLE; }
+        if (img->real[g]) { dev->radv[g].vkDestroyImage(dev->real[g], img->real[g], pAllocator); img->real[g] = VK_NULL_HANDLE; }
     }
-    if (img->syncHostPtr) munmap(img->syncHostPtr, img->syncHostSize);
-    delete img;
+    if (img->syncHostPtr) { munmap(img->syncHostPtr, img->syncHostSize); img->syncHostPtr = nullptr; }
+    cf_release_image(img);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateImageView(
@@ -152,7 +153,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateImageView(
     const VkAllocationCallbacks* pAllocator, VkImageView* pView) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* iv = new CfImageView();
-    iv->image = reinterpret_cast<CfImage*>(pCreateInfo->image);
+    iv->image = cf_retain_image(reinterpret_cast<CfImage*>(pCreateInfo->image));
     CfArena arena;
     for (int g = 0; g < 2; ++g) {
         if (g == 1 && (!iv->image || iv->image->real[1] == VK_NULL_HANDLE)) {
@@ -163,6 +164,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateImageView(
         VkResult r = dev->radv[g].vkCreateImageView(dev->real[g], u, pAllocator, &iv->real[g]);
         if (r != VK_SUCCESS) {
             if (g == 1) dev->radv[0].vkDestroyImageView(dev->real[0], iv->real[0], pAllocator);
+            cf_release_image(iv->image);
             delete iv;
             return r;
         }
@@ -180,6 +182,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyImageView(
         cf_defer_destroy(dev, [dev, iv]() {
             for (int g = 0; g < 2; ++g)
                 if (iv->real[g]) dev->radv[g].vkDestroyImageView(dev->real[g], iv->real[g], nullptr);
+            cf_release_image(iv->image);
+            iv->image = nullptr;
             delete iv;
         });
         return;
@@ -187,6 +191,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyImageView(
     for (int g = 0; g < 2; ++g) {
         if (iv->real[g]) dev->radv[g].vkDestroyImageView(dev->real[g], iv->real[g], pAllocator);
     }
+    cf_release_image(iv->image);
+    iv->image = nullptr;
     delete iv;
 }
 
@@ -498,7 +504,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateFramebuffer(
         for (uint32_t i = 0; i < pCreateInfo->attachmentCount; ++i) {
             auto* iv = reinterpret_cast<CfImageView*>(pCreateInfo->pAttachments[i]);
             if (iv && iv->image) {
-                fb->attachments.push_back(iv->image);
+                fb->attachments.push_back(cf_retain_image(iv->image));
                 if (iv->image->isSwapchain) {
                     fb->isSwapchain = true;
                     fb->swapchain = iv->image->swapchain;
@@ -514,6 +520,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateFramebuffer(
         VkResult r = dev->radv[g].vkCreateFramebuffer(dev->real[g], u, pAllocator, &fb->real[g]);
         if (r != VK_SUCCESS) {
             if (g == 1) dev->radv[0].vkDestroyFramebuffer(dev->real[0], fb->real[0], pAllocator);
+            for (auto* a : fb->attachments) cf_release_image(a);
+            fb->attachments.clear();
             delete fb;
             return r;
         }
@@ -531,6 +539,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyFramebuffer(
         cf_defer_destroy(dev, [dev, fb]() {
             for (int g = 0; g < 2; ++g)
                 if (fb->real[g]) dev->radv[g].vkDestroyFramebuffer(dev->real[g], fb->real[g], nullptr);
+            for (auto* a : fb->attachments) cf_release_image(a);
+            fb->attachments.clear();
             delete fb;
         });
         return;
@@ -538,6 +548,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyFramebuffer(
     for (int g = 0; g < 2; ++g) {
         if (fb->real[g]) dev->radv[g].vkDestroyFramebuffer(dev->real[g], fb->real[g], pAllocator);
     }
+    for (auto* a : fb->attachments) cf_release_image(a);
+    fb->attachments.clear();
     delete fb;
 }
 
@@ -837,12 +849,15 @@ VKAPI_ATTR void VKAPI_CALL cf_vkUpdateDescriptorSets(
                           w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
             if (!isImg) continue;
             auto& vec = (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ? ds->storageImages : ds->sampledImages;
-            if (vec.size() > 64) vec.clear(); // bound growth on reused descriptor sets
+            if (vec.size() > 64) {
+                for (auto* oldImg : vec) cf_release_image(oldImg);
+                vec.clear(); // bound growth on reused descriptor sets
+            }
             for (uint32_t j = 0; j < w.descriptorCount; ++j) {
                 auto* iv = reinterpret_cast<CfImageView*>(w.pImageInfo[j].imageView);
                 if (iv && iv->image && iv->image->isRenderTarget && !iv->image->isSwapchain) {
                     if (std::find(vec.begin(), vec.end(), iv->image) == vec.end())
-                        vec.push_back(iv->image);
+                        vec.push_back(cf_retain_image(iv->image));
                 }
             }
         }
@@ -1128,4 +1143,67 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkDebugMarkerSetObjectTagEXT(
     VkDevice device, const VkDebugMarkerObjectTagInfoEXT* pTagInfo) {
     (void)device; (void)pTagInfo;
     return VK_SUCCESS;
+}
+
+// =============================================================================
+// Vulkan 1.3 Core / VK_EXT_private_data Safe Handle Map
+// (Never pass wrapped uint64_t objectHandle pointers into RADV's vk_object_base cast!)
+// =============================================================================
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreatePrivateDataSlot(
+    VkDevice device, const VkPrivateDataSlotCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPrivateDataSlot* pPrivateDataSlot) {
+    (void)device; (void)pCreateInfo; (void)pAllocator;
+    auto* slot = new CfPrivateDataSlot();
+    *pPrivateDataSlot = reinterpret_cast<VkPrivateDataSlot>(slot);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreatePrivateDataSlotEXT(
+    VkDevice device, const VkPrivateDataSlotCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPrivateDataSlot* pPrivateDataSlot) {
+    return cf_vkCreatePrivateDataSlot(device, pCreateInfo, pAllocator, pPrivateDataSlot);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkDestroyPrivateDataSlot(
+    VkDevice device, VkPrivateDataSlot privateDataSlot, const VkAllocationCallbacks* pAllocator) {
+    (void)device; (void)pAllocator;
+    if (!privateDataSlot) return;
+    delete reinterpret_cast<CfPrivateDataSlot*>(privateDataSlot);
+}
+VKAPI_ATTR void VKAPI_CALL cf_vkDestroyPrivateDataSlotEXT(
+    VkDevice device, VkPrivateDataSlot privateDataSlot, const VkAllocationCallbacks* pAllocator) {
+    cf_vkDestroyPrivateDataSlot(device, privateDataSlot, pAllocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkSetPrivateData(
+    VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+    VkPrivateDataSlot privateDataSlot, uint64_t data) {
+    (void)device; (void)objectType;
+    if (!privateDataSlot) return VK_SUCCESS;
+    auto* slot = reinterpret_cast<CfPrivateDataSlot*>(privateDataSlot);
+    std::lock_guard<std::mutex> lk(slot->mutex);
+    slot->values[objectHandle] = data;
+    return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkSetPrivateDataEXT(
+    VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+    VkPrivateDataSlot privateDataSlot, uint64_t data) {
+    return cf_vkSetPrivateData(device, objectType, objectHandle, privateDataSlot, data);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkGetPrivateData(
+    VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+    VkPrivateDataSlot privateDataSlot, uint64_t* pData) {
+    (void)device; (void)objectType;
+    if (!pData) return;
+    if (!privateDataSlot) { *pData = 0; return; }
+    auto* slot = reinterpret_cast<CfPrivateDataSlot*>(privateDataSlot);
+    std::lock_guard<std::mutex> lk(slot->mutex);
+    auto it = slot->values.find(objectHandle);
+    *pData = (it != slot->values.end()) ? it->second : 0ULL;
+}
+VKAPI_ATTR void VKAPI_CALL cf_vkGetPrivateDataEXT(
+    VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+    VkPrivateDataSlot privateDataSlot, uint64_t* pData) {
+    cf_vkGetPrivateData(device, objectType, objectHandle, privateDataSlot, pData);
 }

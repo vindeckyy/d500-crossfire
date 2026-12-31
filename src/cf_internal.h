@@ -37,7 +37,7 @@ struct CfConfig {
     CfMode mode = CfMode::AFR;
     float sfr_split = 0.5f;
     bool sfr_dynamic = true;
-    bool direct_peer_image = true;
+    bool direct_peer_image = false; // Default pure-VRAM peer RT + sequential userptr DMA (eliminates snooped PCIe ROP/CMASK traffic!)
     bool swapchain_thp = false; // Disabled by default: prevents khugepaged PTE collapse on GCN 1.0 userptr!
     bool single_gpu_record = true;
     bool hazard_sync = false;
@@ -240,6 +240,18 @@ struct CfDevice {
     std::vector<DeferredBatch> activeDeferBatches;
     std::vector<DeferFencePair> freeDeferFences;
 
+    // Recycled HOST_VISIBLE userptr slab pool: eliminates munmap() mmu_notifier storms &
+    // DRM_AMDGPU_GEM_USERPTR / GPUVM page-table thrashing during 11k+ asset map unloads!
+    struct UserptrPoolEntry {
+        void* hostPtr = nullptr;
+        size_t hostSize = 0;
+        VkDeviceMemory real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        uint32_t realMemTypeIndex[2] = {0, 0};
+    };
+    std::mutex userptrPoolMutex;
+    std::vector<UserptrPoolEntry> userptrPool;
+    size_t userptrPoolBytes = 0;
+
     // Current AFR scheduling state
     std::atomic<uint64_t> frameCounter{0};
     std::atomic<int> currentAfrGpu{0};
@@ -316,10 +328,12 @@ struct CfCommandBuffer {
     std::vector<CfDescriptorPool*> usedDescPools;
     std::vector<WrittenQueryRange> writtenQueries;
 
-    // Inter-frame hazard & peer-RT metadata initialization tracking
+    // Inter-frame hazard & peer-RT metadata initialization tracking (retains CfImage* refs!)
     std::vector<CfImage*> writtenImages;
     std::vector<CfImage*> readImages;
     std::vector<std::pair<CfImage*, VkImageLayout>> touchedRtImages;
+
+    ~CfCommandBuffer();
 };
 
 // =============================================================================
@@ -366,6 +380,11 @@ struct CfImage {
     bool isSwapchain = false;
     CfSwapchain* swapchain = nullptr;
     int swapchainIndex = -1;
+
+    // Atomic wrapper refcount prevents dangling CfImage* UAF when apps destroy VkImage
+    // before cached VkFramebuffer / VkImageView / VkDescriptorSet / VkCommandBuffer wrappers!
+    std::atomic<uint32_t> wrapperRefs{1};
+    std::atomic<bool> destroyed{false};
 
     // Hazard & GCN 1.0 CMASK/FMASK/HTILE metadata initialization tracking
     std::atomic<uint8_t> initGpuMask{0}; // bit 0 = GPU0 initialized, bit 1 = GPU1 initialized
@@ -431,6 +450,14 @@ struct CfDescriptorSet {
     CfDescriptorPool* pool = nullptr;
     std::vector<CfImage*> sampledImages;
     std::vector<CfImage*> storageImages;
+
+    ~CfDescriptorSet();
+};
+
+struct CfPrivateDataSlot {
+    uint64_t real[2] = {0, 0};
+    std::mutex mutex;
+    std::unordered_map<uint64_t, uint64_t> values;
 };
 
 struct CfDescriptorUpdateTemplate {
@@ -555,7 +582,30 @@ PFN_vkVoidFunction cf_lookup_instance_proc(const char* name);
 PFN_vkVoidFunction cf_lookup_physdev_proc(const char* name);
 PFN_vkVoidFunction cf_lookup_device_proc(const char* name);
 
+static inline CfImage* cf_retain_image(CfImage* img) {
+    if (img) img->wrapperRefs.fetch_add(1, std::memory_order_relaxed);
+    return img;
+}
+
+static inline void cf_release_image(CfImage* img) {
+    if (img && img->wrapperRefs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete img;
+    }
+}
+
+inline CfCommandBuffer::~CfCommandBuffer() {
+    for (auto* img : writtenImages) cf_release_image(img);
+    for (auto* img : readImages) cf_release_image(img);
+    for (auto& p : touchedRtImages) cf_release_image(p.first);
+}
+
+inline CfDescriptorSet::~CfDescriptorSet() {
+    for (auto* img : sampledImages) cf_release_image(img);
+    for (auto* img : storageImages) cf_release_image(img);
+}
+
 void cf_sync_all_shadow_memories(CfDevice* dev);
+void cf_trim_userptr_pool(CfDevice* dev, size_t targetMaxBytes);
 void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld = 0);
 void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll);
 void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll);

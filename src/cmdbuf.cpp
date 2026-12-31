@@ -113,7 +113,8 @@ static inline VkImageAspectFlags cf_image_full_aspect(VkFormat fmt) {
 // execute a one-time UNDEFINED -> layout transition via uploadCb[peer] before Frame N+1 samples or
 // renders to it with oldLayout != UNDEFINED (preventing CB/DB/TA hangs on uninitialized metadata!).
 static inline void cf_ensure_peer_image_initialized(CfCommandBuffer* cb, CfImage* img, VkImageLayout targetLayout) {
-    if (!cb || !img || img->isSwapchain || !cb->dev->hasPeer || cb->dev->mode != CfMode::AFR) return;
+    if (!cb || !img || img->isSwapchain || img->destroyed.load(std::memory_order_acquire) ||
+        !cb->dev->hasPeer || cb->dev->mode != CfMode::AFR) return;
     if ((img->initGpuMask.load(std::memory_order_relaxed) & 0x3u) == 0x3u) return;
 
     VkImageAspectFlags aspect = cf_image_full_aspect(img->format);
@@ -128,7 +129,7 @@ static inline void cf_ensure_peer_image_initialized(CfCommandBuffer* cb, CfImage
         for (const auto& p : cb->touchedRtImages) {
             if (p.first == img) return;
         }
-        cb->touchedRtImages.emplace_back(img, initLayout);
+        cb->touchedRtImages.emplace_back(cf_retain_image(img), initLayout);
         return;
     }
 
@@ -144,7 +145,7 @@ static inline void cf_ensure_peer_image_initialized(CfCommandBuffer* cb, CfImage
         if (img->initGpuMask.load(std::memory_order_relaxed) & bit) continue;
         uint8_t prev = img->initGpuMask.fetch_or(bit, std::memory_order_acq_rel);
         if (prev & bit) continue;
-        if (!img->real[g]) continue;
+        if (!img->real[g] || img->destroyed.load(std::memory_order_acquire)) continue;
 
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.srcAccessMask = 0;
@@ -231,6 +232,29 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandPool(
         cb->uploadCbEverBegun[0] = cb->uploadCbEverBegun[1] = false;
     }
     return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkTrimCommandPool(
+    VkDevice device, VkCommandPool commandPool, VkCommandPoolTrimFlags flags) {
+    if (!commandPool) return;
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* cp = reinterpret_cast<CfCommandPool*>(commandPool);
+    // CRITICAL AFR SAFETY: Unity calls vkTrimCommandPool after mass asset unloads!
+    // Must guarantee BOTH GPUs finished all submitted CBs from this pool before RADV trims IB BOs!
+    cf_wait_queue_serial_done(dev, cp->lastQueue.load(std::memory_order_acquire),
+                              cp->lastSubmitSerial[0].load(std::memory_order_acquire),
+                              cp->lastSubmitSerial[1].load(std::memory_order_acquire));
+    std::lock_guard<std::mutex> lock(cp->mutex);
+    int gEnd = (dev->mode == CfMode::SINGLE) ? 1 : 2;
+    for (int g = 0; g < gEnd; ++g) {
+        if (dev->radv[g].vkTrimCommandPool && cp->real[g])
+            dev->radv[g].vkTrimCommandPool(dev->real[g], cp->real[g], flags);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkTrimCommandPoolKHR(
+    VkDevice device, VkCommandPool commandPool, VkCommandPoolTrimFlags flags) {
+    cf_vkTrimCommandPool(device, commandPool, flags);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateCommandBuffers(
@@ -336,9 +360,18 @@ static inline void reset_cb_state(CfCommandBuffer* cb) {
     if (!cb->usedCmdPools.empty()) cb->usedCmdPools.clear();
     if (!cb->usedDescPools.empty()) cb->usedDescPools.clear();
     if (!cb->writtenQueries.empty()) cb->writtenQueries.clear();
-    if (!cb->writtenImages.empty()) cb->writtenImages.clear();
-    if (!cb->readImages.empty()) cb->readImages.clear();
-    if (!cb->touchedRtImages.empty()) cb->touchedRtImages.clear();
+    if (!cb->writtenImages.empty()) {
+        for (auto* img : cb->writtenImages) cf_release_image(img);
+        cb->writtenImages.clear();
+    }
+    if (!cb->readImages.empty()) {
+        for (auto* img : cb->readImages) cf_release_image(img);
+        cb->readImages.clear();
+    }
+    if (!cb->touchedRtImages.empty()) {
+        for (auto& p : cb->touchedRtImages) cf_release_image(p.first);
+        cb->touchedRtImages.clear();
+    }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandBuffer(
@@ -494,7 +527,7 @@ static inline void maybe_end_sfr_timestamps(CfCommandBuffer* cb) {
 static inline void record_unique_img(std::vector<CfImage*>& vec, CfImage* img) {
     if (!img || img->isSwapchain) return;
     if (std::find(vec.begin(), vec.end(), img) == vec.end())
-        vec.push_back(img);
+        vec.push_back(cf_retain_image(img));
 }
 
 // =============================================================================
