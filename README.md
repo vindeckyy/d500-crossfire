@@ -467,8 +467,11 @@ one GPU would read the other's memory. Two ways out:
   GPU0, so only GPU0's addresses are ever used and BDA becomes coherent — the ICD
   therefore advertises `bufferDeviceAddress` automatically in `single` mode and
   DXVK 3.x initialises. You lose the second GPU, but the game runs.
-- **Use a Proton/DXVK build with DXVK 2.x**, which does not require BDA. DXVK
-  2.3.1 was verified to enumerate the fused device correctly.
+- **Use a Proton/DXVK build with DXVK 2.x**, which does not require BDA. Verified
+  working: **Proton 9.0 ships DXVK 2.5.1**, which still has no BDA requirement, and
+  a DX11 title loads and runs on the fused device with it. DXVK 2.3.1 was also
+  confirmed to enumerate the fused device correctly. Anything bundling DXVK 3.x
+  (including current Proton Experimental) will refuse.
 
 *Guild Wars 2* is an example of this: it is DX11 via DXVK 3.2.1, and it launches
 and runs with `D500_CF_MODE=single`. There is no dual-GPU benefit for it because
