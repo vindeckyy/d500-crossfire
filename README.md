@@ -6,6 +6,55 @@ It performs **real hardware dual-GPU rendering** — **Alternate Frame Rendering
 
 ---
 
+
+---
+
+## Quick start
+
+**Requirements:** a 64-bit Linux with Mesa RADV, `cmake` + a C++20 compiler, and **two identical AMD GPUs**. On Arch:
+
+```bash
+sudo pacman -S --needed base-devel cmake python vulkan-icd-loader vulkan-radeon
+```
+
+Then, as your normal user (**no sudo**):
+
+```bash
+git clone https://github.com/vindeckyy/d500-crossfire.git
+cd d500-crossfire
+./scripts/install.sh          # build, verify, and enable for your user
+```
+
+That single command checks your machine, builds the driver, runs the unit tests,
+and writes the session environment file for your desktop (uwsm `env.d` or
+systemd `environment.d`, whichever you have). Then:
+
+```bash
+# log out and back in  (a running compositor keeps its old environment)
+./scripts/d500-cf-doctor      # confirm everything is live
+```
+
+`d500-cf-doctor` answers "is it actually working, and if not why", including the
+traps that otherwise look like the driver doing nothing. Exit code is `0` when
+healthy, so it is safe in scripts.
+
+Useful flags:
+
+| command | effect |
+|---|---|
+| `./scripts/install.sh --check` | build and verify only, change nothing |
+| `./scripts/install.sh --uninstall` | remove the session wiring, keep the build |
+| `./scripts/d500-cf-doctor --quiet` | exit code only |
+
+To try it on one game without enabling it globally, use the launch wrapper or a
+Steam launch option instead:
+
+```
+/full/path/to/d500-crossfire/scripts/d500-cf-run %command%
+```
+
+---
+
 ## v2.2 Architecture Highlights
 
 - **Pipelined AFR Pure-VRAM Peer Swapchain (Tahiti Hardware-Hardened Default)**: On GCN 1.0 Tahiti + Xeon E5 PCIe, peer GPU1 renders odd frames at full 240 GB/s in local GDDR5 VRAM (`D500_CF_DIRECT_PEER=0`, avoiding Tahiti CB/CMASK snooped-PCIe bus deadlocks) and pipelines its DMA copy-out concurrently behind GPU0's offscreen 3D passes (`D500_CF_OVERLAP_COPY=1`), with opt-in Direct-to-Userptr `OPTIMAL` available for non-Tahiti dual-RADV setups.
@@ -236,6 +285,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 ├── radeon_icd_i386.json      # 32-bit RADV fallback manifest
 ├── scripts/
 │   ├── gen_dispatch.py       # Khronos vk.xml -> O(log N) C++ dispatch & handle-unwrapper generator
+│   ├── install.sh            # one-command build + enable (see Quick start)
+│   ├── d500-cf-doctor        # "is it working, and if not why" diagnostics
 │   ├── d500-cf-run           # Vulkan / Proton / Steam launch wrapper
 │   └── d500-cf-gl            # OpenGL-via-Zink launch wrapper
 ├── src/
@@ -252,6 +303,61 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 ├── bench/                    # Fullscreen 3D raymarcher scaling benchmark (cf-bench)
 └── probes/                   # Standalone hardware/kernel interop, PCIe BW, CPU & stress probes
 ```
+
+
+---
+
+## Troubleshooting
+
+Start with `./scripts/d500-cf-doctor` — it checks all of the below automatically.
+
+**`vulkaninfo` still shows one GPU / the game ignores the driver.**
+The ICD manifest must point at a library that exists. Check with
+`./scripts/d500-cf-doctor`, or directly:
+`python3 -c 'import json;print(json.load(open("d500_crossfire_icd.json"))["ICD"]["library_path"])'`.
+If you moved the build directory, regenerate the manifest or re-run `install.sh`.
+
+**Enabled it globally but a game still uses stock RADV.** Steam's
+`SteamLinuxRuntime` (pressure-vessel) rewrites `VK_DRIVER_FILES` into its own
+override namespace. If the manifest is not reachable there, use the wrapper
+(`scripts/d500-cf-run %command%`) as the launch option instead.
+
+**Laggy and stuttery even though the FPS number looks fine.** This is frame
+pacing, not throughput: frames arrive in bursts. `D500_CF_PACE` must be `1`
+(the default since v2.1.5). If your config file says `1` but the compositor
+session still exports `0`, you have not logged out since editing it — a running
+compositor keeps its environment forever. Override per game meanwhile:
+`D500_CF_PACE=1 %command%`.
+
+**A `*.bak` in `~/.config/uwsm/env.d/` silently overrides your settings.** uwsm
+sources *every* file in that directory in filename order, so a backup wins if it
+sorts later. Keep backups outside it (e.g. `~/.config/d500-crossfire-backups/`).
+`d500-cf-doctor` reports this explicitly.
+
+**Low FPS and nothing is saturated.** Check whether the *game* is the limit: if
+GPU, CPU and the main thread are all well under 100% simultaneously, the title is
+frame-capping itself. Per-GPU engine time is readable from
+`/proc/<pid>/fdinfo` (`drm-engine-gfx`). Also see the CPU-bound/SFR notes in
+[ARCHITECTURE.md](ARCHITECTURE.md) §4.
+
+**SFR is slower than AFR.** Expected. SFR halves the cross-GPU transfer but pays
+a per-frame merge; the transfer is the same ~3.5 ms/frame either way, so AFR
+wins on both throughput and latency. Use `sfr` only if the seam or AFR's
+alternating-frame latency bothers you.
+
+**Screen goes black, artefacts, or the machine hard-reboots.** Stop and read the
+next section. Do not set `D500_CF_DIRECT_PEER=1`; that path is disabled on Tahiti
+precisely because it trips the Apple SMC reset.
+
+**Investigating a crash / silent reboot.** The driver logs
+`FPS [mode] N (M ms/frame)` every 10 s by default, and `D500_CF_STATS=1` gives a
+1 Hz breakdown including per-GPU render/copy/idle and CPU present cost. If the
+whole machine dies silently, enable a breadcrumb logger (see
+[ARCHITECTURE.md](ARCHITECTURE.md)) and set `amdgpu.lockup_timeout=1000` with
+`gpu_recovery=0` so a hung ring is logged rather than vanishing. Check
+`journalctl -k -b -1` after the reboot.
+
+---
 
 ## License
 
