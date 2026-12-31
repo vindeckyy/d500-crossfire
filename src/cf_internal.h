@@ -47,7 +47,11 @@ struct CfConfig {
     bool hazard_sync = false;
     bool stats = false;
     bool debug = false;
-    bool afr_pace = false;
+    // Present AFR frames in submission order instead of deferring the odd one.
+    // The deferred path raises average throughput slightly but destroys frame
+    // pacing: measured p50 31.4 ms with pacing off vs 17.3 ms with it on, at
+    // equal-or-better FPS (55.43 -> 56.04). Median latency is what the eye sees.
+    bool afr_pace = true;
     // Share of AFR frames rendered by GPU0. GPU0 owns the single queue that also
     // performs every odd-frame handoff copy and every present, so it is the
     // slower producer (measured: 5.86 ms render + ~4 ms copy). 0.5 is exact
