@@ -57,6 +57,10 @@ struct CfConfig {
     // load). Correctness first, but keep it tunable in case it costs frame time.
     bool desc_reuse_wait = true;
     bool afr_pace = true;
+    // Target spacing for the AFR pacer, as a fraction of the measured even-frame
+    // period. Too small over-holds the pipeline (costs FPS); too large lets the
+    // bursty delivery back in (costs latency). Tuned empirically.
+    float pace_factor = 0.48f;
     // Share of AFR frames rendered by GPU0. GPU0 owns the single queue that also
     // performs every odd-frame handoff copy and every present, so it is the
     // slower producer (measured: 5.86 ms render + ~4 ms copy). 0.5 is exact

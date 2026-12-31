@@ -1122,14 +1122,25 @@ static void cf_probe_afr_frame_cost(CfDevice* dev, CfSwapchain* sc, uint32_t slo
         VkResult r = dev->radv[g].vkGetQueryPoolResults(dev->real[g], sc->sfrQueryPool[g],
             slotIdx * 4, 2, sizeof(q), q, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
         if (r != VK_SUCCESS || q[1] <= q[0]) continue; // not ready, or not the producer
-        const double ms = (double)(q[1] - q[0]) * sc->timestampPeriodNs[g] * 1e-6;
-        static double ema[2] = {0.0, 0.0};
-        ema[g] = (ema[g] == 0.0) ? ms : (0.85 * ema[g] + 0.15 * ms);
+        const double per = sc->timestampPeriodNs[g] * 1e-6;
+        const double ms = (double)(q[1] - q[0]) * per;
+        // Also report how long this GPU sat idle since its own previous frame
+        // ended. Render time alone cannot tell a GPU-bound wall apart from the
+        // driver serialising the two producers.
+        static uint64_t lastEnd[2] = {0, 0};
+        static double emaMs[2] = {0.0, 0.0};
+        static double emaGap[2] = {0.0, 0.0};
+        if (lastEnd[g] && q[0] > lastEnd[g]) {
+            const double gap = (double)(q[0] - lastEnd[g]) * per;
+            if (gap < 500.0) emaGap[g] = (emaGap[g] == 0.0) ? gap : (0.85 * emaGap[g] + 0.15 * gap);
+        }
+        lastEnd[g] = q[1];
+        emaMs[g] = (emaMs[g] == 0.0) ? ms : (0.85 * emaMs[g] + 0.15 * ms);
         sc->sfrQueryWritten[slotIdx] = false; // consume only now
         static std::atomic<uint32_t> tick{0};
         if ((tick.fetch_add(1, std::memory_order_relaxed) % 32) == 0)
-            CF_INFO("STATS [AFR] GPU0 frame render=%.2f ms | GPU1 frame render=%.2f ms",
-                    ema[0], ema[1]);
+            CF_INFO("STATS [AFR] GPU0 render=%.2f gap=%.2f | GPU1 render=%.2f gap=%.2f ms",
+                    emaMs[0], emaGap[0], emaMs[1], emaGap[1]);
         return;
     }
 }
@@ -1334,7 +1345,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     // Optional AFR Frame Pacer: release submitMutex while sleeping so worker submit threads aren't stalled!
     if (!isSfr && cf_get_config().afr_pace && dev->emaEvenPeriodSec > 0.002 && dev->hasLastPresent) {
         auto target = dev->lastPresentTime + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(dev->emaEvenPeriodSec * 0.48));
+            std::chrono::duration<double>(dev->emaEvenPeriodSec * cf_get_config().pace_factor));
         auto now = std::chrono::steady_clock::now();
         if (target > now) {
             lock.unlock();
