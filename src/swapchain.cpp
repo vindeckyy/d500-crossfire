@@ -339,6 +339,59 @@ static bool try_create_direct_optimal_peer(CfDevice* dev, CfSwapchain* sc, CfSwa
     return true;
 }
 
+
+// Cross-GPU staging buffer backed by a dma-buf. GPU1 exports it, GPU0 imports
+// it, so both see the same memory - but unlike an imported host pointer it is a
+// real amdgpu BO with normal (uncached) GPU mapping, which is what restores
+// write-combining on the frame readback.
+static bool cf_create_dmabuf_staging(CfDevice* dev, CfSwapchainSlot& slot, size_t bytes) {
+    if (!dev->radv[1].vkGetMemoryFdKHR || !dev->radv[0].vkGetMemoryFdKHR) return false;
+    for (int g = 0; g < 2; ++g) {
+        VkExternalMemoryBufferCreateInfo extB{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        extB.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &extB};
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (dev->radv[g].vkCreateBuffer(dev->real[g], &bci, nullptr, &slot.xferBuf[g]) != VK_SUCCESS)
+            return false;
+    }
+    VkMemoryRequirements mr1{};
+    dev->radv[1].vkGetBufferMemoryRequirements(dev->real[1], slot.xferBuf[1], &mr1);
+    VkExportMemoryAllocateInfo ex{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    ex.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkMemoryAllocateInfo am1{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &ex};
+    am1.allocationSize = mr1.size;
+    am1.memoryTypeIndex = cf_find_mem_type(dev->physDev->memProps[1], mr1.memoryTypeBits, 0,
+                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (am1.memoryTypeIndex == UINT32_MAX) return false;
+    if (dev->radv[1].vkAllocateMemory(dev->real[1], &am1, nullptr, &slot.xferMem[1]) != VK_SUCCESS) return false;
+    if (dev->radv[1].vkBindBufferMemory(dev->real[1], slot.xferBuf[1], slot.xferMem[1], 0) != VK_SUCCESS) return false;
+
+    VkMemoryGetFdInfoKHR gf{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+    gf.memory = slot.xferMem[1];
+    gf.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    int fd = -1;
+    if (dev->radv[1].vkGetMemoryFdKHR(dev->real[1], &gf, &fd) != VK_SUCCESS || fd < 0) return false;
+
+    VkMemoryRequirements mr0{};
+    dev->radv[0].vkGetBufferMemoryRequirements(dev->real[0], slot.xferBuf[0], &mr0);
+    VkImportMemoryFdInfoKHR imf{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
+    imf.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    imf.fd = fd;
+    VkMemoryAllocateInfo am0{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imf};
+    am0.allocationSize = mr0.size;
+    am0.memoryTypeIndex = cf_find_mem_type(dev->physDev->memProps[0], mr0.memoryTypeBits, 0,
+                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    bool ok = (am0.memoryTypeIndex != UINT32_MAX) &&
+              dev->radv[0].vkAllocateMemory(dev->real[0], &am0, nullptr, &slot.xferMem[0]) == VK_SUCCESS &&
+              dev->radv[0].vkBindBufferMemory(dev->real[0], slot.xferBuf[0], slot.xferMem[0], 0) == VK_SUCCESS;
+    close(fd);
+    if (!ok) return false;
+    slot.xferHostBytes = bytes;
+    if (cf_get_config().stats) CF_INFO("staging buffer: dma-buf (%zu bytes)", bytes);
+    return true;
+}
+
 static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwapchainSlot& slot, uint32_t idx,
                                        const VkSwapchainCreateInfoKHR* swCi) {
     const uint32_t W = sc->extent.width;
@@ -390,10 +443,12 @@ static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwa
         if (r != VK_SUCCESS) return r;
 
         size_t rawBytes = (size_t)W * H * bpp;
-        if (!alloc_thp_host_ram(rawBytes, slot.xferHostPtr, slot.xferHostBytes, slot.xferHostIsMalloc))
+        const bool dmabufOk = cf_get_config().xfer_dmabuf && cf_create_dmabuf_staging(dev, slot, rawBytes);
+        if (!dmabufOk &&
+            !alloc_thp_host_ram(rawBytes, slot.xferHostPtr, slot.xferHostBytes, slot.xferHostIsMalloc))
             return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-        for (int g = 0; g < 2; ++g) {
+        for (int g = 0; g < 2 && !dmabufOk; ++g) {
             VkExternalMemoryBufferCreateInfo extB{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
             extB.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
             VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &extB};
@@ -410,11 +465,30 @@ static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwa
             if (r != VK_SUCCESS) return r;
 
             uint32_t bits = bmr.memoryTypeBits & hp.memoryTypeBits;
-            uint32_t mt = cf_find_mem_type(dev->physDev->memProps[g], bits,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            uint32_t mt = UINT32_MAX;
+            if (cf_get_config().xfer_uncached) {
+                // Write-combined first: GPU1 streams a full frame into this buffer
+                // over PCIe and the CPU never reads it, so cached memory is pure
+                // overhead (every DMA write needs CPU cache maintenance).
+                mt = cf_find_mem_type(dev->physDev->memProps[g], bits,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            }
+            if (mt == UINT32_MAX)
+                mt = cf_find_mem_type(dev->physDev->memProps[g], bits,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (mt == UINT32_MAX) mt = cf_find_mem_type(dev->physDev->memProps[g], bits, 0);
             if (mt == UINT32_MAX) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            if (cf_get_config().stats) {
+                static std::atomic<uint32_t> once{0};
+                if (once.fetch_add(1, std::memory_order_relaxed) < 2) {
+                    const auto& mtp = dev->physDev->memProps[g].memoryTypes[mt];
+                    CF_INFO("xfer buffer GPU%d: memoryType %u flags=0x%x%s", g, mt,
+                            (unsigned)mtp.propertyFlags,
+                            (mtp.propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? " (CACHED)" : " (uncached/WC)");
+                }
+            }
 
             VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
             imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -471,6 +545,14 @@ static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwa
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     r = dev->radv[1].vkBeginCommandBuffer(slot.releaseCb1, &bi);
     if (r != VK_SUCCESS) return r;
+    // Time GPU1's release (the cross-GPU readback) with the spare query pair, so
+    // its cost is measured rather than inferred from a latency difference.
+    const bool tsRelease = (cf_get_config().stats && sc->sfrQueryPool[1] != VK_NULL_HANDLE);
+    if (tsRelease) {
+        dev->radv[1].vkCmdResetQueryPool(slot.releaseCb1, sc->sfrQueryPool[1], idx * 4 + 2, 2);
+        dev->radv[1].vkCmdWriteTimestamp(slot.releaseCb1, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                        sc->sfrQueryPool[1], idx * 4 + 2);
+    }
     if (slot.directUserptrImage) {
         // v2.0 Direct-to-Userptr: ZERO PIXEL COPY! Only a 0.07ms CB/L2 cache flush to RAM!
         VkImageMemoryBarrier flush1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -515,6 +597,10 @@ static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwa
         dev->radv[1].vkCmdPipelineBarrier(slot.releaseCb1, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                           VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                           0, 0, nullptr, 1, &bb1, 1, &b1);
+    }
+    if (tsRelease) {
+        dev->radv[1].vkCmdWriteTimestamp(slot.releaseCb1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                        sc->sfrQueryPool[1], idx * 4 + 3);
     }
     r = dev->radv[1].vkEndCommandBuffer(slot.releaseCb1);
     if (r != VK_SUCCESS) return r;
@@ -722,7 +808,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSwapchainKHR(
 
     // Create timestamp query pools for dynamic SFR auto-balancing (4 queries per swapchain slot)
     if (dev->hasPeer && ((dev->mode == CfMode::SFR && cfg.sfr_dynamic) ||
-                         ((cfg.stats || cfg.debug) && dev->mode == CfMode::AFR))) {
+                         ((cfg.stats || cfg.debug) &&
+                          (dev->mode == CfMode::AFR || dev->mode == CfMode::SINGLE)))) {
         sc->sfrQueryWritten.assign(imgCount, false);
         for (int g = 0; g < 2; ++g) {
             sc->timestampPeriodNs[g] = dev->physDev->props[g].limits.timestampPeriod;
@@ -1114,7 +1201,7 @@ VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* q) {
 // clearing the flag there would discard the sample permanently.
 static void cf_probe_afr_frame_cost(CfDevice* dev, CfSwapchain* sc, uint32_t slotIdx) {
     const auto& cfg = cf_get_config();
-    if (!(cfg.stats || cfg.debug) || dev->mode == CfMode::SINGLE) return;
+    if (!(cfg.stats || cfg.debug)) return;
     if (slotIdx >= sc->sfrQueryWritten.size() || !sc->sfrQueryWritten[slotIdx]) return;
     for (int g = 0; g < 2; ++g) {
         if (!sc->sfrQueryPool[g]) continue;
@@ -1136,11 +1223,21 @@ static void cf_probe_afr_frame_cost(CfDevice* dev, CfSwapchain* sc, uint32_t slo
         }
         lastEnd[g] = q[1];
         emaMs[g] = (emaMs[g] == 0.0) ? ms : (0.85 * emaMs[g] + 0.15 * ms);
+        // Release/readback cost, timed on the producing GPU itself.
+        static double emaCopy[2] = {0.0, 0.0};
+        uint64_t cq[2] = {};
+        if (dev->radv[g].vkGetQueryPoolResults(dev->real[g], sc->sfrQueryPool[g],
+                slotIdx * 4 + 2, 2, sizeof(cq), cq, sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && cq[1] > cq[0]) {
+            const double cms = (double)(cq[1] - cq[0]) * per;
+            emaCopy[g] = (emaCopy[g] == 0.0) ? cms : (0.85 * emaCopy[g] + 0.15 * cms);
+        }
         sc->sfrQueryWritten[slotIdx] = false; // consume only now
         static std::atomic<uint32_t> tick{0};
         if ((tick.fetch_add(1, std::memory_order_relaxed) % 32) == 0)
-            CF_INFO("STATS [%s] GPU0 render=%.2f gap=%.2f | GPU1 render=%.2f gap=%.2f ms",
-                    cf_mode_name(dev->mode), emaMs[0], emaGap[0], emaMs[1], emaGap[1]);
+            CF_INFO("STATS [%s] GPU0 render=%.2f copy=%.2f gap=%.2f | GPU1 render=%.2f copy=%.2f gap=%.2f ms",
+                    cf_mode_name(dev->mode), emaMs[0], emaCopy[0], emaGap[0],
+                    emaMs[1], emaCopy[1], emaGap[1]);
         return;
     }
 }

@@ -103,6 +103,10 @@ const CfConfig& cf_get_config() {
             g_config.debug = (std::atoi(dbg) != 0);
         if (const char* dr = std::getenv("D500_CF_DESC_REUSE_WAIT"))
             g_config.desc_reuse_wait = (std::atoi(dr) != 0);
+        if (const char* xd = std::getenv("D500_CF_XFER_DMABUF"))
+            g_config.xfer_dmabuf = (std::atoi(xd) != 0);
+        if (const char* xu = std::getenv("D500_CF_XFER_UNCACHED"))
+            g_config.xfer_uncached = (std::atoi(xu) != 0);
         if (const char* pf = std::getenv("D500_CF_PACE_FACTOR")) {
             float v = std::strtof(pf, nullptr);
             if (v >= 0.20f && v <= 1.00f) g_config.pace_factor = v;

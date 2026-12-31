@@ -544,8 +544,8 @@ static inline void maybe_begin_sfr_timestamps(CfCommandBuffer* cb) {
     // would split the render and copy a single band.
     const bool sfrPass = cb->currentPassSfrEligible;
     const bool tsPass = sfrPass ||
-        (cb->dev->mode == CfMode::AFR && cb->currentPassIsSwapchain &&
-         cb->currentPassExtent.height >= 4);
+        ((cb->dev->mode == CfMode::AFR || cb->dev->mode == CfMode::SINGLE) &&
+         cb->currentPassIsSwapchain && cb->currentPassExtent.height >= 4);
     if (!tsPass || !cb->targetSwapchain || cb->swapchainImageIndex < 0) return;
     auto* sc = cb->targetSwapchain;
     if (cb->oneTimeSubmit) sc->sfrHasOneTimeCb = true;

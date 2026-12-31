@@ -61,6 +61,17 @@ struct CfConfig {
     // period. Too small over-holds the pipeline (costs FPS); too large lets the
     // bursty delivery back in (costs latency). Tuned empirically.
     float pace_factor = 0.48f;
+    // Prefer an uncached (write-combined) host memory type for the cross-GPU
+    // staging buffer. The CPU never touches it; only GPU1 writes and GPU0 reads
+    // it over PCIe, so HOST_CACHED only forces cache maintenance on every DMA
+    // write. Falls back to the cached type if no uncached one is offered.
+    bool xfer_uncached = true;
+    // Use a dma-buf for cross-GPU staging instead of imported host pages. RADV
+    // only offers HOST_CACHED memory for host-pointer imports, which defeats
+    // write-combining: GPU1 writes the frame at 2.4 GB/s while GPU0 reads the
+    // same buffer at 9.4 GB/s. A dma-buf is a real amdgpu BO with normal GPU
+    // mapping. Opt-in until proven; falls back to userptr on any failure.
+    bool xfer_dmabuf = false;
     // Share of AFR frames rendered by GPU0. GPU0 owns the single queue that also
     // performs every odd-frame handoff copy and every present, so it is the
     // slower producer (measured: 5.86 ms render + ~4 ms copy). 0.5 is exact
