@@ -48,6 +48,12 @@ struct CfConfig {
     bool stats = false;
     bool debug = false;
     bool afr_pace = false;
+    // Share of AFR frames rendered by GPU0. GPU0 owns the single queue that also
+    // performs every odd-frame handoff copy and every present, so it is the
+    // slower producer (measured: 5.86 ms render + ~4 ms copy). 0.5 is exact
+    // strict alternation; lowering it hands GPU1 more frames and rebalances the
+    // pipeline. See D500_CF_AFR_WEIGHT.
+    float afr_gpu0_weight = 0.5f;
     bool force_min_swap_images = true;
     uint32_t min_swap_images = 5;
     bool min_swap_images_explicit = false;

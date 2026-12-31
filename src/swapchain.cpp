@@ -514,7 +514,16 @@ static void update_sfr_dynamic_balance(CfDevice* dev, CfSwapchain* sc, uint32_t 
     VkResult r1 = dev->radv[1].vkGetQueryPoolResults(
         dev->real[1], sc->sfrQueryPool[1], slotIdx * 4, 2, sizeof(q1), q1, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
     sc->sfrQueryWritten[slotIdx] = false;
-    if (r0 != VK_SUCCESS || r1 != VK_SUCCESS) return;
+    if (r0 != VK_SUCCESS || r1 != VK_SUCCESS) {
+        // Read without WAIT_BIT: VK_NOT_READY here silently disables the whole
+        // dynamic balancer, which is indistinguishable from "already balanced".
+        if (cfg.stats || cfg.debug) {
+            static std::atomic<uint32_t> nrdy{0};
+            if (nrdy.fetch_add(1, std::memory_order_relaxed) < 3)
+                CF_INFO("SFR balancer readback not ready: GPU0=%d GPU1=%d", (int)r0, (int)r1);
+        }
+        return;
+    }
     if (q0[1] <= q0[0] || q1[1] <= q1[0]) return;
 
     double g0RenderMs = (double)(q0[1] - q0[0]) * sc->timestampPeriodNs[0] * 1e-6;
@@ -525,6 +534,18 @@ static void update_sfr_dynamic_balance(CfDevice* dev, CfSwapchain* sc, uint32_t 
 
     sc->emaGpu0Ms = (sc->emaGpu0Ms == 0.0) ? g0TotalMs : (0.85 * sc->emaGpu0Ms + 0.15 * g0TotalMs);
     sc->emaGpu1Ms = (sc->emaGpu1Ms == 0.0) ? g1TotalMs : (0.85 * sc->emaGpu1Ms + 0.15 * g1TotalMs);
+
+    // Split the per-frame GPU cost into its render and handoff-copy halves.
+    // Which half dominates decides whether to tune the transfer path or the
+    // render distribution, so make it observable rather than guessed at.
+    if (cfg.stats) {
+        static std::atomic<uint32_t> dbgTick{0};
+        if ((dbgTick.fetch_add(1, std::memory_order_relaxed) % 64) == 0)
+            CF_INFO("STATS [%s] GPU0 render=%.2f ms copy=%.2f ms total=%.2f ms | "
+                    "GPU1 render=%.2f ms | split=%.2f",
+                    cf_mode_name(dev->mode), g0RenderMs, g0CopyMs, g0TotalMs,
+                    g1TotalMs, sc->sfrSplitY);
+    }
 
     if (++sc->sfrFramesSinceAdjust < 16) return;
     sc->sfrFramesSinceAdjust = 0;
@@ -1004,6 +1025,27 @@ VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* q) {
     return result;
 }
 
+// Advance the AFR frame counter and decide which physical GPU renders the next
+// frame. At weight 0.5 this reproduces the historical strict alternation
+// (fnum & 1) exactly; other weights spread GPU0's share evenly over the
+// sequence with a Bresenham-style accumulator, so runs stay short and the
+// handoff pipeline never starves.
+static inline void cf_afr_advance_gpu(CfDevice* dev) {
+    uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+    const float w = cf_get_config().afr_gpu0_weight;
+    if (w > 0.5f - 1e-6f && w < 0.5f + 1e-6f) {
+        dev->currentAfrGpu.store(static_cast<int>(fnum & 1ULL), std::memory_order_relaxed);
+        return;
+    }
+    constexpr uint32_t kDen = 1000;
+    uint32_t num = static_cast<uint32_t>(w * static_cast<float>(kDen) + 0.5f);
+    if (num == 0) { dev->currentAfrGpu.store(1, std::memory_order_relaxed); return; }
+    if (num >= kDen) { dev->currentAfrGpu.store(0, std::memory_order_relaxed); return; }
+    const uint64_t prev = (fnum * num) / kDen;
+    const uint64_t cur = ((fnum + 1) * num) / kDen;
+    dev->currentAfrGpu.store(cur > prev ? 0 : 1, std::memory_order_relaxed);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     auto* q = reinterpret_cast<CfQueue*>(queue);
     auto* dev = q->dev;
@@ -1068,8 +1110,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
 
         VkResult r = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
         if (sc->peerReady && dev->mode == CfMode::AFR) {
-            uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;
-            dev->currentAfrGpu.store((int)(fnum & 1ULL), std::memory_order_relaxed);
+            cf_afr_advance_gpu(dev);
         }
         if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
             cf_seal_and_sweep_deferred(dev, q, false);
@@ -1136,8 +1177,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         sc->pendingOddImgIdx = imgIdx;
         sc->pendingOddQueue = q;
         if (sc->peerReady && dev->mode == CfMode::AFR) {
-            uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;
-            dev->currentAfrGpu.store((int)(fnum & 1ULL), std::memory_order_relaxed);
+            cf_afr_advance_gpu(dev);
         }
         if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
             cf_seal_and_sweep_deferred(dev, q, false);
@@ -1202,8 +1242,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
 
     VkResult rp = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
     if (!isSfr && sc->peerReady && dev->mode == CfMode::AFR) {
-        uint64_t fnum = dev->frameCounter.fetch_add(1, std::memory_order_relaxed) + 1;
-        dev->currentAfrGpu.store((int)(fnum & 1ULL), std::memory_order_relaxed);
+        cf_afr_advance_gpu(dev);
     }
     if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
         cf_seal_and_sweep_deferred(dev, q, false);

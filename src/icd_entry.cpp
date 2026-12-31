@@ -77,6 +77,12 @@ const CfConfig& cf_get_config() {
         }
         if (const char* sd = std::getenv("D500_CF_SFR_DYNAMIC"))
             g_config.sfr_dynamic = (std::atoi(sd) != 0);
+        if (const char* aw = std::getenv("D500_CF_AFR_WEIGHT")) {
+            float v = std::strtof(aw, nullptr);
+            // 0.0 = every frame on GPU1 (GPU1-only renders are not presentable,
+            // so 1 is the floor), 1.0 = every frame on GPU0 (stock behaviour).
+            if (v >= 0.05f && v <= 1.0f) g_config.afr_gpu0_weight = v;
+        }
         if (const char* dp = std::getenv("D500_CF_DIRECT_PEER"))
             g_config.direct_peer_image = (std::atoi(dp) != 0);
         if (const char* oc = std::getenv("D500_CF_OVERLAP_COPY"))
