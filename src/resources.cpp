@@ -835,6 +835,34 @@ VKAPI_ATTR void VKAPI_CALL cf_vkUpdateDescriptorSets(
     VkDevice device, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites,
     uint32_t descriptorCopyCount, const VkCopyDescriptorSet* pDescriptorCopies) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
+    // An update rewrites GPU-visible descriptor memory on both cards. Reset and
+    // Free both wait for reuse before touching it; updates did not, so an
+    // application could recycle a set the GPU was still fetching. A streaming
+    // title does exactly that on asset loads, which is when this machine dies.
+    if (cf_get_config().desc_reuse_wait) {
+        CfDescriptorPool* seen[8];
+        int nSeen = 0;
+        auto gate = [&](CfDescriptorSet* ds) -> bool {
+            if (!ds || !ds->pool) return true;
+            for (int i = 0; i < nSeen; ++i)
+                if (seen[i] == ds->pool) return true;
+            if (!cf_wait_for_reuse(dev, ds->pool)) return false;
+            if (nSeen < 8) seen[nSeen++] = ds->pool;
+            return true;
+        };
+        for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
+            if (!gate(reinterpret_cast<CfDescriptorSet*>(pDescriptorWrites[i].dstSet))) {
+                dev->lost.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+        for (uint32_t i = 0; i < descriptorCopyCount; ++i) {
+            if (!gate(reinterpret_cast<CfDescriptorSet*>(pDescriptorCopies[i].dstSet))) {
+                dev->lost.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
     // Only track sampled/storage RT images when hazard tracking or stats telemetry is active
     if (dev->trackHazards) {
         for (uint32_t i = 0; i < descriptorWriteCount; ++i) {

@@ -51,6 +51,11 @@ struct CfConfig {
     // The deferred path raises average throughput slightly but destroys frame
     // pacing: measured p50 31.4 ms with pacing off vs 17.3 ms with it on, at
     // equal-or-better FPS (55.43 -> 56.04). Median latency is what the eye sees.
+    // Gate descriptor updates on descriptor-pool reuse. Reset/Free already do
+    // this; updates did not, letting an application rewrite descriptor memory
+    // the GPU was still fetching (streaming titles do this constantly on map
+    // load). Correctness first, but keep it tunable in case it costs frame time.
+    bool desc_reuse_wait = true;
     bool afr_pace = true;
     // Share of AFR frames rendered by GPU0. GPU0 owns the single queue that also
     // performs every odd-frame handoff copy and every present, so it is the
