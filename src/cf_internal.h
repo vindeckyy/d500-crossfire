@@ -240,12 +240,16 @@ struct CfDevice {
     CfTelemetry telemetry{};
 
     // Persistent peer worker thread for parallel dual-GPU pipeline compilation (2x faster PSO compile!)
+    // Exclusive ticketed slot: psoSlotInUse is ONLY cleared by the owning caller AFTER psoDoneSeq >= myTicket!
     std::mutex psoWorkerMutex;
     std::condition_variable psoWorkerCv;
     std::condition_variable psoWorkerDoneCv;
     std::function<void()> psoWorkerTask;
-    bool psoWorkerBusy = false;
+    bool psoSlotInUse = false;
+    bool psoWorkerHasTask = false;
     bool psoWorkerStop = false;
+    uint64_t psoSubmitSeq = 0;
+    uint64_t psoDoneSeq = 0;
     std::thread psoWorkerThread;
 
     // AFR Frame Pacer state (Catalyst-style half-period pacing)
@@ -402,14 +406,14 @@ struct CfDescriptorUpdateTemplate {
 struct CfQueryPool {
     VkQueryPool real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint32_t queryCount = 0;
-    std::vector<int8_t> ownerGpu; // 0 = GPU0, 1 = GPU1, -1 = both/default GPU0
+    std::unique_ptr<std::atomic<int8_t>[]> ownerGpu; // 0 = GPU0, 1 = GPU1, -1 = both/default GPU0
 };
 
 struct CfFence {
     VkFence real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     // ownerGpu: 0 = GPU0, 1 = GPU1, -1 = BOTH GPUs, -2 = unused/virtual
-    int ownerGpu = -2;
-    bool virtualSignaled = false;
+    std::atomic<int> ownerGpu{-2};
+    std::atomic<bool> virtualSignaled{false};
 };
 
 struct CfSemaphore {

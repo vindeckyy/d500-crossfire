@@ -44,14 +44,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     if (fenceCount == 1) {
         auto* f = reinterpret_cast<CfFence*>(pFences[0]);
-        int prevOwner = f->ownerGpu;
-        f->ownerGpu = -2;
-        f->virtualSignaled = false;
-        VkResult r0 = VK_SUCCESS, r1 = VK_SUCCESS;
-        if (prevOwner == 0 || prevOwner == -1 || prevOwner == -2)
-            r0 = dev->radv[0].vkResetFences(dev->real[0], 1, &f->real[0]);
-        if (dev->mode != CfMode::SINGLE && (prevOwner == 1 || prevOwner == -1 || prevOwner == -2))
-            r1 = dev->radv[1].vkResetFences(dev->real[1], 1, &f->real[1]);
+        f->ownerGpu.store(-2, std::memory_order_release);
+        f->virtualSignaled.store(false, std::memory_order_release);
+        VkResult r0 = dev->radv[0].vkResetFences(dev->real[0], 1, &f->real[0]);
+        VkResult r1 = (dev->mode == CfMode::SINGLE) ? VK_SUCCESS : dev->radv[1].vkResetFences(dev->real[1], 1, &f->real[1]);
         return (r0 != VK_SUCCESS) ? r0 : r1;
     }
 
@@ -61,8 +57,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
     VkFence* f1 = (fenceCount <= 16) ? f1Stack : arena.alloc<VkFence>(fenceCount);
     for (uint32_t i = 0; i < fenceCount; ++i) {
         auto* f = reinterpret_cast<CfFence*>(pFences[i]);
-        f->ownerGpu = -2;
-        f->virtualSignaled = false;
+        f->ownerGpu.store(-2, std::memory_order_release);
+        f->virtualSignaled.store(false, std::memory_order_release);
         f0[i] = f->real[0];
         f1[i] = f->real[1];
     }
@@ -74,10 +70,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetFenceStatus(VkDevice device, VkFence fence) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* f = reinterpret_cast<CfFence*>(fence);
-    if (f->virtualSignaled) return VK_SUCCESS;
-    if (f->ownerGpu == 0) return dev->radv[0].vkGetFenceStatus(dev->real[0], f->real[0]);
-    if (f->ownerGpu == 1) return dev->radv[1].vkGetFenceStatus(dev->real[1], f->real[1]);
-    if (f->ownerGpu == -1) {
+    if (f->virtualSignaled.load(std::memory_order_acquire)) return VK_SUCCESS;
+    int og = f->ownerGpu.load(std::memory_order_acquire);
+    if (og == 0) return dev->radv[0].vkGetFenceStatus(dev->real[0], f->real[0]);
+    if (og == 1) return dev->radv[1].vkGetFenceStatus(dev->real[1], f->real[1]);
+    if (og == -1) {
         VkResult r0 = dev->radv[0].vkGetFenceStatus(dev->real[0], f->real[0]);
         if (r0 != VK_SUCCESS) return r0;
         return dev->radv[1].vkGetFenceStatus(dev->real[1], f->real[1]);
@@ -90,12 +87,12 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkWaitForFences(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     if (fenceCount == 1) {
         auto* f = reinterpret_cast<CfFence*>(pFences[0]);
-        if (f->virtualSignaled) return VK_SUCCESS;
-        if (f->ownerGpu == 0 || f->ownerGpu == -2)
+        if (f->virtualSignaled.load(std::memory_order_acquire)) return VK_SUCCESS;
+        int og = f->ownerGpu.load(std::memory_order_acquire);
+        if (og == 0 || og == -2)
             return dev->radv[0].vkWaitForFences(dev->real[0], 1, &f->real[0], VK_TRUE, timeout);
-        if (f->ownerGpu == 1)
+        if (og == 1)
             return dev->radv[1].vkWaitForFences(dev->real[1], 1, &f->real[1], VK_TRUE, timeout);
-        // ownerGpu == -1 (both GPUs)
         VkResult r0 = dev->radv[0].vkWaitForFences(dev->real[0], 1, &f->real[0], VK_TRUE, timeout);
         if (r0 != VK_SUCCESS) return r0;
         return dev->radv[1].vkWaitForFences(dev->real[1], 1, &f->real[1], VK_TRUE, timeout);
@@ -109,13 +106,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkWaitForFences(
 
     for (uint32_t i = 0; i < fenceCount; ++i) {
         auto* f = reinterpret_cast<CfFence*>(pFences[i]);
-        if (f->virtualSignaled) {
+        if (f->virtualSignaled.load(std::memory_order_acquire)) {
             if (!waitAll) return VK_SUCCESS;
             continue;
         }
-        if (f->ownerGpu == 0) f0[c0++] = f->real[0];
-        else if (f->ownerGpu == 1) f1[c1++] = f->real[1];
-        else if (f->ownerGpu == -1) { f0[c0++] = f->real[0]; f1[c1++] = f->real[1]; }
+        int og = f->ownerGpu.load(std::memory_order_acquire);
+        if (og == 0) f0[c0++] = f->real[0];
+        else if (og == 1) f1[c1++] = f->real[1];
+        else if (og == -1) { f0[c0++] = f->real[0]; f1[c1++] = f->real[1]; }
         else { f0[c0++] = f->real[0]; }
     }
     if (c0 == 0 && c1 == 0) return VK_SUCCESS;
@@ -634,20 +632,20 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
 
     VkFence realFence[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     if (cfFence) {
-        cfFence->virtualSignaled = false;
+        cfFence->virtualSignaled.store(false, std::memory_order_release);
         if (vkSubCnt[0] > 0 && vkSubCnt[1] > 0) {
-            cfFence->ownerGpu = -1;
+            cfFence->ownerGpu.store(-1, std::memory_order_release);
             realFence[0] = cfFence->real[0];
             realFence[1] = cfFence->real[1];
         } else if (vkSubCnt[0] > 0) {
-            cfFence->ownerGpu = 0;
+            cfFence->ownerGpu.store(0, std::memory_order_release);
             realFence[0] = cfFence->real[0];
         } else if (vkSubCnt[1] > 0) {
-            cfFence->ownerGpu = 1;
+            cfFence->ownerGpu.store(1, std::memory_order_release);
             realFence[1] = cfFence->real[1];
         } else {
-            cfFence->ownerGpu = -2;
-            cfFence->virtualSignaled = true;
+            cfFence->ownerGpu.store(-2, std::memory_order_release);
+            cfFence->virtualSignaled.store(true, std::memory_order_release);
         }
     }
 

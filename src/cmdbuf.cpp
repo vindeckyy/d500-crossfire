@@ -31,11 +31,14 @@ static inline void maybe_lock_afr_gpu(CfCommandBuffer* cb, int preferredGpu) {
     if (cb->recordedForGpu >= 0) return;
     if (!cb->oneTimeSubmit || cb->dev->mode != CfMode::AFR || !cb->dev->hasPeer || !cb->dev->singleGpuRecord)
         return;
-    int g = (preferredGpu == 0 || preferredGpu == 1)
-            ? preferredGpu
-            : cb->dev->currentAfrGpu.load(std::memory_order_relaxed);
-    cb->activeRecordGpu = g;
-    cb->recordedForGpu = g;
+    // Only lock single-GPU recording when target GPU is unambiguously known from swapchain slot ownership!
+    // Offscreen passes can be recorded concurrently on worker threads (e.g. Unity Native Graphics Jobs)
+    // before Vulkan Submission flips currentAfrGpu at vkQueuePresentKHR; keeping offscreen CBs dual-recorded
+    // guarantees zero cross-GPU pass splits while still accelerating swapchain render passes!
+    if (preferredGpu != 0 && preferredGpu != 1)
+        return;
+    cb->activeRecordGpu = preferredGpu;
+    cb->recordedForGpu = preferredGpu;
 }
 
 static inline bool can_mirror_upload(const CfCommandBuffer* cb) {
@@ -1468,8 +1471,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetQueryPool(
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     int8_t tag = (cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : -1;
-    for (uint32_t i = firstQuery; i < firstQuery + queryCount && i < qp->ownerGpu.size(); ++i)
-        qp->ownerGpu[i] = tag;
+    for (uint32_t i = firstQuery; i < firstQuery + queryCount && i < qp->queryCount; ++i)
+        qp->ownerGpu[i].store(tag, std::memory_order_relaxed);
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdResetQueryPool(cb->real[g], qp->real[g], firstQuery, queryCount);
 }
@@ -1480,8 +1483,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginQuery(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    if (query < qp->ownerGpu.size())
-        qp->ownerGpu[query] = (cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed);
+    if (query < qp->queryCount)
+        qp->ownerGpu[query].store((cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed), std::memory_order_relaxed);
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdBeginQuery(cb->real[g], qp->real[g], query, flags);
 }
@@ -1502,8 +1505,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    if (query < qp->ownerGpu.size())
-        qp->ownerGpu[query] = (cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed);
+    if (query < qp->queryCount)
+        qp->ownerGpu[query].store((cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed), std::memory_order_relaxed);
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdWriteTimestamp(cb->real[g], pipelineStage, qp->real[g], query);
 }
@@ -1514,8 +1517,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp2(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    if (query < qp->ownerGpu.size())
-        qp->ownerGpu[query] = (cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed);
+    if (query < qp->queryCount)
+        qp->ownerGpu[query].store((cb->activeRecordGpu >= 0) ? (int8_t)cb->activeRecordGpu : (int8_t)cb->dev->currentAfrGpu.load(std::memory_order_relaxed), std::memory_order_relaxed);
     for (int g = gStart; g < gEnd; ++g)
         cb->dev->radv[g].vkCmdWriteTimestamp2(cb->real[g], stage, qp->real[g], query);
 }

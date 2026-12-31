@@ -935,7 +935,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateQueryPool(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* qp = new CfQueryPool();
     qp->queryCount = pCreateInfo->queryCount;
-    qp->ownerGpu.assign(pCreateInfo->queryCount, -1);
+    qp->ownerGpu = std::make_unique<std::atomic<int8_t>[]>(pCreateInfo->queryCount);
+    for (uint32_t i = 0; i < pCreateInfo->queryCount; ++i) qp->ownerGpu[i].store(-1, std::memory_order_relaxed);
     for (int g = 0; g < 2; ++g) {
         VkResult r = dev->radv[g].vkCreateQueryPool(dev->real[g], pCreateInfo, pAllocator, &qp->real[g]);
         if (r != VK_SUCCESS) {
@@ -971,8 +972,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkResetQueryPool(
     VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
-    for (uint32_t i = firstQuery; i < firstQuery + queryCount && i < qp->ownerGpu.size(); ++i)
-        qp->ownerGpu[i] = -1;
+    for (uint32_t i = firstQuery; i < firstQuery + queryCount && i < qp->queryCount; ++i)
+        qp->ownerGpu[i].store(-1, std::memory_order_relaxed);
     for (int g = 0; g < 2; ++g) {
         if (dev->radv[g].vkResetQueryPool)
             dev->radv[g].vkResetQueryPool(dev->real[g], qp->real[g], firstQuery, queryCount);
@@ -991,10 +992,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetQueryPoolResults(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     if (queryCount == 0) return VK_SUCCESS;
 
-    int firstOwner = (firstQuery < qp->ownerGpu.size() && qp->ownerGpu[firstQuery] == 1) ? 1 : 0;
+    int firstOwner = (firstQuery < qp->queryCount && qp->ownerGpu[firstQuery].load(std::memory_order_relaxed) == 1) ? 1 : 0;
     bool uniform = true;
-    for (uint32_t i = 1; i < queryCount && (firstQuery + i) < qp->ownerGpu.size(); ++i) {
-        int og = (qp->ownerGpu[firstQuery + i] == 1) ? 1 : 0;
+    for (uint32_t i = 1; i < queryCount && (firstQuery + i) < qp->queryCount; ++i) {
+        int og = (qp->ownerGpu[firstQuery + i].load(std::memory_order_relaxed) == 1) ? 1 : 0;
         if (og != firstOwner) { uniform = false; break; }
     }
     if (uniform) {
@@ -1007,7 +1008,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetQueryPoolResults(
     uint8_t* dst = reinterpret_cast<uint8_t*>(pData);
     for (uint32_t i = 0; i < queryCount; ++i) {
         uint32_t qIdx = firstQuery + i;
-        int og = (qIdx < qp->ownerGpu.size() && qp->ownerGpu[qIdx] == 1) ? 1 : 0;
+        int og = (qIdx < qp->queryCount && qp->ownerGpu[qIdx].load(std::memory_order_relaxed) == 1) ? 1 : 0;
         size_t elemSz = (stride > 0) ? (size_t)stride : (dataSize / queryCount);
         VkResult r = dev->radv[og].vkGetQueryPoolResults(
             dev->real[og], qp->real[og], qIdx, 1, elemSz, dst + i * elemSz, stride, flags);

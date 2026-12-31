@@ -459,14 +459,15 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDevice(
         dev->psoWorkerThread = std::thread([dev]() {
             std::unique_lock<std::mutex> lk(dev->psoWorkerMutex);
             while (true) {
-                dev->psoWorkerCv.wait(lk, [dev]() { return dev->psoWorkerBusy || dev->psoWorkerStop; });
-                if (dev->psoWorkerStop && !dev->psoWorkerBusy) break;
+                dev->psoWorkerCv.wait(lk, [dev]() { return dev->psoWorkerHasTask || dev->psoWorkerStop; });
+                if (dev->psoWorkerStop && !dev->psoWorkerHasTask) break;
                 auto fn = std::move(dev->psoWorkerTask);
+                dev->psoWorkerHasTask = false;
                 lk.unlock();
                 if (fn) fn();
                 lk.lock();
-                dev->psoWorkerBusy = false;
-                dev->psoWorkerDoneCv.notify_one();
+                dev->psoDoneSeq++;
+                dev->psoWorkerDoneCv.notify_all();
             }
         });
     }
@@ -482,24 +483,28 @@ void cf_run_parallel_gpu1(CfDevice* dev, std::function<void()> gpu1Task, std::fu
         gpu1Task();
         return;
     }
-    // Serialize access to the single peer worker (if multiple app threads compile pipelines at once,
-    // one uses the worker while others run inline cleanly without contention!)
+    // Exclusive ticketed slot: if another app thread already owns the peer worker, run inline
+    // cleanly without blocking (11 Unity Job.Worker threads still run fully parallel!).
+    // The owning thread holds psoSlotInUse until AFTER psoDoneSeq >= myTicket, making lost wakeups impossible!
     std::unique_lock<std::mutex> lk(dev->psoWorkerMutex, std::try_to_lock);
-    if (!lk.owns_lock() || dev->psoWorkerBusy) {
+    if (!lk.owns_lock() || dev->psoSlotInUse) {
         if (lk.owns_lock()) lk.unlock();
         gpu0Task();
         gpu1Task();
         return;
     }
+    dev->psoSlotInUse = true;
+    uint64_t myTicket = ++dev->psoSubmitSeq;
     dev->psoWorkerTask = std::move(gpu1Task);
-    dev->psoWorkerBusy = true;
+    dev->psoWorkerHasTask = true;
     lk.unlock();
     dev->psoWorkerCv.notify_one();
 
     gpu0Task();
 
     lk.lock();
-    dev->psoWorkerDoneCv.wait(lk, [dev]() { return !dev->psoWorkerBusy; });
+    dev->psoWorkerDoneCv.wait(lk, [dev, myTicket]() { return dev->psoDoneSeq >= myTicket; });
+    dev->psoSlotInUse = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
