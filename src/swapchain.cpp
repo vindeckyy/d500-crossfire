@@ -1114,7 +1114,7 @@ VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* q) {
 // clearing the flag there would discard the sample permanently.
 static void cf_probe_afr_frame_cost(CfDevice* dev, CfSwapchain* sc, uint32_t slotIdx) {
     const auto& cfg = cf_get_config();
-    if (!(cfg.stats || cfg.debug) || dev->mode != CfMode::AFR) return;
+    if (!(cfg.stats || cfg.debug) || dev->mode == CfMode::SINGLE) return;
     if (slotIdx >= sc->sfrQueryWritten.size() || !sc->sfrQueryWritten[slotIdx]) return;
     for (int g = 0; g < 2; ++g) {
         if (!sc->sfrQueryPool[g]) continue;
@@ -1139,8 +1139,8 @@ static void cf_probe_afr_frame_cost(CfDevice* dev, CfSwapchain* sc, uint32_t slo
         sc->sfrQueryWritten[slotIdx] = false; // consume only now
         static std::atomic<uint32_t> tick{0};
         if ((tick.fetch_add(1, std::memory_order_relaxed) % 32) == 0)
-            CF_INFO("STATS [AFR] GPU0 render=%.2f gap=%.2f | GPU1 render=%.2f gap=%.2f ms",
-                    emaMs[0], emaGap[0], emaMs[1], emaGap[1]);
+            CF_INFO("STATS [%s] GPU0 render=%.2f gap=%.2f | GPU1 render=%.2f gap=%.2f ms",
+                    cf_mode_name(dev->mode), emaMs[0], emaGap[0], emaMs[1], emaGap[1]);
         return;
     }
 }
@@ -1364,7 +1364,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     pi.pImageIndices = &imgIdx;
 
     VkResult rp = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
-    if (!isSfr) cf_probe_afr_frame_cost(dev, sc, imgIdx);
+    cf_probe_afr_frame_cost(dev, sc, imgIdx);
     if (!isSfr && sc->peerReady && dev->mode == CfMode::AFR) {
         cf_afr_advance_gpu(dev);
     }
