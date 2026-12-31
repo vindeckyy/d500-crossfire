@@ -127,6 +127,13 @@ if command -v vulkaninfo >/dev/null 2>&1 && [ -f "$MANIFEST" ]; then
               VK_ICD_FILENAMES="$MANIFEST:$ROOT/radeon_icd_i386.json" \
               vulkaninfo --summary 2>/dev/null | grep 'deviceName' | head -1 | sed 's/.*= *//' || true)"
     case "$dev" in
+        *CrossFire-VK*SINGLE*)
+            if [ "${FILE_MODE:-afr}" != "single" ]; then
+                ok "Vulkan reports the fused device: $dev (vulkaninfo auto-bypasses to SINGLE; games run in ${FILE_MODE:-afr})"
+            else
+                ok "Vulkan reports the fused device: $dev"
+            fi
+            ;;
         *CrossFire-VK*) ok "Vulkan reports the fused device: $dev" ;;
         "")             warn "could not query vulkaninfo (is it installed?)" ;;
         *)              bad "Vulkan sees '$dev' - the fused ICD is not being used" ;;

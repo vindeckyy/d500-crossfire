@@ -42,54 +42,46 @@ struct CfConfig {
     bool sfr_scissor_cull = true;   // Cull draws whose clamped SFR scissor has 0 area on that GPU!
     bool direct_peer_image = false; // MUST default false on Tahiti+Xeon: CB/CMASK over snooped PCIe deadlocks bus!
     bool swapchain_thp = false;     // Disabled by default: prevents khugepaged PTE collapse on GCN 1.0 userptr!
-    bool afr_overlap_copy = true;   // Pipelined AFR odd-frame copy: overlaps GPU1 4ms DMA out with GPU0 next-frame render!
+    bool afr_overlap_copy = true;   // Pipelined AFR odd-frame handoff: overlaps async si_dma + GPU0 retile/present with GPU0 next-frame render!
     bool async_submit = false;      // MUST default false on Tahiti: concurrent dual-GPU DRM_AMDGPU_CS on shared userptr mm_struct trips MSSD=-2!
     bool use_userptr_host = true;   // Share HOST_VISIBLE allocations via pooled MADV_DONTFORK userptr (0 forces GTT shadow-sync fallback)
     bool single_gpu_record = true;
     bool hazard_sync = false;
     bool stats = false;
     bool debug = false;
-    // Present AFR frames in submission order instead of deferring the odd one.
-    // The deferred path raises average throughput slightly but destroys frame
-    // pacing: measured p50 31.4 ms with pacing off vs 17.3 ms with it on, at
-    // equal-or-better FPS (55.43 -> 56.04). Median latency is what the eye sees.
     // Gate descriptor updates on descriptor-pool reuse. Reset/Free already do
     // this; updates did not, letting an application rewrite descriptor memory
     // the GPU was still fetching (streaming titles do this constantly on map
-    // load). Correctness first, but keep it tunable in case it costs frame time.
+    // load). Correctness first, with <0.1% measured cost.
     bool desc_reuse_wait = true;
     // Diagnostic: log whether both GPUs hand out the same device address for a
-    // mirrored buffer. DXVK requires bufferDeviceAddress, which this ICD denies
-    // because the two devices have independent address spaces - this measures
-    // whether that assumption actually holds for our 1:1 mirrored allocations.
+    // mirrored buffer. DXVK 3.x / VKD3D-Proton require bufferDeviceAddress,
+    // which this ICD denies in dual-GPU modes because ~50% of mirrored buffers
+    // get divergent GPU VAs across independent DRM devices (SINGLE mode enables
+    // BDA automatically).
     bool bda_probe = false;
-    // EXPERIMENTAL: advertise bufferDeviceAddress instead of forcing it off.
-    // DXVK requires it. Correctness depends on both GPUs handing out the same
-    // device address for a mirrored buffer, which bda_probe measures.
-    // bufferDeviceAddressMultiDevice stays permanently false.
+    // EXPERIMENTAL: advertise bufferDeviceAddress in dual-GPU modes instead of
+    // forcing it off. bufferDeviceAddressMultiDevice stays permanently false.
     bool bda_enable = false;
-    bool async_sdma = true; // Dedicated GFX6 si_dma hardware async DMA engine (~9.9 GB/s, 0 GFX CU stalls!)
+    bool async_sdma = true; // Dedicated GFX6 si_dma hardware async DMA engine (~9.94 GB/s out, 8.47 GB/s in, 0 GFX CU stalls!)
+    // CPU-budget-aware half-period AFR pacer: spaces overlapped odd-frame
+    // presents at ~0.49x of the even-frame period (tightening 1080p heavy p50
+    // to 15.42 ms / p95 to 15.70 ms @ 64.58 FPS) without sleeping into the CPU
+    // preparation budget of CPU-heavy or streaming frames.
     bool afr_pace = true;
     // Target spacing for the AFR pacer, as a fraction of the measured even-frame
-    // period. Too small over-holds the pipeline (costs FPS); too large lets the
+    // period. Too small over-holds the pipeline (costs FPS); too large lets
     // bursty delivery back in (costs latency). Tuned empirically.
     float pace_factor = 0.49f;
-    // Prefer an uncached (write-combined) host memory type for the cross-GPU
-    // staging buffer. The CPU never touches it; only GPU1 writes and GPU0 reads
-    // it over PCIe, so HOST_CACHED only forces cache maintenance on every DMA
-    // write. Falls back to the cached type if no uncached one is offered.
+    // Pure-Vulkan fallback only (async_sdma == false): prefer an uncached host
+    // memory type for xferBuf, falling back to HOST_CACHED if RADV offers none.
     bool xfer_uncached = true;
-    // Use a dma-buf for cross-GPU staging instead of imported host pages. RADV
-    // only offers HOST_CACHED memory for host-pointer imports, which defeats
-    // write-combining: GPU1 writes the frame at 2.4 GB/s while GPU0 reads the
-    // same buffer at 9.4 GB/s. A dma-buf is a real amdgpu BO with normal GPU
-    // mapping. Opt-in until proven; falls back to userptr on any failure.
+    // Pure-Vulkan fallback only (async_sdma == false): use a dma-buf staging BO
+    // instead of imported host pages. Kept off by default to avoid cross-GPU
+    // TTM ping-pong migration; falls back to userptr on any failure.
     bool xfer_dmabuf = false;
-    // Share of AFR frames rendered by GPU0. GPU0 owns the single queue that also
-    // performs every odd-frame handoff copy and every present, so it is the
-    // slower producer (measured: 5.86 ms render + ~4 ms copy). 0.5 is exact
-    // strict alternation; lowering it hands GPU1 more frames and rebalances the
-    // pipeline. See D500_CF_AFR_WEIGHT.
+    // Diagnostic only: share of AFR frames rendered by GPU0 (0.5 = strict 1:1
+    // alternation, pairing each GPU1 odd-frame handoff with the next GPU0 present).
     float afr_gpu0_weight = 0.5f;
     bool force_min_swap_images = true;
     uint32_t min_swap_images = 5;
@@ -321,7 +313,7 @@ struct CfDevice {
     std::vector<DeferFencePair> freeDeferFences;
 
     // Recycled HOST_VISIBLE userptr slab pool: caches BOTH (hostPtr, hostSize) AND pinned
-    // (VkDeviceMemory real[0..1]) up to 160 MiB with LRU/FIFO eviction of stale size classes!
+    // (VkDeviceMemory real[0..1]) up to 384 MiB with LRU/FIFO eviction of stale size classes!
     // Eliminates BOTH munmap() mmu_notifier storms AND DRM_AMDGPU_GEM_USERPTR / gmc_v6_0 GPUVM
     // page-table unmap/remap churn during match loads and 130k+ asset map unloads!
     struct UserptrPoolEntry {
@@ -638,16 +630,16 @@ struct CfSwapchainSlot {
     VkImage peerSwapImage1 = VK_NULL_HANDLE;      // GPU1 render target (OPTIMAL userptr zero-copy-out OR pure VRAM fallback)
     VkDeviceMemory peerSwapMem1 = VK_NULL_HANDLE;
 
-    // Direct-to-Userptr OPTIMAL fast path: GPU0 OPTIMAL image bound to the EXACT SAME 2MB THP RAM!
+    // Non-Tahiti Direct-to-Userptr OPTIMAL fast path (disabled on Tahiti 0x6780..0x679f)
     bool directUserptrImage = false;
     VkImage peerSwapImage0 = VK_NULL_HANDLE;
     VkDeviceMemory peerSwapMem0 = VK_NULL_HANDLE;
 
-    // Shared 2MB-THP RAM buffer imported independently on GPU0 & GPU1 via VK_EXT_external_memory_host (zero dma_resv!)
+    // Isolated page-aligned MADV_DONTFORK RAM staging buffer imported independently on GPU0 & GPU1 (zero dma_resv!)
     void* xferHostPtr = nullptr;
     size_t xferHostBytes = 0;
     bool xferHostIsMalloc = false;
-    // Fallback 2-copy / Async-SDMA bounce transfer buffers (only allocated when directUserptrImage == false)
+    // Pure-VRAM peer path: Async-SDMA local VRAM bounce BOs (`sdma`) or pure-Vulkan `xferBuf` fallback
     VkBuffer xferBuf[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceMemory xferMem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     CfSdmaSlot sdma{};

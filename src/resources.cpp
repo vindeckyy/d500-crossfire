@@ -16,8 +16,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateBuffer(
     buf->size = pCreateInfo->size;
     buf->usage = pCreateInfo->usage;
 
-    // Attach DMA-BUF external memory compatibility so ANY buffer can bind cleanly
-    // to our shared zero-copy HOST_VISIBLE DMA-BUF allocations as well as normal VRAM!
+    // Attach HOST_ALLOCATION_BIT_EXT external memory compatibility so ANY buffer can
+    // bind cleanly to our shared zero-copy HOST_VISIBLE USERPTR slabs as well as normal VRAM!
     bool alreadyHasExt = false;
     for (auto* p = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext); p; p = p->pNext) {
         if (p->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO) {

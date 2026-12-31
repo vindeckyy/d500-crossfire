@@ -98,7 +98,7 @@ Real engines (such as Unity) assume single-GPU FIFO completion: once Frame $N$'s
 ## 3. System Architecture
 
 ```
-  Native Vulkan / DXVK (DX8-11) / Mesa Zink (OpenGL 4.6) / Unity
+  Native Vulkan 1.0-1.3 / DXVK 2.x (DX8-11) / Mesa Zink (OpenGL 4.6) / Unity
                               |
                       libvulkan.so.1 (Loader)
                               |  (VK_DRIVER_FILES=d500_crossfire_icd.json)
@@ -128,7 +128,34 @@ Real engines (such as Unity) assume single-GPU FIFO completion: once Frame $N$'s
 
 ---
 
-## 4. Honest Compatibility Boundaries
+## 4. Tahiti / GCN 1.0 Hardware Safety, Memory & Synchronization Invariants
+
+Every hard reset (`Apple SMC MSSD=-2`), ring deadlock (`PKT3_WAIT_REG_MEM`), or kernel TTM slowdown encountered during Mac Pro 6,1 dual-Tahiti bring-up traced to a specific hardware or `amdgpu.ko` invariant now enforced directly in the ICD:
+
+1. **Pure-VRAM Rendering Only — Never CB/CMASK over Snooped PCIe `USERPTR` (`src/swapchain.cpp`):**
+   - On Tahiti (`0x6780..0x679f`), `D500_CF_DIRECT_PEER` is hardware-clamped off (`0`). Tahiti's Color Block / CMASK decompressors emit sub-cacheline read-modify-writes that trip PCIe completion timeouts when backed by coherent-snooped Xeon E5 v2 system RAM. All rendering targets local GDDR5 VRAM (`240 GB/s`).
+2. **Serialized Dual-GPU `DRM_IOCTL_AMDGPU_CS` on Shared `current->mm` (`src/instance.cpp`):**
+   - Concurrent `DRM_IOCTL_AMDGPU_CS` ioctls from two threads against two Tahiti DRM devices sharing `AMDGPU_GEM_USERPTR` ranges in the same `mm_struct` race inside `amdgpu_ttm_tt_get_user_pages` / HMM notifier validation and trip `MSSD=-2`. `CfQueue::parallelSubmit` is hardware-clamped to `false` on Tahiti (`Checked dual-GPU queue submission enabled (sequential)`), while shader PSO compilation (`cf_run_parallel_gpu1`) still runs concurrently across CPU cores.
+3. **Isolated 4 KiB `MADV_DONTFORK` `mmap` VMAs — Never `MADV_HUGEPAGE` or `glibc` Heap (`src/memory.cpp`, `src/swapchain.cpp`):**
+   - GCN 1.0 (`gmc_v6_0`) lacks recoverable XNACK page-fault replay. If `khugepaged` collapses 4 KiB pages into a 2 MiB Transparent Hugepage (or if `glibc` `free()` trims a neighboring heap chunk) while an `si_dma` or `GFX` userptr read is in flight, the `mmu_notifier` PTE invalidation faults `gmc_v6_0`. All shared host slabs use dedicated page-aligned `mmap` VMAs marked `MADV_DONTFORK` with `D500_CF_THP=0` by default.
+4. **Same-GPU `AMDGPU_GEM_CREATE_EXPLICIT_SYNC` Bounce BOs — Never Cross-GPU `DMA_BUF` (`src/sdma.cpp`):**
+   - Cross-GPU PRIME `DMA_BUF` sharing either serializes both devices via `global_bo_list` `dma_resv` fences or triggers `17–34 ms/frame` TTM buffer ping-pong migrations on alternating GPU access. Instead, `src/sdma.cpp` allocates one linear GDDR5 VRAM bounce BO **per GPU** with `AMDGPU_GEM_CREATE_EXPLICIT_SYNC` (imported only into that same GPU's RADV device) and bridges PCIe via dual `AMDGPU_GEM_USERPTR` mappings + explicit `SYNC_FD` / `drm_syncobj` handoffs.
+   - The `si_dma` packet encoder (`SDMA_OP_COPY` linear sub-op `0x32`, `0xfffff`-byte max chunking) specifically checks `AMDGPU_HW_IP_DMA` `hw_ip_version_major == 1` (GFX6 Southern Islands) and cleanly falls back to pure-Vulkan `xferBuf` copies on newer DMA IP generations or when `D500_CF_SDMA=0`.
+5. **Bounded GART & VRAM Footprint (`32 MiB` Defer Cap + `384 MiB` `USERPTR` Pool + `192 MiB` `VRAM` Pool):**
+   - Tahiti provides `1,024 MiB` of GART alongside `3,072 MiB` of GDDR5 VRAM. `src/memory.cpp` caps unretired deferred-destruction batches at **`32 MiB` (`kDeferHighWaterBytes`) / `512` items** (reclaiming completed fence batches immediately and force-draining the oldest batch if a map unload exceeds 32 MiB), recycles pinned `HOST_VISIBLE` slabs up to **`384 MiB`** (`userptrPool`), and recycles fence-retired non-dedicated `DEVICE_LOCAL` slabs up to **`192 MiB`** per GPU (`vramPool`, with instant OOM eviction).
+6. **Lazy GCN 1.0 CMASK/FMASK/HTILE Peer Initialization & Companion `uploadCb` Signaling (`src/cmdbuf.cpp`, `src/resources.cpp`):**
+   - Under AFR, an offscreen render target first cleared on GPU0 can be read or rendered on GPU1 on a later frame with uninitialized GCN 1.0 CMASK/FMASK/HTILE metadata, hanging CB/DB decompression. `cf_ensure_peer_image_initialized` tracks `CfImage::initGpuMask` and stages uninitialized peer attachments into the render pass's **`initialLayout`** (never `finalLayout`) before entry, while atomic `CfImage::wrapperRefs` refcounting prevents UAF when engines destroy `VkImage` handles ahead of cached `VkFramebuffer`/`VkImageView`/`VkDescriptorSet` wrappers.
+   - Queries (`vkCmdResetQueryPool`, `vkCmdBeginQuery`/`EndQuery`, `vkCmdWriteTimestamp*`) and `VkEvent` operations recorded on a single-GPU AFR command buffer emit lightweight companion ops onto the peer GPU's `uploadCb` so subsequent `vkCmdCopyQueryPoolResults(WAIT_BIT)` or `vkCmdWaitEvents` calls never stall on `PKT3_WAIT_REG_MEM`.
+7. **Utility-Process Auto-Bypass (`src/icd_entry.cpp`):**
+   - Desktop compositors (`Hyprland`, `Xwayland`), `steam` / `steamwebhelper`, browsers, media players, and `vulkaninfo` automatically drop to `CfMode::SINGLE` unless `D500_CF_FORCE_ALL=1` is set, ensuring background processes allocate zero peer VRAM bounce BOs, `si_dma` contexts, or GART userptr slabs while a game runs.
+
+### Crash & Hang Diagnostics on Mac Pro 6,1
+- **Kernel parameters:** Booting with `amdgpu.lockup_timeout=1000 amdgpu.gpu_recovery=0` ensures a stalled `GFX` or `si_dma` ring logs its exact `VM_CONTEXT1_PROTECTION_FAULT_ADDR` / ring read-write pointers to `dmesg` (`journalctl -k -b -1`) rather than triggering a silent bus reset.
+- **Live engine utilization & breadcrumbs:** Per-process GPU engine activity is exposed by the kernel in `/proc/<pid>/fdinfo/*` (`drm-engine-gfx` and `drm-engine-dma`). `scripts/d500-cf-doctor` also detects an optional `gpu-crash-log.service` systemd unit (a lightweight loop appending `/sys/kernel/debug/dri/*/amdgpu_fence_info` + sensor/ring telemetry to `/var/log/gpu-crash-tail.log`) when diagnosing silent Apple SMC power cuts.
+
+---
+
+## 5. Honest Compatibility Boundaries
 
 Transparent multi-GPU rendering delivers **1.81×–2.09× measured real FPS** across GPU-bound, high-FPS, draw-call-heavy, and streaming benchmarks on the stable Tahiti profile, while respecting physical API boundaries:
 
@@ -136,11 +163,11 @@ Transparent multi-GPU rendering delivers **1.81×–2.09× measured real FPS** a
    - Frame $N$ reads render targets written in Frame $N-1$. Under AFR, GPU1 holds Frame $N-1$ while GPU0 holds Frame $N-2$.
    - *Mitigation:* `d500-crossfire` tracks per-image `lastWriterGpu`, logs live `hazards=` counts when `D500_CF_STATS=1`, and supports `D500_CF_HAZARD_SYNC=1` — or disable TAA / use `D500_CF_MODE=sfr`.
 2. **Screen-Space Cross-Seam Post-Processing in SFR:**
-   - Full-screen blur/bloom/DOF sampling across `y = splitY` can produce a visible midline seam in `sfr` mode, and vertex/shadow passes run on both GPUs.
-3. **DX12 (`VKD3D-Proton`) & `VK_KHR_buffer_device_address` (BDA):**
-   - Raw 64-bit GPU virtual addresses passed into shaders differ across two independent DRM devices without kernel VA-pinning. This ICD cleanly advertises `bufferDeviceAddress = VK_FALSE`.
+   - Full-screen blur/bloom/DOF sampling across `y = splitY` can produce a visible midline seam in `sfr` mode. While `D500_CF_SFR_CULL=1` skips swapchain draws whose scissor falls completely outside a GPU's band, unscissored full-screen draws and offscreen shadow/G-buffer passes execute on both GPUs.
+3. **DX12 (`VKD3D-Proton`), DXVK 3.x & `VK_KHR_buffer_device_address` (BDA):**
+   - Raw 64-bit GPU virtual addresses passed into shaders differ across two independent DRM devices (~50% mismatch rate across mirrored buffers) without kernel VA-pinning. The ICD advertises `bufferDeviceAddress = VK_FALSE` in dual-GPU `AFR`/`SFR` modes (use **DXVK 2.x / Proton 9.0** for dual-GPU DX8–11) and automatically enables `bufferDeviceAddress = VK_TRUE` in `SINGLE` mode so DXVK 3.x and VKD3D-Proton titles run cleanly on GPU0.
 4. **CPU-Bound / VSync-Capped Games:**
    - Multi-GPU scales GPU-bound throughput; CPU-limited or VSync-locked workloads run cooler/quieter rather than exceeding the CPU/VSync cap.
-   - Measured on a real title (*Combat Master*): the main thread sat at ~60–68% of one core with both GPUs near 45%. When GPU, CPU and main thread are *all* well under 100% simultaneously, the game is frame-capped, and no amount of dual-GPU scaling will raise it.
+   - Measured on a capped *Combat Master* session: the main thread sat at ~60–68% of one core with both GPUs near 45%. When GPU, CPU and main thread are *all* well under 100% simultaneously, the game is frame-capped, and no amount of dual-GPU scaling will raise it.
 5. **Cross-GPU PCIe transfer overhead (~0.32 ms 3D ring cost @ 1080p with `si_dma`):**
    - By detiling/retiling locally in GDDR5 VRAM (`~0.16 ms` per GPU) and streaming linear frames across PCIe 3.0 x16 on Tahiti's dedicated hardware `si_dma` engines (`9.94 GB/s` out / `8.47 GB/s` in) concurrently with 3D shading, cross-GPU transfer overhead is reduced below `0.35 ms` of 3D engine time at 1080p, enabling `1.81×–1.97×` scaling from 32 FPS all the way past 450 FPS.

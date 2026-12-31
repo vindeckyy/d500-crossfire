@@ -6,14 +6,17 @@
 #include <bit>
 
 // =============================================================================
-// CrossFire-VK v2.0 Zero-Serialization Dual-GPU Memory Manager +
-// Hardware Fence-Tracked Non-Stalling Deferred Destruction!
-// - HOST_VISIBLE allocations -> shared 2MB-THP / page-aligned RAM imported
-//   independently onto GPU0 and GPU1 via VK_EXT_external_memory_host (zero
-//   dma_resv serialization + zero CPU shadow memcpy!).
+// CrossFire-VK v2.3 Zero-Serialization Dual-GPU Memory Manager, Slab Pools &
+// Hardware Fence-Tracked Non-Stalling Deferred Destruction
+// - HOST_VISIBLE allocations -> isolated page-aligned MADV_DONTFORK RAM imported
+//   independently onto GPU0 and GPU1 via VK_EXT_external_memory_host (zero shared
+//   dma_resv serialization, zero CPU shadow memcpy) and recycled up to 384 MiB
+//   in `userptrPool` without redundant host zeroing or GPUVM remap churn.
+// - Non-dedicated DEVICE_LOCAL allocations -> recycled up to 192 MiB per GPU in
+//   `vramPool` once dual-GPU retirement fences signal, with immediate OOM eviction.
 // - vkFreeMemory / vkDestroy* in dual-GPU mode -> deferred behind real hardware
-//   fences on BOTH GPUs instead of synchronous vkDeviceWaitIdle! Eliminates
-//   asset-streaming frame-time spikes while guaranteeing 100% zero GPU VM faults!
+//   fences on BOTH GPUs (32 MiB / 512-item high-water cap protecting Tahiti's
+//   1 GiB GART & 3 GiB VRAM) instead of synchronous vkDeviceWaitIdle stalls.
 // =============================================================================
 
 static bool is_host_visible_type(const VkPhysicalDeviceMemoryProperties& mp, uint32_t idx) {

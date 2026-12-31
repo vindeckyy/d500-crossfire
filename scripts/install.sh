@@ -81,6 +81,10 @@ RADV="$(ldconfig -p 2>/dev/null | awk '/libvulkan_radeon\.so/{print $NF; exit}' 
 [ -n "$RADV" ] || warn "libvulkan_radeon.so not found - Mesa RADV is required (Arch: sudo pacman -S vulkan-radeon)"
 [ -n "$RADV" ] && ok "RADV present: $RADV"
 
+DRM_AMDGPU="$(ldconfig -p 2>/dev/null | awk '/libdrm_amdgpu\.so/{print $NF; exit}' || true)"
+[ -n "$DRM_AMDGPU" ] || warn "libdrm_amdgpu.so not found - hardware async SDMA needs libdrm (Arch: sudo pacman -S libdrm)"
+[ -n "$DRM_AMDGPU" ] && ok "libdrm_amdgpu present: $DRM_AMDGPU"
+
 # Hardware sanity: this driver fuses two *identical* AMD GPUs. It will run on a
 # single GPU (SINGLE mode) but there is no benefit.
 gpus="$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' | grep -ciE 'amd|ati' || true)"
@@ -187,6 +191,7 @@ say "Log out and back in so every app picks it up (an already-running"
 say "compositor or Steam keeps its old environment)."
 say ""
 say "Then verify with:   ./scripts/d500-cf-doctor"
-say "And try a game with: D500_CF_PACE=1 %command%   in Steam launch options"
+say "No Steam launch options are needed after re-login (D500_CF_MODE=afr and"
+say "D500_CF_PACE=1 are enabled by default; use Proton 9.0 for DX8-11 titles)."
 say ""
 say "If a game ever stops working: rm \"$ENVFILE\"  and log back in."

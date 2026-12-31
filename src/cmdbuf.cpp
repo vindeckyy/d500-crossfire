@@ -6,15 +6,19 @@ extern void cf_unwrap_template_data(CfArena& arena, const CfDescriptorUpdateTemp
                                     const void* pData, int gpu, const void** outData);
 
 // =============================================================================
-// CrossFire-VK v2.0 Command Buffers:
+// CrossFire-VK v2.3 Command Buffers:
 //   1. Single-GPU AFR Command Recording: On ONE_TIME_SUBMIT primary CBs in AFR,
-//      locks `activeRecordGpu` to the target GPU at first render pass/dispatch ->
-//      cuts driver CPU command-encoding work in HALF (~2x faster CPU path)!
-//   2. Lazy `uploadCb`: Never begins/ends/resets companion upload-mirror CBs
-//      unless an actual mid-frame upload or non-RT texture barrier occurs!
-//   3. Zero-Alloc Hot Paths: Avoids 4KB CfArena on POD draw/scissor/bind calls.
-//   4. Dynamic SFR Timestamp Probes: Measures exact GPU0 vs GPU1 render duration
-//      on SFR swapchain passes to auto-balance the horizontal split line.
+//      locks `activeRecordGpu` to the target GPU at swapchain pass/dispatch entry
+//      and takes direct single-GPU fast paths with zero CfArena allocations.
+//   2. Intra-Pass State Deduplication: Skips redundant graphics BindPipeline,
+//      SetViewport(0, 1), and BindDescriptorSets(set 0, 0 dynamic offsets) calls.
+//   3. Safe SFR Zero-Area Scissor Draw Culling (`D500_CF_SFR_CULL=1`): Skips SFR
+//      swapchain draws whose clamped per-GPU scissor has zero area when the bound
+//      pipeline has no pre-rasterization storage writes, queries, or XFB.
+//   4. Lazy `uploadCb` & Peer Metadata Init: Lazily records companion upload/event/
+//      query ops and initializes GCN 1.0 CMASK/FMASK/HTILE peer attachments.
+//   5. Dynamic SFR Timestamp Probes: Measures per-GPU render+copy ring time to
+//      drive band-subdividing binary-search horizontal split balancing.
 // =============================================================================
 
 static inline void get_gpu_range(const CfCommandBuffer* cb, int& gStart, int& gEnd) {

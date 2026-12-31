@@ -27,19 +27,23 @@ struct CfScopedTimer {
 
 
 // =============================================================================
-// CrossFire-VK v2.0 Zero-Copy-Out Direct-to-Userptr OPTIMAL Swapchain Engine!
+// CrossFire-VK v2.3 Dual-GPU Swapchain, Hardware Async SDMA & Pacing Engine
 // - GPU0 (06:00.0): Owns the real WSI VkSwapchainKHR & presents every frame in order.
-// - GPU1 (02:00.0): Renders odd frames (AFR) or bottom half (SFR) DIRECTLY into an
-//   OPTIMAL-tiled VkImage backed by 2MB Transparent Hugepages shared via
-//   VK_EXT_external_memory_host (AMDGPU_GEM_USERPTR)!
-// - ZERO GPU1->RAM copy pass (eliminates 4.3ms @ 1080p / 7.8ms @ 1440p!)
-// - ZERO PRIME DMA-BUF BOs shared between dev[0] and dev[1] -> ZERO amdgpu
-//   dma_resv serialization!
-// - GPU0 binds an identical OPTIMAL VkImage onto the exact same 2MB THP RAM and
-//   executes ONE 8.5 GB/s vkCmdCopyImage (~1.0ms @ 1080p AFR, ~0.59ms @ 1080p SFR,
-//   ~1.75ms @ 1440p AFR, ~0.95ms @ 1440p SFR)!
-// - Automatic graceful fallback to 2-copy THP userptr buffer if direct OPTIMAL
-//   image import isn't supported (e.g. mismatched GPU hardware).
+// - GPU1 (02:00.0): Renders odd frames (AFR) or bottom band [splitY..H) (SFR) into
+//   pure local GDDR5 VRAM (`peerSwapImage1`), avoiding coherent-snooped PCIe CB/CMASK
+//   traffic on GCN 1.0 Tahiti.
+// - Hardware Async SDMA (`src/sdma.cpp`, default on GFX6 `si_dma` v1.x):
+//     1. GPU1 `GFX` detiles locally in 240 GB/s VRAM (`peerSwapImage1 -> sdmaVram1`,
+//        ~0.16 ms AFR / ~0.09 ms SFR) and immediately frees all 24 CUs.
+//     2. GPU1 `si_dma` streams `sdmaVram1 -> xferHostPtr` at ~9.94 GB/s (~0.83 ms
+//        full / ~0.43 ms half) and GPU0 `si_dma` streams `xferHostPtr -> sdmaVram0`
+//        at ~8.47 GB/s (~0.98 ms full / ~0.48 ms half) via `SYNC_FD`/`drm_syncobj`.
+//     3. GPU0 `GFX` retiles locally (`sdmaVram0 -> realSwapImage0`, ~0.16 ms AFR /
+//        ~0.11 ms SFR) and queues WSI presentation, paced by the CPU-budget-aware
+//        half-period AFR pacer (`D500_CF_PACE=1`) or balanced by the binary-search
+//        band-subdividing SFR load balancer (`D500_CF_SFR_DYNAMIC=1`).
+// - Automatic fallback to pure-Vulkan `xferBuf` copies when `D500_CF_SDMA=0` or on
+//   non-GFX6 DMA IP, and optional direct-userptr peer images on non-Tahiti GPUs.
 // =============================================================================
 
 static uint32_t format_bpp(VkFormat fmt) {
@@ -67,8 +71,8 @@ static size_t align_page_sz(size_t sz) {
     return align_up(sz, ps);
 }
 
-// Allocate 100% isolated private 2MB-aligned mmap VMA (NEVER glibc posix_memalign/heap!)
-// Eliminates IOMMU TLB misses on 8.5 GB/s PCIe reads while preventing glibc arena MMU-notifier faults!
+// Allocate isolated private page-aligned MADV_DONTFORK mmap VMA (NEVER glibc posix_memalign/heap;
+// optional 2MB THP alignment only when swapchain_thp is explicitly enabled on non-Tahiti GPUs).
 static bool alloc_thp_host_ram(size_t minBytes, void*& outPtr, size_t& outBytes, bool& outIsMalloc) {
     constexpr size_t TWO_MB = 2 * 1024 * 1024;
     outIsMalloc = false;
@@ -478,9 +482,10 @@ static VkResult create_peer_slot_resources(CfDevice* dev, CfSwapchain* sc, CfSwa
     const uint32_t bpp = format_bpp(sc->format);
 
     VkResult r;
-    // 1. Try v2.0 Zero-Copy-Out Direct-to-Userptr OPTIMAL Image first!
+    // 1. Optional direct-to-userptr OPTIMAL peer image (disabled on Tahiti 0x6780..0x679f)
     if (!try_create_direct_optimal_peer(dev, sc, slot, swCi)) {
-        // Fallback: v1.0 pure VRAM render target on GPU1 + 2MB THP linear userptr transfer buffer
+        // Default Tahiti-safe path: pure GDDR5 VRAM render target on GPU1 + isolated MADV_DONTFORK
+        // host staging VMA driven by Hardware Async SDMA (`cf_sdma_init_slot`) or pure-Vulkan fallback
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         if (swCi && (swCi->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)) {
             ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
