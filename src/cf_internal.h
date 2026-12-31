@@ -41,7 +41,8 @@ struct CfConfig {
     bool direct_peer_image = false; // MUST default false on Tahiti+Xeon: CB/CMASK over snooped PCIe deadlocks bus!
     bool swapchain_thp = false;     // Disabled by default: prevents khugepaged PTE collapse on GCN 1.0 userptr!
     bool afr_overlap_copy = true;   // Pipelined AFR odd-frame copy: overlaps GPU1 4ms DMA out with GPU0 next-frame render!
-    bool async_submit = true;       // Submit to both RADV queues concurrently, joining before returning.
+    bool async_submit = false;      // MUST default false on Tahiti: concurrent dual-GPU DRM_AMDGPU_CS on shared userptr mm_struct trips MSSD=-2!
+    bool use_userptr_host = true;   // Share HOST_VISIBLE allocations via pooled MADV_DONTFORK userptr (0 forces GTT shadow-sync fallback)
     bool single_gpu_record = true;
     bool hazard_sync = false;
     bool stats = false;

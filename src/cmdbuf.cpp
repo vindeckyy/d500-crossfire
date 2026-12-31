@@ -1454,7 +1454,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImage(
         cb->dev->radv[g].vkCmdCopyImage(cb->real[g], src->real[g], sl, dst->real[g], dl, regionCount, pRegions);
     }
     if (can_mirror_upload(cb) && dst && !dst->isSwapchain &&
-        src && !src->isSwapchain && (!src->isRenderTarget || is_uploaded_image(cb, src))) {
+        src && !src->isSwapchain && !src->isRenderTarget && !dst->isRenderTarget) {
         cb->hasUploadCommands = true;
         record_unique_ptr(cb->uploadedImages, dst);
         int uStart, uEnd;
@@ -1489,7 +1489,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImage2(VkCommandBuffer commandBuffer, con
         cb->dev->radv[g].vkCmdCopyImage2(cb->real[g], u);
     }
     if (can_mirror_upload(cb) && dst && !dst->isSwapchain &&
-        src && !src->isSwapchain && (!src->isRenderTarget || is_uploaded_image(cb, src))) {
+        src && !src->isSwapchain && !src->isRenderTarget && !dst->isRenderTarget) {
         cb->hasUploadCommands = true;
         record_unique_ptr(cb->uploadedImages, dst);
         int uStart, uEnd;
@@ -1531,9 +1531,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBlitImage(
         VkImageLayout dl = (g == 1) ? remap_barrier_layout_gpu1(dst, dstImageLayout) : dstImageLayout;
         cb->dev->radv[g].vkCmdBlitImage(cb->real[g], src->real[g], sl, dst->real[g], dl, regionCount, pRegions, filter);
     }
-    // Mirror streamed-texture mipmap generation chains (src == dst uploaded in this CB, or non-RT textures) onto uploadCb[peer]!
+    // Mirror non-RT texture blit chains (e.g. streamed texture mipmap generation) onto uploadCb[peer]!
+    // Never mirror blits targeting isRenderTarget images whose pre-blit barriers were intentionally skipped.
     if (can_mirror_upload(cb) && dst && !dst->isSwapchain && src && !src->isSwapchain &&
-        ((!src->isRenderTarget && !dst->isRenderTarget) || is_uploaded_image(cb, src))) {
+        !src->isRenderTarget && !dst->isRenderTarget) {
         cb->hasUploadCommands = true;
         record_unique_ptr(cb->uploadedImages, dst);
         int uStart, uEnd;
@@ -1568,7 +1569,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBlitImage2(VkCommandBuffer commandBuffer, con
         cb->dev->radv[g].vkCmdBlitImage2(cb->real[g], u);
     }
     if (can_mirror_upload(cb) && dst && !dst->isSwapchain && src && !src->isSwapchain &&
-        ((!src->isRenderTarget && !dst->isRenderTarget) || is_uploaded_image(cb, src))) {
+        !src->isRenderTarget && !dst->isRenderTarget) {
         cb->hasUploadCommands = true;
         record_unique_ptr(cb->uploadedImages, dst);
         int uStart, uEnd;

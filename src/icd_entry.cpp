@@ -25,6 +25,8 @@ static bool should_bypass_dual_gpu_for_utility_process() {
         "steamwebhelper",
         "gameoverlayui",
         "fossilize_replay",
+        "vulkandriverquery",
+        "gldriverquery",
         "steam-runtime-check-requirements",
         "steam-runtime-launcher-service",
         "pressure-vessel-adverb",
@@ -81,6 +83,8 @@ const CfConfig& cf_get_config() {
             g_config.afr_overlap_copy = (std::atoi(oc) != 0);
         if (const char* as = std::getenv("D500_CF_ASYNC_SUBMIT"))
             g_config.async_submit = (std::atoi(as) != 0);
+        if (const char* uh = std::getenv("D500_CF_USERPTR_HOST"))
+            g_config.use_userptr_host = (std::atoi(uh) != 0);
         if (const char* thp = std::getenv("D500_CF_THP"))
             g_config.swapchain_thp = (std::atoi(thp) != 0);
         if (const char* sr = std::getenv("D500_CF_SINGLE_RECORD"))
@@ -146,11 +150,6 @@ RadvLibrary& cf_get_radv_lib() {
         // Ensure GPUVM page-table map updates complete synchronously on both Tahiti GPUs before
         // cross-GPU userptr / SYNC_FD submissions execute.
         setenv("radv_wait_for_vm_map_updates", "true", 0);
-        // Prevent Mesa 26.x WSI from issuing out-of-order queue semaphore submits across pipelined AFR presents.
-        setenv("vk_wsi_disable_unordered_submits", "true", 0);
-        // Ensure full GFX6 CP/cache flush before query copies and timestamp writes on Tahiti.
-        setenv("radv_flush_before_query_copy", "true", 0);
-        setenv("radv_flush_before_timestamp_write", "true", 0);
 
         const char* paths[] = {
             std::getenv("D500_CF_RADV_PATH"),

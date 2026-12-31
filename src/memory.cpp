@@ -80,12 +80,10 @@ static size_t align_page(VkDeviceSize sz) {
 
 // Tight size classes (16 KB .. 64 MB, 256 KB granularity above 2 MB so 16 MB+4 KB slabs
 // stay 16.25 MB instead of 24 MB!): pools BOTH (hostPtr, hostSize) AND pinned dual-GPU
-// (VkDeviceMemory real[0..1]) up to 224 MB with LRU/FIFO front-eviction of stale size classes!
-// Eliminates BOTH munmap() mmu_notifier storms AND DRM_AMDGPU_GEM_USERPTR / gmc_v6_0 GPUVM
-// page-table unmap/remap churn during match loads and 130k+ asset map unloads!
+// (VkDeviceMemory real[0..1]) up to 384 MB (zero vkFreeMemory/munmap churn during gameplay & 130k map unloads!).
 static constexpr size_t kMinUserptrPoolBucket = 16ull * 1024ull;
 static constexpr size_t kMaxUserptrEntryBytes = 64ull * 1024ull * 1024ull;
-static constexpr size_t kMaxUserptrPoolBytes  = 224ull * 1024ull * 1024ull;
+static constexpr size_t kMaxUserptrPoolBytes  = 384ull * 1024ull * 1024ull;
 
 static size_t round_userptr_pool_size(size_t alignedSz) {
     if (alignedSz <= kMinUserptrPoolBucket) return kMinUserptrPoolBucket;
@@ -159,7 +157,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
     // Fast path for HOST_VISIBLE memory (including VK_KHR_dedicated_allocation buffers & app-imported host ptrs):
     // 100% isolated private mmap() VMA (or app's own host ptr) imported independently onto GPU0 & GPU1
     // via VK_EXT_external_memory_host (zero dma_resv coupling, zero racy 16MB shadow memcpy!).
-    if ((mem->isHostVisible || appImp != nullptr) && dev->hasPeer &&
+    if (((mem->isHostVisible && cf_get_config().use_userptr_host) || appImp != nullptr) && dev->hasPeer &&
         dev->mode != CfMode::SINGLE &&
         !has_non_linear_dedicated_image(pAllocateInfo->pNext) &&
         dev->radv[0].vkGetMemoryHostPointerPropertiesEXT &&
@@ -638,10 +636,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
             }
             // CRITICAL GCN 1.0 TAHITI STABILITY + PERFORMANCE:
             // Cache BOTH (hostAllocPtr, hostAllocSize) AND pinned (mem->real[0..1]) together in userptrPool
-            // up to 160 MiB (evicting oldest unused startup size classes FIFO only when over cap).
+            // up to 384 MiB (evicting oldest unused startup size classes FIFO only when over cap).
             // Eliminates BOTH munmap() mmu_notifier storms AND DRM_AMDGPU_GEM_USERPTR / gmc_v6_0 GPUVM
-            // page-table unmap/remap churn on active 16.25 MiB Unity staging slabs while keeping
-            // RADV's ws->global_bo_list compact!
+            // page-table unmap/remap churn on active 16.25 MiB Unity staging slabs!
             if (mem->isUserptrShared && !mem->appImportedHostPtr &&
                 mem->hostAllocPtr && mem->real[0] && mem->real[1] &&
                 mem->hostAllocSize <= kMaxUserptrEntryBytes &&

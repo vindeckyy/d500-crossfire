@@ -340,13 +340,20 @@ void deferredPresent() {
     x.draw.swapchainImageIndex = 0;
     x.draw.targetSwapchain = &sc;
     auto batch = x.batch(false, nullptr, nullptr);
+    // vkQueueSubmit must NOT flush pendingPresent mid-frame (prevents X11/Xwayland WSI contention);
+    // pendingPresent flushes cleanly at the start of the next vkQueuePresentKHR (or blocking acquire)!
     CHECK(ICD(vkQueueSubmit)(x.queue, 1, &batch, nullptr) == VK_SUCCESS);
+    CHECK(x.q.pendingPresent == &sc && sc.pendingOddQueue == &x.q);
+    VkSwapchainKHR scH = reinterpret_cast<VkSwapchainKHR>(&sc);
+    uint32_t idx = 0;
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &scH;
+    pi.pImageIndices = &idx;
+    CHECK(ICD(vkQueuePresentKHR)(x.queue, &pi) == VK_ERROR_OUT_OF_DATE_KHR);
     CHECK(!x.q.pendingPresent && !sc.pendingOddQueue);
     CHECK(!handoff.ready && !done.ready && fence.ready[0]);
-    CHECK(sc.pendingResult == VK_ERROR_OUT_OF_DATE_KHR);
-    uint32_t index;
-    CHECK(ICD(vkAcquireNextImageKHR)(x.device, reinterpret_cast<VkSwapchainKHR>(&sc),
-                                    0, nullptr, nullptr, &index) == VK_ERROR_OUT_OF_DATE_KHR);
+    CHECK(sc.pendingResult == VK_SUCCESS);
 }
 
 void mixedTransfer(int gpu) {
@@ -557,7 +564,7 @@ void mipgenUploadMirror() {
     CfBuffer staging;
     CfImage streamedMipTex;
     streamedMipTex.dev = &x.dev;
-    streamedMipTex.isRenderTarget = true; // Unity creates blit-mipgen textures with COLOR_ATTACHMENT_BIT!
+    streamedMipTex.isRenderTarget = false; // Non-RT texture mipmap blit chain (all barriers mirrored!)
     streamedMipTex.initGpuMask.store(0x3u);
 
     CfImage pureOffscreenRt;

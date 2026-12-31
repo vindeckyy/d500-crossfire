@@ -583,7 +583,19 @@ static CfQueue* get_or_create_queue(CfDevice* dev, uint32_t familyIndex, uint32_
     for (int g = 0; g < 2; ++g) {
         dev->radv[g].vkGetDeviceQueue(dev->real[g], familyIndex, queueIndex, &q->real[g]);
     }
-    q->parallelSubmit = dev->mode != CfMode::SINGLE && dev->hasPeer && cf_get_config().async_submit;
+    // CRITICAL HARDWARE GUARD (GCN 1.0 Tahiti 0x6780..0x679f + Xeon E5 v2):
+    // Concurrent dual-GPU DRM_IOCTL_AMDGPU_CS on shared current->mm AMDGPU_GEM_USERPTR
+    // pages triggers Apple SMC MSSD=-2 resets in real games. Keep Tahiti sequential unless
+    // explicitly forced for lab testing via D500_CF_FORCE_TAHITI_ASYNC_SUBMIT=1.
+    bool allowParallel = dev->mode != CfMode::SINGLE && dev->hasPeer && cf_get_config().async_submit;
+    if (allowParallel && dev->physDev) {
+        uint32_t devId = dev->physDev->props[0].deviceID;
+        if (dev->physDev->props[0].vendorID == 0x1002 && devId >= 0x6780 && devId <= 0x679f) {
+            const char* forceTahiti = std::getenv("D500_CF_FORCE_TAHITI_ASYNC_SUBMIT");
+            if (!forceTahiti || std::atoi(forceTahiti) == 0) allowParallel = false;
+        }
+    }
+    q->parallelSubmit = allowParallel;
     if (q->parallelSubmit) {
         q->peerWorker.thread = std::thread([q]() {
             auto& pw = q->peerWorker;

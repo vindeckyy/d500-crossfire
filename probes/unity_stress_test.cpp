@@ -266,8 +266,8 @@ int main() {
         imci.imageType = VK_IMAGE_TYPE_2D; imci.format = VK_FORMAT_R8G8B8A8_UNORM;
         imci.extent = {512, 512, 1}; imci.mipLevels = UPLOAD_MIP_LEVELS; imci.arrayLayers = 1;
         imci.samples = VK_SAMPLE_COUNT_1_BIT; imci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        // Include COLOR_ATTACHMENT_BIT + TRANSFER_SRC_BIT just like Unity's blit-mipmapped textures!
-        imci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        // Non-RT mipmapped texture (all pre/post barriers and mipmap blits mirrored to peer uploadCb!)
+        imci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         VK_CHECK(vkCreateImage(dev, &imci, nullptr, &uploadTex));
         VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(dev, uploadTex, &mr);

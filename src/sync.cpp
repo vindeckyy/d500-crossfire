@@ -734,10 +734,7 @@ static VkResult submit_locked(CfQueue* q, const VkSubmitInfo& si, CfFence* fence
     bool broadcastBoth, hasMidFrameUploads, touchesSwap, mixedTransfer;
     int targetGpu;
     decide_batch_routing(dev, si, broadcastBoth, targetGpu, hasMidFrameUploads, touchesSwap, mixedTransfer);
-    if (touchesSwap && targetGpu == 0 && q->pendingPresent) {
-        // Surface status belongs to the next acquire/present, not vkQueueSubmit.
-        if (cf_flush_pending_present(dev, q) == VK_ERROR_DEVICE_LOST) return VK_ERROR_DEVICE_LOST;
-    }
+    (void)touchesSwap;
     if (broadcastBoth) dev->telemetry.broadcastSubmits.fetch_add(1, std::memory_order_relaxed);
 
     if (!broadcastBoth && dev->trackHazards) {
