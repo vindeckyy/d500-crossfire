@@ -457,6 +457,23 @@ cost applies either way, so AFR wins on both throughput and median latency. Use
 `sfr` only to fix an AFR-specific visual problem (temporal flicker, uneven cadence)
 — see [Choosing a mode](#choosing-a-mode-afr-vs-sfr).
 
+**A game refuses to start with "No adapters found" / "requires Vulkan 1.3".**
+DXVK 3.x requires `bufferDeviceAddress`, which this ICD cannot offer coherently
+across two devices: measured, **50% of mirrored buffers get a different device
+address on GPU0 than on GPU1** (`0x101379000` vs `0x101386000`), so a shader on
+one GPU would read the other's memory. Two ways out:
+
+- **Run that title in `single` mode** (`D500_CF_MODE=single`). All work runs on
+  GPU0, so only GPU0's addresses are ever used and BDA becomes coherent — the ICD
+  therefore advertises `bufferDeviceAddress` automatically in `single` mode and
+  DXVK 3.x initialises. You lose the second GPU, but the game runs.
+- **Use a Proton/DXVK build with DXVK 2.x**, which does not require BDA. DXVK
+  2.3.1 was verified to enumerate the fused device correctly.
+
+*Guild Wars 2* is an example of this: it is DX11 via DXVK 3.2.1, and it launches
+and runs with `D500_CF_MODE=single`. There is no dual-GPU benefit for it because
+DXVK 3 cannot use the fused device at all.
+
 **Screen goes black, artefacts, or the machine hard-reboots.** Stop and read the
 next section. Do not set `D500_CF_DIRECT_PEER=1`; that path is disabled on Tahiti
 precisely because it trips the Apple SMC reset.

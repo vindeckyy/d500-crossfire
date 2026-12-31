@@ -101,6 +101,10 @@ const CfConfig& cf_get_config() {
             g_config.stats = (std::atoi(st) != 0);
         if (const char* dbg = std::getenv("D500_CF_DEBUG"))
             g_config.debug = (std::atoi(dbg) != 0);
+        if (const char* be = std::getenv("D500_CF_BDA"))
+            g_config.bda_enable = (std::atoi(be) != 0);
+        if (const char* bp = std::getenv("D500_CF_BDA_PROBE"))
+            g_config.bda_probe = (std::atoi(bp) != 0);
         if (const char* dr = std::getenv("D500_CF_DESC_REUSE_WAIT"))
             g_config.desc_reuse_wait = (std::atoi(dr) != 0);
         if (const char* xd = std::getenv("D500_CF_XFER_DMABUF"))

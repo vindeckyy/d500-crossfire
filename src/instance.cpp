@@ -279,15 +279,27 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetPhysicalDeviceProperties2KHR(
 
 static void sanitize_features_pnext(void* pNext) {
     auto* cur = reinterpret_cast<VkBaseOutStructure*>(pNext);
+    // bufferDeviceAddress is off by default: the two GPUs have independent
+    // address spaces, so a 64-bit address produced on one device need not be
+    // valid on the other. D500_CF_BDA=1 leaves RADV's answer intact instead
+    // (DXVK requires the feature); captureReplay and multiDevice stay off either
+    // way, because this ICD cannot honour either of them.
+    // In SINGLE mode every command runs on GPU0, so GPU0's device addresses are
+    // the only ones a shader can ever see - BDA is coherent by construction and
+    // is advertised automatically. In the dual-GPU modes it stays off (unless
+    // forced) because roughly half of mirrored buffers land on different
+    // addresses per GPU, which would make a GPU1 shader read the wrong memory.
+    const bool allowBda = cf_get_config().bda_enable ||
+                          cf_get_config().mode == CfMode::SINGLE;
     while (cur) {
         if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
             auto* f12 = reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(cur);
-            f12->bufferDeviceAddress = VK_FALSE;
+            if (!allowBda) f12->bufferDeviceAddress = VK_FALSE;
             f12->bufferDeviceAddressCaptureReplay = VK_FALSE;
             f12->bufferDeviceAddressMultiDevice = VK_FALSE;
         } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES) {
             auto* bda = reinterpret_cast<VkPhysicalDeviceBufferDeviceAddressFeatures*>(cur);
-            bda->bufferDeviceAddress = VK_FALSE;
+            if (!allowBda) bda->bufferDeviceAddress = VK_FALSE;
             bda->bufferDeviceAddressCaptureReplay = VK_FALSE;
             bda->bufferDeviceAddressMultiDevice = VK_FALSE;
         } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {

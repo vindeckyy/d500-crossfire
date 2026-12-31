@@ -317,6 +317,35 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetDeviceImageMemoryRequirementsKHR(
     cf_vkGetDeviceImageMemoryRequirements(device, pInfo, pMemoryRequirements);
 }
 
+// DIAGNOSTIC ONLY. Query both devices' addresses for the same logical buffer and
+// report whether they agree. If mirrored allocations consistently land on the
+// same device address on both GPUs, bufferDeviceAddress could be advertised
+// safely; if they differ, BDA support would need address translation.
+static void cf_probe_bda_addresses(CfDevice* dev, CfBuffer* buf) {
+    if (!cf_get_config().bda_probe) return;
+    if (!dev->radv[0].vkGetBufferDeviceAddress || !dev->radv[1].vkGetBufferDeviceAddress) return;
+    if (!dev->hasPeer || dev->mode == CfMode::SINGLE) return;
+    VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    info.buffer = buf->real[0];
+    const VkDeviceAddress a0 = dev->radv[0].vkGetBufferDeviceAddress(dev->real[0], &info);
+    info.buffer = buf->real[1];
+    const VkDeviceAddress a1 = dev->radv[1].vkGetBufferDeviceAddress(dev->real[1], &info);
+    static std::atomic<uint64_t> same{0}, diff{0};
+    if (a0 == a1) ++same; else ++diff;
+    const uint64_t total = same.load() + diff.load();
+    static std::atomic<uint64_t> nextReport{64};
+    if (total <= 6)
+        CF_INFO("BDA probe: buffer %llu -> gpu0=0x%llx gpu1=0x%llx (%s)",
+                (unsigned long long)total, (unsigned long long)a0,
+                (unsigned long long)a1, (a0 == a1) ? "SAME" : "DIFFER");
+    if (total >= nextReport.load()) {
+        nextReport.store(total + 256);
+        CF_INFO("BDA probe: %llu identical, %llu differing (%.1f%% match)",
+                (unsigned long long)same.load(), (unsigned long long)diff.load(),
+                100.0 * same.load() / (double)(same.load() + diff.load()));
+    }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkBindBufferMemory(
     VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
@@ -328,6 +357,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkBindBufferMemory(
         VkResult r = dev->radv[g].vkBindBufferMemory(dev->real[g], buf->real[g], mem->real[g], memoryOffset);
         if (r != VK_SUCCESS) return r;
     }
+    cf_probe_bda_addresses(dev, buf);
     return VK_SUCCESS;
 }
 

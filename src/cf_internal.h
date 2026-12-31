@@ -56,6 +56,16 @@ struct CfConfig {
     // the GPU was still fetching (streaming titles do this constantly on map
     // load). Correctness first, but keep it tunable in case it costs frame time.
     bool desc_reuse_wait = true;
+    // Diagnostic: log whether both GPUs hand out the same device address for a
+    // mirrored buffer. DXVK requires bufferDeviceAddress, which this ICD denies
+    // because the two devices have independent address spaces - this measures
+    // whether that assumption actually holds for our 1:1 mirrored allocations.
+    bool bda_probe = false;
+    // EXPERIMENTAL: advertise bufferDeviceAddress instead of forcing it off.
+    // DXVK requires it. Correctness depends on both GPUs handing out the same
+    // device address for a mirrored buffer, which bda_probe measures.
+    // bufferDeviceAddressMultiDevice stays permanently false.
+    bool bda_enable = false;
     bool afr_pace = true;
     // Target spacing for the AFR pacer, as a fraction of the measured even-frame
     // period. Too small over-holds the pipeline (costs FPS); too large lets the
