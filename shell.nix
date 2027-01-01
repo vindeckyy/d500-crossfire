@@ -16,5 +16,7 @@ pkgs.mkShell {
     vulkan-headers
     vulkan-loader
     xorg.libxcb
+    xorg.libX11
+    wayland
   ];
 }

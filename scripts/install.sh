@@ -462,18 +462,18 @@ distro_build_dep_hint() {
     local p="${PRIV_CMD:+$PRIV_CMD }"
     [ "$PRIV_CMD" = "su" ] && p="su -c "
     case "$FAMILY" in
-        arch)   echo "${p}pacman -S --needed base-devel cmake python pkgconf git curl ca-certificates tar libdrm vulkan-icd-loader vulkan-headers vulkan-radeon shaderc libxcb vulkan-tools" ;;
-        debian) echo "${p}apt-get update && ${p}apt-get install -y build-essential cmake pkg-config python3 git curl ca-certificates tar libdrm-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers glslang-tools libxcb1-dev vulkan-tools" ;;
-        fedora) echo "${p}${DNF_BIN} install -y gcc-c++ make cmake pkgconf-pkg-config python3 git curl ca-certificates tar libdrm-devel vulkan-loader vulkan-loader-devel vulkan-headers mesa-vulkan-drivers glslang libxcb-devel vulkan-tools" ;;
-        suse)   echo "${p}zypper install -y gcc-c++ make cmake pkg-config python3 git curl ca-certificates tar libdrm-devel libvulkan1 vulkan-devel libvulkan_radeon glslang-devel libxcb-devel vulkan-tools" ;;
-        void)   echo "${p}xbps-install -Sy base-devel cmake pkg-config python3 git curl ca-certificates tar libdrm-devel vulkan-loader vulkan-headers mesa-vulkan-radeon glslang libxcb-devel Vulkan-Tools" ;;
-        gentoo) echo "${p}emerge --noreplace dev-build/cmake dev-util/pkgconf dev-lang/python dev-vcs/git x11-libs/libdrm media-libs/vulkan-loader dev-util/vulkan-headers media-libs/mesa dev-util/glslang x11-libs/libxcb dev-util/vulkan-tools" ;;
-        alpine) echo "${p}apk add build-base linux-headers cmake pkgconf python3 git curl ca-certificates tar libdrm-dev vulkan-loader-dev vulkan-headers mesa-vulkan-ati glslang libxcb-dev vulkan-tools" ;;
-        solus)  echo "${p}eopkg install -c system.devel && ${p}eopkg install -y cmake pkg-config python3 git curl libdrm-devel vulkan vulkan-devel vulkan-headers mesalib glslang libxcb-devel vulkan-tools" ;;
+        arch)   echo "${p}pacman -S --needed base-devel cmake python pkgconf git curl ca-certificates tar libdrm vulkan-icd-loader vulkan-headers vulkan-radeon shaderc libxcb libx11 wayland vulkan-tools" ;;
+        debian) echo "${p}apt-get update && ${p}apt-get install -y build-essential cmake pkg-config python3 git curl ca-certificates tar libdrm-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers glslang-tools libxcb1-dev libx11-dev libwayland-dev vulkan-tools" ;;
+        fedora) echo "${p}${DNF_BIN} install -y gcc-c++ make cmake pkgconf-pkg-config python3 git curl ca-certificates tar libdrm-devel vulkan-loader vulkan-loader-devel vulkan-headers mesa-vulkan-drivers glslang libxcb-devel libX11-devel wayland-devel vulkan-tools" ;;
+        suse)   echo "${p}zypper install -y gcc-c++ make cmake pkg-config python3 git curl ca-certificates tar libdrm-devel libvulkan1 vulkan-devel libvulkan_radeon glslang-devel libxcb-devel libX11-devel wayland-devel vulkan-tools" ;;
+        void)   echo "${p}xbps-install -Sy base-devel cmake pkg-config python3 git curl ca-certificates tar libdrm-devel vulkan-loader vulkan-headers mesa-vulkan-radeon glslang libxcb-devel libX11-devel wayland-devel Vulkan-Tools" ;;
+        gentoo) echo "${p}emerge --noreplace dev-build/cmake dev-util/pkgconf dev-lang/python dev-vcs/git x11-libs/libdrm media-libs/vulkan-loader dev-util/vulkan-headers media-libs/mesa dev-util/glslang x11-libs/libxcb x11-libs/libX11 dev-libs/wayland dev-util/vulkan-tools" ;;
+        alpine) echo "${p}apk add build-base linux-headers cmake pkgconf python3 git curl ca-certificates tar libdrm-dev vulkan-loader-dev vulkan-headers mesa-vulkan-ati glslang libxcb-dev libx11-dev wayland-dev vulkan-tools" ;;
+        solus)  echo "${p}eopkg install -c system.devel && ${p}eopkg install -y cmake pkg-config python3 git curl libdrm-devel vulkan vulkan-devel vulkan-headers mesalib glslang libxcb-devel libx11-devel wayland-devel vulkan-tools" ;;
         immutable-ostree|immutable-steamos)
             echo "No build needed with prebuilt mode (./scripts/install.sh). To compile from source, use distrobox: distrobox create -n cf-build --image fedora:latest && distrobox enter cf-build -- ./scripts/install.sh --from-source --check" ;;
-        nixos)  echo "nix-shell -p cmake pkg-config python3 git shaderc vulkan-tools libdrm vulkan-headers vulkan-loader xorg.libxcb --run './scripts/install.sh --from-source'" ;;
-        *)      echo "Install C++20 compiler (g++/clang++), cmake (>=3.16), python3, pkg-config, git, libdrm-dev, Vulkan loader/headers, and Mesa RADV" ;;
+        nixos)  echo "nix-shell -p cmake pkg-config python3 git shaderc vulkan-tools libdrm vulkan-headers vulkan-loader xorg.libxcb xorg.libX11 wayland --run './scripts/install.sh --from-source'" ;;
+        *)      echo "Install C++20 compiler (g++/clang++), cmake (>=3.16), python3, pkg-config, git, libdrm-dev, libx11-dev, libxcb-dev, libwayland-dev, Vulkan loader/headers, and Mesa RADV" ;;
     esac
 }
 
@@ -696,7 +696,7 @@ install_distro_packages() {
                 runtime)
                     run_privileged pacman -S --needed --noconfirm libdrm vulkan-icd-loader vulkan-radeon vulkan-tools ;;
                 build)
-                    run_privileged pacman -S --needed --noconfirm base-devel cmake python pkgconf git curl ca-certificates tar gzip libdrm vulkan-icd-loader vulkan-headers vulkan-radeon shaderc libxcb vulkan-tools ;;
+                    run_privileged pacman -S --needed --noconfirm base-devel cmake python pkgconf git curl ca-certificates tar gzip libdrm vulkan-icd-loader vulkan-headers vulkan-radeon shaderc libxcb libx11 wayland vulkan-tools ;;
             esac
             if grep -Eq '^[[:space:]]*\[multilib\]' /etc/pacman.conf 2>/dev/null; then
                 if [ "$want_32" -eq 1 ] || [ "$FORCE_INSTALL_DEPS" -eq 1 ]; then
@@ -717,8 +717,8 @@ install_distro_packages() {
                 runtime)
                     run_privileged env DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates tar gzip libdrm2 libdrm-amdgpu1 libvulkan1 mesa-vulkan-drivers vulkan-tools ;;
                 build)
-                    run_privileged env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake pkg-config python3 git curl ca-certificates tar gzip libdrm-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers glslang-tools libxcb1-dev vulkan-tools \
-                    || run_privileged env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake pkg-config python3 git curl ca-certificates tar gzip libdrm-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers ;;
+                    run_privileged env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake pkg-config python3 git curl ca-certificates tar gzip libdrm-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers glslang-tools libxcb1-dev libx11-dev libwayland-dev vulkan-tools \
+                    || run_privileged env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake pkg-config python3 git curl ca-certificates tar gzip libdrm-dev libvulkan1 libvulkan-dev libxcb1-dev libx11-dev libwayland-dev mesa-vulkan-drivers ;;
             esac
             if dpkg --print-foreign-architectures 2>/dev/null | grep -qx 'i386'; then
                 if [ "$want_32" -eq 1 ] || [ "$FORCE_INSTALL_DEPS" -eq 1 ]; then
@@ -733,8 +733,8 @@ install_distro_packages() {
                 runtime)
                     run_privileged "$DNF_BIN" install -y curl ca-certificates tar gzip libdrm vulkan-loader mesa-vulkan-drivers vulkan-tools ;;
                 build)
-                    run_privileged "$DNF_BIN" install -y gcc-c++ make cmake pkgconf-pkg-config python3 git curl ca-certificates tar gzip libdrm-devel vulkan-loader vulkan-loader-devel vulkan-headers mesa-vulkan-drivers glslang libxcb-devel vulkan-tools \
-                    || run_privileged "$DNF_BIN" install -y gcc-c++ make cmake pkgconf-pkg-config python3 git curl ca-certificates tar gzip libdrm-devel vulkan-loader vulkan-loader-devel mesa-vulkan-drivers ;;
+                    run_privileged "$DNF_BIN" install -y gcc-c++ make cmake pkgconf-pkg-config python3 git curl ca-certificates tar gzip libdrm-devel vulkan-loader vulkan-loader-devel vulkan-headers mesa-vulkan-drivers glslang libxcb-devel libX11-devel wayland-devel vulkan-tools \
+                    || run_privileged "$DNF_BIN" install -y gcc-c++ make cmake pkgconf-pkg-config python3 git curl ca-certificates tar gzip libdrm-devel vulkan-loader vulkan-loader-devel libxcb-devel libX11-devel wayland-devel mesa-vulkan-drivers ;;
             esac
             if [ "$ARCH" = "x86_64" ] && { [ "$want_32" -eq 1 ] || [ "$FORCE_INSTALL_DEPS" -eq 1 ]; }; then
                 run_privileged "$DNF_BIN" install -y vulkan-loader.i686 mesa-vulkan-drivers.i686 || warn "optional 32-bit RADV package skipped"
@@ -747,8 +747,8 @@ install_distro_packages() {
                 runtime)
                     run_privileged zypper --non-interactive install curl ca-certificates tar gzip libdrm2 libdrm_amdgpu1 libvulkan1 libvulkan_radeon vulkan-tools ;;
                 build)
-                    run_privileged zypper --non-interactive install gcc-c++ make cmake pkg-config python3 git curl ca-certificates tar gzip libdrm-devel libvulkan1 vulkan-devel libvulkan_radeon glslang-devel libxcb-devel vulkan-tools \
-                    || run_privileged zypper --non-interactive install gcc-c++ make cmake pkg-config python3 git curl ca-certificates tar gzip libdrm-devel libvulkan1 vulkan-devel libvulkan_radeon ;;
+                    run_privileged zypper --non-interactive install gcc-c++ make cmake pkg-config python3 git curl ca-certificates tar gzip libdrm-devel libvulkan1 vulkan-devel libvulkan_radeon glslang-devel libxcb-devel libX11-devel wayland-devel vulkan-tools \
+                    || run_privileged zypper --non-interactive install gcc-c++ make cmake pkg-config python3 git curl ca-certificates tar gzip libdrm-devel libvulkan1 vulkan-devel libxcb-devel libX11-devel wayland-devel libvulkan_radeon ;;
             esac
             if [ "$ARCH" = "x86_64" ] && { [ "$want_32" -eq 1 ] || [ "$FORCE_INSTALL_DEPS" -eq 1 ]; }; then
                 run_privileged zypper --non-interactive install libvulkan1-32bit libvulkan_radeon-32bit || warn "optional 32-bit RADV package skipped"
@@ -761,7 +761,7 @@ install_distro_packages() {
                 runtime)
                     run_privileged xbps-install -Sy curl ca-certificates tar gzip libdrm vulkan-loader mesa-vulkan-radeon Vulkan-Tools ;;
                 build)
-                    run_privileged xbps-install -Sy base-devel cmake pkg-config python3 git curl ca-certificates tar gzip libdrm-devel vulkan-loader vulkan-headers mesa-vulkan-radeon glslang libxcb-devel Vulkan-Tools ;;
+                    run_privileged xbps-install -Sy base-devel cmake pkg-config python3 git curl ca-certificates tar gzip libdrm-devel vulkan-loader vulkan-headers mesa-vulkan-radeon glslang libxcb-devel libX11-devel wayland-devel Vulkan-Tools ;;
             esac
             if [ "$ARCH" = "x86_64" ] && { [ "$want_32" -eq 1 ] || [ "$FORCE_INSTALL_DEPS" -eq 1 ]; }; then
                 run_privileged xbps-install -Sy void-repo-multilib && run_privileged xbps-install -Sy vulkan-loader-32bit mesa-vulkan-radeon-32bit || warn "optional 32-bit RADV package skipped"
@@ -774,7 +774,7 @@ install_distro_packages() {
                 runtime)
                     run_privileged emerge --noreplace x11-libs/libdrm media-libs/vulkan-loader media-libs/mesa dev-util/vulkan-tools ;;
                 build)
-                    run_privileged emerge --noreplace dev-build/cmake dev-util/pkgconf dev-lang/python dev-vcs/git x11-libs/libdrm media-libs/vulkan-loader dev-util/vulkan-headers media-libs/mesa dev-util/glslang x11-libs/libxcb dev-util/vulkan-tools ;;
+                    run_privileged emerge --noreplace dev-build/cmake dev-util/pkgconf dev-lang/python dev-vcs/git x11-libs/libdrm media-libs/vulkan-loader dev-util/vulkan-headers media-libs/mesa dev-util/glslang x11-libs/libxcb x11-libs/libX11 dev-libs/wayland dev-util/vulkan-tools ;;
             esac
             ;;
         alpine)
@@ -784,7 +784,7 @@ install_distro_packages() {
                 runtime)
                     run_privileged apk add curl ca-certificates tar gzip libdrm vulkan-loader mesa-vulkan-ati vulkan-tools ;;
                 build)
-                    run_privileged apk add build-base linux-headers cmake pkgconf python3 git curl ca-certificates tar gzip libdrm-dev vulkan-loader-dev vulkan-headers mesa-vulkan-ati glslang libxcb-dev vulkan-tools ;;
+                    run_privileged apk add build-base linux-headers cmake pkgconf python3 git curl ca-certificates tar gzip libdrm-dev vulkan-loader-dev vulkan-headers mesa-vulkan-ati glslang libxcb-dev libx11-dev wayland-dev vulkan-tools ;;
             esac
             ;;
         solus)
@@ -795,7 +795,7 @@ install_distro_packages() {
                     run_privileged eopkg install -y curl tar gzip libdrm vulkan mesalib vulkan-tools ;;
                 build)
                     run_privileged eopkg install -y -c system.devel
-                    run_privileged eopkg install -y cmake pkg-config python3 git curl tar gzip libdrm-devel vulkan vulkan-devel vulkan-headers mesalib glslang libxcb-devel vulkan-tools ;;
+                    run_privileged eopkg install -y cmake pkg-config python3 git curl tar gzip libdrm-devel vulkan vulkan-devel vulkan-headers mesalib glslang libxcb-devel libx11-devel wayland-devel vulkan-tools ;;
             esac
             ;;
     esac
@@ -871,6 +871,13 @@ has_drm_headers() {
     [ -f /usr/include/libdrm/amdgpu.h ] || [ -f /usr/include/drm/amdgpu.h ] || [ -f /usr/local/include/libdrm/amdgpu.h ]
 }
 
+has_wsi_headers() {
+    if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists x11 xcb wayland-client 2>/dev/null; then
+        return 0
+    fi
+    [ -f /usr/include/X11/Xlib.h ] && [ -f /usr/include/xcb/xcb.h ] && [ -f /usr/include/wayland-client.h ]
+}
+
 find_cxx_compiler() {
     local cxx
     for cxx in "${CXX:-}" g++ clang++ c++; do
@@ -891,6 +898,7 @@ ensure_build_deps() {
         missing_bld+=("make/ninja")
     fi
     has_drm_headers || missing_bld+=("libdrm-dev(amdgpu.h)")
+    has_wsi_headers || missing_bld+=("wsi-headers(Xlib.h/xcb.h/wayland-client.h)")
     if [ ! -f /usr/include/vulkan/vk_icd.h ] && [ ! -f /usr/local/include/vulkan/vk_icd.h ] && ! command -v git >/dev/null 2>&1; then
         missing_bld+=("vulkan-headers or git")
     fi
@@ -1552,14 +1560,14 @@ if [ -z "$CHOSEN_METHOD" ]; then
             run_as_target_user nix-shell "$SRC_ROOT/shell.nix" --run \
                 "cmake -S '$SRC_ROOT' -B '$BUILD_OUT' -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON && cmake --build '$BUILD_OUT' -j'$JOBS'"
         else
-            run_as_target_user nix-shell -p cmake pkg-config python3 git shaderc vulkan-tools libdrm vulkan-headers vulkan-loader xorg.libxcb --run \
+            run_as_target_user nix-shell -p cmake pkg-config python3 git shaderc vulkan-tools libdrm vulkan-headers vulkan-loader xorg.libxcb xorg.libX11 wayland --run \
                 "cmake -S '$SRC_ROOT' -B '$BUILD_OUT' -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON && cmake --build '$BUILD_OUT' -j'$JOBS'"
         fi
     elif { [ "$FAMILY" = "immutable-ostree" ] || [ "$FAMILY" = "immutable-steamos" ]; } && ! find_cxx_compiler >/dev/null 2>&1; then
         if command -v podman >/dev/null 2>&1; then
             info "Immutable OS detected ($DISTRO_NAME) — compiling portable binary inside ephemeral Fedora container..."
             run_as_target_user podman run --rm -v "$SRC_ROOT:/src:ro,Z" -v "$BUILD_OUT:/build:Z" fedora:latest \
-                bash -c "dnf install -y gcc-c++ make cmake pkgconf-pkg-config python3 git libdrm-devel vulkan-loader-devel vulkan-headers mesa-vulkan-drivers glslang libxcb-devel && cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release -DCF_PORTABLE_BINARY=ON -DBUILD_TESTING=ON && cmake --build /build -j$JOBS"
+                bash -c "dnf install -y gcc-c++ make cmake pkgconf-pkg-config python3 git libdrm-devel vulkan-loader-devel vulkan-headers mesa-vulkan-drivers glslang libxcb-devel libX11-devel wayland-devel && cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release -DCF_PORTABLE_BINARY=ON -DBUILD_TESTING=ON && cmake --build /build -j$JOBS"
         else
             die "Immutable OS ($DISTRO_NAME) lacks host compilers and podman was not found; install a prebuilt release instead"
         fi

@@ -19,7 +19,8 @@ jobs:
           sudo apt-get install -y \
             build-essential cmake pkg-config python3 \
             libdrm-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers \
-            glslang-tools libxcb1-dev vulkan-tools shellcheck
+            glslang-tools libxcb1-dev libx11-dev libwayland-dev \
+            vulkan-tools shellcheck
 
       - name: Validate shell scripts syntax
         run: |
