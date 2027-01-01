@@ -752,7 +752,7 @@ static CfQueue* get_or_create_queue(CfDevice* dev, uint32_t familyIndex, uint32_
         uint32_t devId = dev->physDev->props[0].deviceID;
         if (dev->physDev->props[0].vendorID == 0x1002 && devId >= 0x6780 && devId <= 0x679f) {
             const char* forceTahiti = std::getenv("D500_CF_FORCE_TAHITI_ASYNC_SUBMIT");
-            if (!forceTahiti || std::atoi(forceTahiti) == 0) allowParallel = false;
+            if (!forceTahiti || cf_parse_int(forceTahiti) == 0) allowParallel = false;
         }
     }
     q->parallelSubmit = allowParallel;

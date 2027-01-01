@@ -1,5 +1,7 @@
 # Build & generated artifacts
 build/
+build-*/
+dist/
 gen/
 d500_crossfire_icd.json
 

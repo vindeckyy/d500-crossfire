@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# d500-cf - Unified management & launch CLI for the D500-CrossFire Dual-GPU Vulkan Driver.
+#
+#   d500-cf [status]                 Show GPU topology, active mode, and session status
+#   d500-cf mode [afr|sfr|single]    Show or switch global dual-GPU rendering mode
+#   d500-cf doctor [--quiet]         Run full diagnostics
+#   d500-cf run [opts] <cmd...>      Launch a Vulkan / Proton / Steam app on the fused GPU
+#   d500-cf gl [opts] <cmd...>       Launch an OpenGL app via Mesa Zink on the fused GPU
+#   d500-cf bench [--compare|args]   Run the built-in 3D raymarcher scaling benchmark
+#   d500-cf enable [--mode MODE]     Enable driver globally for this user session
+#   d500-cf disable                  Disable global session hooks (keep driver & d500-cf run)
+#   d500-cf update                   Update to the latest release or rebuild
+#   d500-cf uninstall                Remove session hooks and uninstall user files
+set -euo pipefail
+
+resolve_self_dir() {
+    local src="${BASH_SOURCE[0]:-$0}"
+    if command -v readlink >/dev/null 2>&1; then
+        local resolved
+        resolved="$(readlink -f "$src" 2>/dev/null || true)"
+        [ -n "$resolved" ] && src="$resolved"
+    fi
+    cd "$(dirname "$src")" && pwd
+}
+
+SCRIPT_DIR="$(resolve_self_dir)"
+PARENT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+case "${XDG_DATA_HOME:-}" in
+    "$HOME"/*) XDG_PREFIX="$XDG_DATA_HOME/d500-crossfire" ;;
+    *)         XDG_PREFIX="$HOME/.local/share/d500-crossfire" ;;
+esac
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+    C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+    C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_RED=$'\033[31m'; C_CYAN=$'\033[36m'
+else
+    C_RESET=""; C_BOLD=""; C_DIM=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_CYAN=""
+fi
+
+find_prefix() {
+    if [ -n "${D500_CF_PREFIX:-}" ] && [ -f "$D500_CF_PREFIX/d500_crossfire_icd.json" ]; then
+        printf '%s\n' "$D500_CF_PREFIX"; return 0
+    fi
+    if [ -f "$PARENT_ROOT/CMakeLists.txt" ] && [ -f "$PARENT_ROOT/build/d500_crossfire_icd.json" ]; then
+        printf '%s\n' "$PARENT_ROOT"; return 0
+    fi
+    if [ -f "$PARENT_ROOT/d500_crossfire_icd.json" ]; then
+        printf '%s\n' "$PARENT_ROOT"; return 0
+    fi
+    if [ -f "$XDG_PREFIX/d500_crossfire_icd.json" ]; then
+        printf '%s\n' "$XDG_PREFIX"; return 0
+    fi
+    printf '%s\n' "$XDG_PREFIX"
+}
+
+envfile_value() {
+    local target="$1" key="$2"
+    if [ -d "$target" ]; then
+        cat "$target"/* 2>/dev/null
+    elif [ -f "$target" ]; then
+        cat "$target" 2>/dev/null
+    else
+        return 0
+    fi | awk -v k="$key" '
+        { gsub(/\r/, ""); l = $0
+          sub(/^[ \t]+/, "", l); sub(/^export[ \t]+/, "", l)
+          if (index(l, k "=") == 1) {
+              v = substr(l, length(k) + 2)
+              gsub(/["\047]/, "", v)
+              last = v
+          } }
+        END { if (last != "") print last }'
+}
+
+current_configured_mode() {
+    local m=""
+    for src in "$HOME/.config/uwsm/env.d" "$HOME/.config/environment.d" "$HOME/.config/d500-crossfire/env.sh"; do
+        m="$(envfile_value "$src" D500_CF_MODE)"
+        [ -n "$m" ] && { printf '%s\n' "$m"; return 0; }
+    done
+    printf '%s\n' "${D500_CF_MODE:-afr}"
+}
+
+replace_mode_in_file() {
+    local file="$1" new_mode="$2"
+    [ -f "$file" ] || return 0
+    if grep -qE '^(export[[:space:]]+)?D500_CF_MODE=' "$file" 2>/dev/null; then
+        awk -v nm="$new_mode" '
+            /^export[[:space:]]+D500_CF_MODE=/ { print "export D500_CF_MODE=" nm; next }
+            /^D500_CF_MODE=/ { print "D500_CF_MODE=" nm; next }
+            { print }
+        ' "$file" > "${file}.tmp.$$" && mv -f "${file}.tmp.$$" "$file"
+        return 0
+    fi
+    return 1
+}
+
+cmd_status() {
+    local pfx ver_info="v2.3.1" install_kind="source"
+    pfx="$(find_prefix)"
+    if [ -f "$pfx/install-receipt.env" ]; then
+        # shellcheck disable=SC1090
+        . "$pfx/install-receipt.env"
+        ver_info="${INSTALLED_VERSION:-$ver_info}"
+        install_kind="${INSTALL_METHOD:-$install_kind}"
+    elif [ -f "$pfx/VERSION" ]; then
+        # shellcheck disable=SC1090
+        . "$pfx/VERSION"
+        ver_info="${VERSION:-$ver_info}"
+        install_kind="prebuilt"
+    fi
+
+    local cfg_mode global_state="disabled (per-app wrapper mode)"
+    cfg_mode="$(current_configured_mode)"
+    for src in "$HOME/.config/uwsm/env.d/50-d500-crossfire" \
+               "$HOME/.config/environment.d/50-d500-crossfire.conf" \
+               "$HOME/.config/d500-crossfire/env.sh"; do
+        if [ -f "$src" ]; then
+            global_state="enabled globally ($src)"
+            break
+        fi
+    done
+
+    local amd_count=0 tahiti_sdma="auto-fallback"
+    for vfile in /sys/class/drm/card[0-9]*/device/vendor; do
+        [ -r "$vfile" ] || continue
+        ven="$(tr -d '[:space:]' < "$vfile" 2>/dev/null || true)"
+        if [ "$ven" = "0x1002" ]; then
+            amd_count=$((amd_count + 1))
+            dfile="$(dirname "$vfile")/device"
+            did="$(tr -d '[:space:]' < "$dfile" 2>/dev/null || true)"
+            case "${did,,}" in
+                0x678*|0x679*|0x680*|0x681*|0x682*|0x683*|0x660*|0x661*)
+                    tahiti_sdma="GFX6 si_dma hardware async DMA (~9.9 GB/s)" ;;
+            esac
+        fi
+    done
+
+    printf '%sD500-CrossFire Dual-GPU Vulkan Driver%s (%s, %s)\n' "$C_BOLD$C_CYAN" "$C_RESET" "$ver_info" "$install_kind"
+    printf '  %sLocation:%s   %s\n' "$C_BOLD" "$C_RESET" "$pfx"
+    printf '  %sSession:%s    %s\n' "$C_BOLD" "$C_RESET" "$global_state"
+    printf '  %sMode:%s       %s%s%s\n' "$C_BOLD" "$C_RESET" "$C_GREEN$C_BOLD" "$cfg_mode" "$C_RESET"
+    printf '  %sAMD GPUs:%s   %d detected (%s)\n' "$C_BOLD" "$C_RESET" "$amd_count" "$tahiti_sdma"
+    printf '\n%sQuick commands:%s\n' "$C_BOLD" "$C_RESET"
+    printf '  d500-cf mode <afr|sfr|single>   Switch dual-GPU rendering mode\n'
+    printf '  d500-cf doctor                  Verify full system & Vulkan health\n'
+    printf '  d500-cf run <command...>        Run a single game/app on the fused GPU\n'
+    printf '  d500-cf gl <command...>         Run an OpenGL app via Mesa Zink\n'
+    printf '  d500-cf bench --compare         Measure 1-GPU vs 2-GPU FPS scaling\n'
+}
+
+cmd_mode() {
+    if [ $# -eq 0 ]; then
+        printf '%s\n' "$(current_configured_mode)"
+        return 0
+    fi
+    local target="${1,,}"
+    case "$target" in
+        afr|sfr|single) ;;
+        *)
+            echo "Usage: d500-cf mode [afr|sfr|single]" >&2
+            echo "  afr     Alternate Frame Rendering (default, highest 3D FPS)" >&2
+            echo "  sfr     Split Frame Rendering (lowest latency, fewer temporal artefacts)" >&2
+            echo "  single  Single-GPU baseline on GPU0 (enables bufferDeviceAddress for DXVK 3/DX12)" >&2
+            exit 2
+            ;;
+    esac
+
+    local updated=0
+    for f in \
+        "$HOME/.config/uwsm/env.d/50-d500-crossfire" \
+        "$HOME/.config/environment.d/50-d500-crossfire.conf" \
+        "$HOME/.config/d500-crossfire/env.sh"; do
+        if [ -f "$f" ] && replace_mode_in_file "$f" "$target"; then
+            printf '  %sok%s   updated %s -> D500_CF_MODE=%s\n' "$C_GREEN" "$C_RESET" "$f" "$target"
+            updated=1
+        fi
+    done
+
+    if [ "$updated" -eq 0 ]; then
+        printf '  %snote%s global session config is not active; enabling with mode=%s...\n' "$C_YELLOW" "$C_RESET" "$target"
+        "$SCRIPT_DIR/install.sh" --enable-only --mode "$target"
+        return 0
+    fi
+
+    local pw_home=""
+    command -v getent >/dev/null 2>&1 && pw_home="$(getent passwd "${USER:-$(id -un)}" 2>/dev/null | cut -d: -f6 || true)"
+    if [ -z "$pw_home" ] || [ "$HOME" = "$pw_home" ]; then
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl --user set-environment D500_CF_MODE="$target" 2>/dev/null || true
+        fi
+        if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+            D500_CF_MODE="$target" dbus-update-activation-environment --systemd D500_CF_MODE 2>/dev/null || true
+        fi
+        if command -v flatpak >/dev/null 2>&1 && flatpak info com.valvesoftware.Steam >/dev/null 2>&1; then
+            fp_ov="$(flatpak override --user --show com.valvesoftware.Steam 2>/dev/null || true)"
+            case "$fp_ov" in
+                *VK_DRIVER_FILES*)
+                    flatpak override --user --env=D500_CF_MODE="$target" com.valvesoftware.Steam 2>/dev/null && \
+                        printf '  %sok%s   updated Flatpak Steam -> D500_CF_MODE=%s\n' "$C_GREEN" "$C_RESET" "$target" || true
+                    ;;
+            esac
+        fi
+    fi
+
+    printf '\nSwitched default mode to %s%s%s. Restart running launchers/compositor (or log out/in) for existing apps to pick it up.\n' \
+        "$C_BOLD$C_GREEN" "$target" "$C_RESET"
+}
+
+cmd_bench() {
+    local pfx bench_bin=""
+    pfx="$(find_prefix)"
+    for cand in \
+        "$PARENT_ROOT/build/cf-bench" \
+        "$pfx/bin/cf-bench" \
+        "$XDG_PREFIX/bin/cf-bench"; do
+        if [ -x "$cand" ]; then
+            bench_bin="$cand"
+            break
+        fi
+    done
+    if [ -z "$bench_bin" ]; then
+        echo "cf-bench is not installed in $pfx. Rebuild with benchmark support: install.sh --from-source" >&2
+        exit 1
+    fi
+
+    if [ "${1:-}" = "--compare" ]; then
+        shift
+        printf '%sRunning 1-GPU (SINGLE) vs 2-GPU (AFR) 1080p scaling comparison...%s\n\n' "$C_BOLD" "$C_RESET"
+        printf '%s[1/2] Single GPU baseline (D500_CF_MODE=single)%s\n' "$C_CYAN" "$C_RESET"
+        "$SCRIPT_DIR/d500-cf-run" --single --no-stats --unlock-fps "$bench_bin" --iters 96 --frames 160 "$@"
+        printf '\n%s[2/2] Fused Dual-GPU AFR (D500_CF_MODE=afr)%s\n' "$C_CYAN" "$C_RESET"
+        "$SCRIPT_DIR/d500-cf-run" --afr --no-stats --unlock-fps "$bench_bin" --iters 96 --frames 160 "$@"
+        return 0
+    fi
+
+    exec "$SCRIPT_DIR/d500-cf-run" "$bench_bin" "$@"
+}
+
+show_help() {
+    cat <<'EOF'
+Usage: d500-cf <command> [args...]
+
+Manage and run the D500-CrossFire Virtual Multi-GPU Vulkan Driver.
+
+Commands:
+  status                    Show driver version, detected GPUs, and active configuration
+  mode [afr|sfr|single]     View or switch the active dual-GPU rendering mode
+  doctor [--quiet]          Diagnose installation, session environment, and Vulkan loader
+  run [options] <cmd...>    Launch a Vulkan / Steam / Proton application on the fused GPU
+  gl [options] <cmd...>     Launch an OpenGL 4.6 application via Mesa Zink on the fused GPU
+  bench [--compare | args]  Run the built-in 3D multi-GPU scaling benchmark
+  enable [--mode MODE]      Enable the fused driver globally for your desktop session
+  disable                   Disable global desktop hooks (keep driver for per-game 'd500-cf run')
+  update                    Download latest release or rebuild from latest source
+  uninstall                 Cleanly remove all session hooks and installed driver files
+EOF
+}
+
+SUB="${1:-status}"
+[ $# -gt 0 ] && shift || true
+
+case "$SUB" in
+    status)             cmd_status "$@" ;;
+    mode)               cmd_mode "$@" ;;
+    doctor)             exec "$SCRIPT_DIR/d500-cf-doctor" "$@" ;;
+    run)                exec "$SCRIPT_DIR/d500-cf-run" "$@" ;;
+    gl)                 exec "$SCRIPT_DIR/d500-cf-gl" "$@" ;;
+    bench)              cmd_bench "$@" ;;
+    enable)             exec "$SCRIPT_DIR/install.sh" --enable-only "$@" ;;
+    disable)            exec "$SCRIPT_DIR/install.sh" --disable-session "$@" ;;
+    update|upgrade)     exec "$SCRIPT_DIR/install.sh" --update "$@" ;;
+    uninstall|remove)   exec "$SCRIPT_DIR/install.sh" --uninstall "$@" ;;
+    -h|--help|help)     show_help ;;
+    *)
+        echo "d500-cf: unknown command '$SUB' (try 'd500-cf --help')" >&2
+        exit 2
+        ;;
+esac

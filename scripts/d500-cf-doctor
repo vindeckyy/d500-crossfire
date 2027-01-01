@@ -1,24 +1,69 @@
 #!/usr/bin/env bash
 # d500-cf-doctor - answer "is the dual-GPU driver actually working, and why not?"
 #
-#   ./scripts/d500-cf-doctor          human-readable report
-#   ./scripts/d500-cf-doctor --quiet  exit code only (0 healthy, 1 problems)
+#   d500-cf-doctor          human-readable health report
+#   d500-cf-doctor --quiet  exit code only (0 healthy, 1 problems)
 #
-# Read-only: never changes configuration. Works across all Linux distros & desktops.
+# Read-only: never modifies system or user configuration.
+# Zero Python dependency required (pure POSIX/Bash + coreutils).
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
+resolve_self_dir() {
+    local src="${BASH_SOURCE[0]:-$0}"
+    if command -v readlink >/dev/null 2>&1; then
+        local resolved
+        resolved="$(readlink -f "$src" 2>/dev/null || true)"
+        [ -n "$resolved" ] && src="$resolved"
+    fi
+    cd "$(dirname "$src")" && pwd
+}
+
+SCRIPT_DIR="$(resolve_self_dir)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+case "${XDG_DATA_HOME:-}" in
+    "$HOME"/*) XDG_PREFIX="$XDG_DATA_HOME/d500-crossfire" ;;
+    *)         XDG_PREFIX="$HOME/.local/share/d500-crossfire" ;;
+esac
+
 QUIET=0
-[ "${1:-}" = "--quiet" ] && QUIET=1
+for arg in "$@"; do
+    case "$arg" in
+        --quiet|-q) QUIET=1 ;;
+        -h|--help)
+            echo "Usage: d500-cf-doctor [--quiet]"
+            echo "Diagnose D500-CrossFire installation, session environment, GPU topology, and Vulkan loader."
+            exit 0
+            ;;
+    esac
+done
+
+# TTY-aware styling
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+    C_RESET=$'\033[0m'
+    C_BOLD=$'\033[1m'
+    C_DIM=$'\033[2m'
+    C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[33m'
+    C_RED=$'\033[31m'
+    C_CYAN=$'\033[36m'
+else
+    C_RESET=""; C_BOLD=""; C_DIM=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_CYAN=""
+fi
 
 PROBLEMS=0
 WARNINGS=0
 
 say()   { [ "$QUIET" = 1 ] || printf '  %s\n' "$*"; }
-ok()    { [ "$QUIET" = 1 ] || printf '  \033[32mok\033[0m   %s\n' "$*"; }
-warn()  { WARNINGS=$((WARNINGS+1)); [ "$QUIET" = 1 ] || printf '  \033[33mwarn\033[0m %s\n' "$*"; }
-bad()   { PROBLEMS=$((PROBLEMS+1)); [ "$QUIET" = 1 ] || printf '  \033[31mfail\033[0m %s\n' "$*"; }
-head_() { [ "$QUIET" = 1 ] || printf '\n\033[1m%s\033[0m\n' "$*"; }
+ok()    { [ "$QUIET" = 1 ] || printf '  %sok%s   %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn()  { WARNINGS=$((WARNINGS+1)); [ "$QUIET" = 1 ] || printf '  %swarn%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
+bad()   { PROBLEMS=$((PROBLEMS+1)); [ "$QUIET" = 1 ] || printf '  %sfail%s %s\n' "$C_RED" "$C_RESET" "$*"; }
+head_() { [ "$QUIET" = 1 ] || printf '\n%s%s%s\n' "$C_BOLD" "$*" "$C_RESET"; }
+
+json_library_path() {
+    local mf="$1"
+    [ -f "$mf" ] || return 1
+    sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$mf" | head -1
+}
 
 envfile_value() {
     local target="$1" key="$2"
@@ -39,46 +84,33 @@ envfile_value() {
         END { if (last != "") print last }'
 }
 
-head_ "Install"
-MANIFEST="$ROOT/d500_crossfire_icd.json"
-MANIFEST_32="$ROOT/build/radeon_icd_i386.json"
-[ -f "$MANIFEST_32" ] || MANIFEST_32="$ROOT/radeon_icd_i386.json"
+amd_gpu_label() {
+    local did="$1"
+    case "${did,,}" in
+        0x6798) echo "AMD Radeon HD 7970 / R9 280X / FirePro D700 (Tahiti XT)" ;;
+        0x679a) echo "AMD Radeon HD 7950 / FirePro D500 (Tahiti PRO)" ;;
+        0x679e) echo "AMD FirePro D500 / Radeon HD 7870 XT (Tahiti LE)" ;;
+        0x6810) echo "AMD FirePro D300 / Radeon R9 270X (Pitcairn XT)" ;;
+        0x67b0|0x67b1) echo "AMD Radeon R9 290/290X / 390 (Hawaii)" ;;
+        0x67df) echo "AMD Radeon RX 470/480/570/580 (Polaris 10)" ;;
+        *)      echo "AMD Radeon GPU ($did)" ;;
+    esac
+}
 
-if [ ! -f "$MANIFEST" ]; then
-    bad "no ICD manifest at $MANIFEST (run ./scripts/install.sh)"
-else
-    ok "manifest: $MANIFEST"
-    lib="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["ICD"]["library_path"])' "$MANIFEST" 2>/dev/null)"
-    if [ -f "$lib" ]; then
-        lib_bytes="$(wc -c < "$lib" | tr -d '[:space:]')"
-        ok "library: $lib (${lib_bytes} bytes)"
-        newest_src="$(find "$ROOT/src" "$ROOT/gen" -newer "$lib" -type f 2>/dev/null | head -1)"
-        [ -n "$newest_src" ] && warn "source is newer than the binary; rebuild (cmake --build build)"
-    else
-        bad "manifest points at a missing library: ${lib:-<unparsable>}"
-    fi
-fi
-
-if [ -f "$MANIFEST_32" ]; then
-    lib32="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["ICD"]["library_path"])' "$MANIFEST_32" 2>/dev/null)"
-    if [ -n "$lib32" ] && [ -f "$lib32" ]; then
-        ok "32-bit fallback RADV: $lib32"
-    else
-        say "32-bit fallback RADV: not installed (optional; ./scripts/install.sh --print-deps for package name)"
-    fi
-fi
-
-head_ "Environment"
+# Discover configured session environment first so we inspect the exact active manifest
 ENVDIR_UWSM="$HOME/.config/uwsm/env.d"
 ENVDIR_SD="$HOME/.config/environment.d"
 ENVFILE_SNIP="$HOME/.config/d500-crossfire/env.sh"
 
 FILE_PACE=""
 FILE_MODE=""
+FILE_DRIVERS=""
 ENV_SOURCE=""
 for src in "$ENVDIR_UWSM" "$ENVDIR_SD" "$ENVFILE_SNIP"; do
+    drv="$(envfile_value "$src" VK_DRIVER_FILES)"
     p="$(envfile_value "$src" D500_CF_PACE)"
-    if [ -n "$p" ]; then
+    if [ -n "$drv" ] || [ -n "$p" ]; then
+        FILE_DRIVERS="$drv"
         FILE_PACE="$p"
         FILE_MODE="$(envfile_value "$src" D500_CF_MODE)"
         ENV_SOURCE="$src"
@@ -86,10 +118,94 @@ for src in "$ENVDIR_UWSM" "$ENVDIR_SD" "$ENVFILE_SNIP"; do
     fi
 done
 
-if [ -n "$FILE_PACE" ]; then
-    ok "config ($ENV_SOURCE): MODE=${FILE_MODE:-<unset>} PACE=$FILE_PACE"
+# Locate 64-bit & 32-bit manifests (session config -> XDG install -> local repo)
+MANIFEST=""
+MANIFEST_32=""
+if [ -n "$FILE_DRIVERS" ]; then
+    CFG_64="${FILE_DRIVERS%%:*}"
+    CFG_REST="${FILE_DRIVERS#*:}"
+    [ -f "$CFG_64" ] && MANIFEST="$CFG_64"
+    [ "$CFG_REST" != "$FILE_DRIVERS" ] && [ -f "${CFG_REST%%:*}" ] && MANIFEST_32="${CFG_REST%%:*}"
+fi
+
+if [ -z "$MANIFEST" ]; then
+    for cand in \
+        "$XDG_PREFIX/d500_crossfire_icd.json" \
+        "$ROOT/d500_crossfire_icd.json" \
+        "$ROOT/build/d500_crossfire_icd.json"; do
+        if [ -f "$cand" ]; then
+            MANIFEST="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$MANIFEST_32" ]; then
+    for cand32 in \
+        "$( [ -n "$MANIFEST" ] && printf '%s/radeon_icd_i386.json' "$(dirname "$MANIFEST")" )" \
+        "$XDG_PREFIX/radeon_icd_i386.json" \
+        "$ROOT/build/radeon_icd_i386.json" \
+        "$ROOT/radeon_icd_i386.json"; do
+        if [ -n "$cand32" ] && [ -f "$cand32" ]; then
+            MANIFEST_32="$cand32"
+            break
+        fi
+    done
+fi
+
+[ "$QUIET" = 1 ] || printf '%sD500-CrossFire Diagnostics%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+
+head_ "Install"
+if [ -z "$MANIFEST" ] || [ ! -f "$MANIFEST" ]; then
+    bad "no ICD manifest found in ~/.local/share/d500-crossfire or $ROOT (run ./scripts/install.sh)"
 else
-    warn "no session config found in uwsm/environment.d/d500-crossfire (run ./scripts/install.sh or use ./scripts/d500-cf-run)"
+    ok "manifest: $MANIFEST"
+    lib="$(json_library_path "$MANIFEST")"
+    if [ -n "$lib" ] && [ -f "$lib" ]; then
+        lib_bytes="$(wc -c < "$lib" | tr -d '[:space:]')"
+        ok "library:  $lib (${lib_bytes} bytes)"
+        if command -v ldd >/dev/null 2>&1; then
+            missing_deps="$(ldd "$lib" 2>/dev/null | grep 'not found' || true)"
+            if [ -n "$missing_deps" ]; then
+                bad "missing shared libraries for $lib:"
+                while IFS= read -r ln; do say "       $ln"; done <<< "$missing_deps"
+            else
+                ok "linkage:  all shared library dependencies resolved"
+            fi
+        fi
+        # Only warn about newer repo sources when inspecting a build inside a source tree
+        case "$lib" in
+            "$ROOT"/*)
+                if [ -d "$ROOT/src" ]; then
+                    newest_src="$(find "$ROOT/src" -newer "$lib" -type f 2>/dev/null | head -1)"
+                    [ -n "$newest_src" ] && warn "source in $ROOT/src is newer than $lib; rebuild or re-run install.sh"
+                fi
+                ;;
+        esac
+    else
+        bad "manifest points at a missing library: ${lib:-<unparsable>}"
+    fi
+fi
+
+if [ -n "$MANIFEST_32" ] && [ -f "$MANIFEST_32" ]; then
+    lib32="$(json_library_path "$MANIFEST_32")"
+    if [ -n "$lib32" ] && [ -f "$lib32" ]; then
+        ok "32-bit fallback RADV: $lib32"
+    else
+        say "${C_DIM}32-bit fallback RADV: not installed (optional; only needed for 32-bit Steam/Wine titles)${C_RESET}"
+    fi
+fi
+
+head_ "Environment"
+if [ -n "$ENV_SOURCE" ]; then
+    ok "session config ($ENV_SOURCE): MODE=${FILE_MODE:-afr} PACE=${FILE_PACE:-1}"
+    if [ -n "$FILE_DRIVERS" ]; then
+        cfg_first="${FILE_DRIVERS%%:*}"
+        if [ ! -f "$cfg_first" ]; then
+            bad "session VK_DRIVER_FILES points to a missing manifest: $cfg_first (re-run install.sh)"
+        fi
+    fi
+else
+    warn "no global session config found (run install.sh for global mode, or use d500-cf-run per game)"
 fi
 
 for d in "$ENVDIR_UWSM" "$ENVDIR_SD"; do
@@ -98,12 +214,12 @@ for d in "$ENVDIR_UWSM" "$ENVDIR_SD"; do
     if [ -n "$strays" ]; then
         bad "backup files in $d are ALSO sourced and may override your settings:"
         printf '         %s\n' $strays
-        say  "         move them out, e.g. mkdir -p ~/.config/d500-crossfire-backups && mv there"
+        say  "         move them outside $d (e.g. ~/.config/d500-crossfire-backups/)"
     fi
 done
 
-# Check running Wayland compositor or X11 window manager across major Linux desktops
 COMPOSITOR=""
+pid=""
 if command -v pgrep >/dev/null 2>&1; then
     for name in Hyprland sway niri river wayfire labwc cosmic-comp kwin_wayland gnome-shell kwin_x11 xfwm4 cinnamon marco mutter i3 bspwm openbox; do
         pid="$(pgrep -u "$(id -u)" -x "$name" 2>/dev/null | head -1)"
@@ -117,43 +233,47 @@ if [ -n "$COMPOSITOR" ] && [ -r "/proc/$pid/environ" ]; then
     if [ -n "$ENV_SOURCE" ] && [ -z "$LIVE_DRV" ]; then
         warn "$COMPOSITOR session does not have VK_DRIVER_FILES yet (log out and back in to activate)"
     elif [ -z "$LIVE" ]; then
-        ok "$COMPOSITOR session does not override D500_CF_PACE (compiled default is 1)"
+        ok "$COMPOSITOR session active (D500_CF_PACE defaults to 1)"
     elif [ "$LIVE" = "${FILE_PACE:-1}" ]; then
-        ok "$COMPOSITOR session PACE=$LIVE matches the config file"
+        ok "$COMPOSITOR session live environment matches config (PACE=$LIVE)"
     else
-        bad "$COMPOSITOR session PACE=$LIVE but config file says ${FILE_PACE:-1}"
-        say  "         a running compositor keeps its environment: log out and back in"
-        say  "         meanwhile override per game: D500_CF_PACE=$FILE_PACE %command%"
+        bad "$COMPOSITOR session PACE=$LIVE disagrees with config file (${FILE_PACE:-1})"
+        say  "         log out and back in, or override per game: D500_CF_PACE=${FILE_PACE:-1} %command%"
     fi
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         SYS="$(systemctl --user show-environment 2>/dev/null | grep '^D500_CF_PACE=' | cut -d= -f2)"
         [ -n "$SYS" ] && [ "$SYS" != "${FILE_PACE:-1}" ] && \
-            warn "systemd user session PACE=$SYS disagrees with the file (${FILE_PACE:-1})"
+            warn "systemd user session PACE=$SYS disagrees with config file (${FILE_PACE:-1})"
     fi
 fi
 
 if command -v flatpak >/dev/null 2>&1 && flatpak info com.valvesoftware.Steam >/dev/null 2>&1; then
     fp_ov="$(flatpak override --user --show com.valvesoftware.Steam 2>/dev/null || true)"
     case "$fp_ov" in
-        *"$ROOT"*|*"VK_DRIVER_FILES"*) ok "Flatpak Steam override configured for $ROOT" ;;
-        *) say "Flatpak Steam detected: run ./scripts/install.sh to see the flatpak override one-liner if using Flatpak Steam" ;;
+        *VK_DRIVER_FILES*) ok "Flatpak Steam sandbox override configured" ;;
+        *) warn "Flatpak Steam installed without VK_DRIVER_FILES override (re-run install.sh to configure)" ;;
     esac
 fi
 
 head_ "Hardware"
 amd_n=0
 amd_ids=()
+amd_desc=()
 for vfile in /sys/class/drm/card[0-9]*/device/vendor; do
     [ -r "$vfile" ] || continue
     ven="$(tr -d '[:space:]' < "$vfile" 2>/dev/null || true)"
     if [ "$ven" = "0x1002" ]; then
         amd_n=$((amd_n + 1))
-        dfile="$(dirname "$vfile")/device"
-        if [ -r "$dfile" ]; then
-            did="$(tr -d '[:space:]' < "$dfile" 2>/dev/null || true)"
+        devdir="$(dirname "$vfile")"
+        did=""
+        [ -r "$devdir/device" ] && did="$(tr -d '[:space:]' < "$devdir/device" 2>/dev/null || true)"
+        pci_slot=""
+        [ -r "$devdir/uevent" ] && pci_slot="$(sed -n 's/^PCI_SLOT_NAME=//p' "$devdir/uevent" 2>/dev/null | head -1)"
+        if [ -n "$did" ]; then
             seen=0
             for e in "${amd_ids[@]:-}"; do [ "$e" = "$did" ] && seen=1; done
             [ "$seen" -eq 0 ] && amd_ids+=("$did")
+            amd_desc+=("$(amd_gpu_label "$did")${pci_slot:+ @ PCI $pci_slot}")
         fi
     fi
 done
@@ -163,48 +283,56 @@ if [ "$amd_n" -eq 0 ] && command -v lspci >/dev/null 2>&1; then
 fi
 
 if [ "${amd_n:-0}" -ge 2 ]; then
-    ok "$amd_n AMD display devices"
-    [ "${#amd_ids[@]}" -gt 1 ] && warn "devices are not identical (${amd_ids[*]}); fusing wants identical GPUs"
+    ok "$amd_n AMD GPUs detected"
+    for dline in "${amd_desc[@]:-}"; do
+        [ -n "$dline" ] && say "${C_DIM}• $dline${C_RESET}"
+    done
+    [ "${#amd_ids[@]}" -gt 1 ] && warn "GPU device IDs differ (${amd_ids[*]}); dual-GPU fusion expects identical GPUs"
 else
-    warn "only ${amd_n:-0} AMD display device(s); dual-GPU fusing will not help"
+    warn "only ${amd_n:-0} AMD display device(s) detected; dual-GPU fusion requires 2 identical AMD GPUs"
 fi
 
 rnodes=(/dev/dri/renderD*)
 if [ ! -e "${rnodes[0]:-}" ]; then
-    warn "no /dev/dri/renderD* nodes found"
+    warn "no /dev/dri/renderD* nodes found (is the amdgpu kernel driver loaded?)"
 else
     [ "${#rnodes[@]}" -lt 2 ] && warn "only ${#rnodes[@]} render node(s) in /dev/dri (expected at least 2)"
+    perm_ok=1
     for rn in "${rnodes[@]}"; do
         if [ ! -r "$rn" ] || [ ! -w "$rn" ]; then
-            bad "no read/write access to $rn (add user to render/video group: sudo usermod -aG render,video \"$USER\" && re-login)"
+            bad "no read/write access to $rn (fix: sudo usermod -aG render,video \"$USER\" && re-login)"
+            perm_ok=0
             break
         fi
     done
+    [ "$perm_ok" -eq 1 ] && ok "render nodes accessible (${rnodes[*]})"
 fi
 
 head_ "Runtime"
 VKINFO_BIN="$(PATH="$PATH:/usr/sbin:/sbin" command -v vulkaninfo 2>/dev/null || true)"
-if [ -n "$VKINFO_BIN" ] && [ -f "$MANIFEST" ]; then
+if [ -n "$VKINFO_BIN" ] && [ -n "$MANIFEST" ] && [ -f "$MANIFEST" ]; then
     ICDS_TEST="$MANIFEST"
-    if [ -f "$MANIFEST_32" ]; then
-        ICDS_TEST="$MANIFEST:$MANIFEST_32"
+    if [ -n "$MANIFEST_32" ] && [ -f "$MANIFEST_32" ]; then
+        lib32_test="$(json_library_path "$MANIFEST_32")"
+        [ -n "$lib32_test" ] && [ -f "$lib32_test" ] && ICDS_TEST="$MANIFEST:$MANIFEST_32"
     fi
-    dev="$(timeout 30 env VK_DRIVER_FILES="$ICDS_TEST" VK_ICD_FILENAMES="$ICDS_TEST" \
-              "$VKINFO_BIN" --summary 2>/dev/null | grep 'deviceName' | head -1 | sed 's/.*= *//' || true)"
-    case "$dev" in
-        *CrossFire-VK*SINGLE*)
-            if [ "${FILE_MODE:-afr}" != "single" ]; then
-                ok "Vulkan reports the fused device: $dev (vulkaninfo auto-bypasses to SINGLE; games run in ${FILE_MODE:-afr})"
-            else
-                ok "Vulkan reports the fused device: $dev"
-            fi
+    dev_fused="$(timeout 30 env D500_CF_FORCE_ALL=1 D500_CF_MODE="${FILE_MODE:-afr}" \
+        VK_DRIVER_FILES="$ICDS_TEST" VK_ICD_FILENAMES="$ICDS_TEST" \
+        NODEVICE_SELECT=1 MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1 \
+        "$VKINFO_BIN" --summary 2>/dev/null | grep 'deviceName' | head -1 | sed 's/.*= *//' || true)"
+    case "$dev_fused" in
+        *CrossFire-VK*)
+            ok "Vulkan fused device verified: $dev_fused"
             ;;
-        *CrossFire-VK*) ok "Vulkan reports the fused device: $dev" ;;
-        "")             warn "could not query vulkaninfo (is vulkan-tools installed?)" ;;
-        *)              bad "Vulkan sees '$dev' - the fused ICD is not being used" ;;
+        "")
+            warn "vulkaninfo returned no device (check display session or /dev/dri permissions)"
+            ;;
+        *)
+            bad "Vulkan reports '$dev_fused' instead of CrossFire-VK"
+            ;;
     esac
 else
-    say "vulkaninfo: not installed (optional; install vulkan-tools to verify loader output)"
+    say "${C_DIM}vulkaninfo: not installed (install vulkan-tools for live loader verification)${C_RESET}"
 fi
 
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
@@ -214,19 +342,17 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         last="$(sudo -n tail -1 /var/log/gpu-crash-tail.log 2>/dev/null | cut -c1-19)"
         [ "$st" = active ] && ok "crash breadcrumb logger: active${last:+ (last sample $last)}" \
                            || warn "crash breadcrumb logger: $st"
-    else
-        say "crash breadcrumb logger: not installed (optional, see ARCHITECTURE.md)"
     fi
 fi
 
 head_ "Summary"
 if [ "$PROBLEMS" -eq 0 ] && [ "$WARNINGS" -eq 0 ]; then
-    [ "$QUIET" = 1 ] || printf '  \033[32mEverything looks healthy.\033[0m\n'
+    [ "$QUIET" = 1 ] || printf '  %sEverything looks healthy and ready to play.%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
 elif [ "$PROBLEMS" -eq 0 ]; then
-    [ "$QUIET" = 1 ] || printf '  \033[33mWorking, with %d warning(s).\033[0m\n' "$WARNINGS"
+    [ "$QUIET" = 1 ] || printf '  %sDriver is working, with %d warning(s).%s\n' "$C_YELLOW$C_BOLD" "$WARNINGS" "$C_RESET"
 else
-    [ "$QUIET" = 1 ] || printf '  \033[31m%d problem(s), %d warning(s).\033[0m\n' "$PROBLEMS" "$WARNINGS"
-    [ "$QUIET" = 1 ] || printf '  Most fixes are a re-login, or re-running ./scripts/install.sh\n'
+    [ "$QUIET" = 1 ] || printf '  %s%d problem(s), %d warning(s) detected.%s\n' "$C_RED$C_BOLD" "$PROBLEMS" "$WARNINGS" "$C_RESET"
+    [ "$QUIET" = 1 ] || printf '  Re-login or run %sd500-cf update%s / %s./scripts/install.sh%s to repair.\n' "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
 fi
 
 [ "$PROBLEMS" -eq 0 ] && exit 0 || exit 1

@@ -1,0 +1,78 @@
+name: Release Prebuilt Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/update (e.g. v2.3.1)"
+        required: true
+        default: "v2.3.1"
+
+permissions:
+  contents: write
+
+jobs:
+  release-x86_64:
+    name: Build & Publish Portable Linux x86_64 Driver
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *)  TAG="v$TAG" ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Install build & runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake pkg-config python3 \
+            libdrm-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers \
+            glslang-tools libxcb1-dev vulkan-tools
+
+      - name: Build, symbol-audit & package portable release
+        run: ./scripts/package-release.sh --version "${{ steps.ver.outputs.tag }}" --out-dir dist
+
+      - name: Publish assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          ## D500-CrossFire ${TAG} — Prebuilt Linux x86_64 Release
+
+          ### One-Command Zero-Compile Install (Any Linux Distro)
+          \`\`\`bash
+          curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/install.sh | bash
+          \`\`\`
+
+          Or download and extract \`d500-crossfire-${TAG}-linux-x86_64.tar.gz\`, then run \`./install.sh\`.
+
+          ### Portable Binary Compatibility
+          - **Architecture**: \`x86_64\` (baseline ISA, statically linked \`libstdc++\`/\`libgcc\`, \`GLIBC <= 2.34\`)
+          - **Supported Distros**: Arch / CachyOS / EndeavourOS / Manjaro / Omarchy, Ubuntu 22.04+, Debian 12+, Linux Mint 21+, Pop!_OS 22.04+, Fedora 38+ / Nobara / Bazzite, SteamOS 3.5+, openSUSE Leap / Tumbleweed, RHEL / AlmaLinux / Rocky 9+, Void, Gentoo, Solus (automatic source-build fallback on Alpine/musl & NixOS).
+          EOF
+          sed -i 's/^          //' "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "D500-CrossFire ${TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi

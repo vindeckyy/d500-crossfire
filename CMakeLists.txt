@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(d500-crossfire LANGUAGES CXX)
+project(d500-crossfire VERSION 2.3.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,9 +9,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(BUILD_BENCH "Build the cf-bench multi-GPU raymarcher benchmark" ON)
-option(CF_PORTABLE_BINARY "Avoid host-specific -mtune=native scheduling flags" OFF)
+option(CF_PORTABLE_BINARY "Build portable distributable binary (baseline ISA, static libstdc++/libgcc)" OFF)
 
 include(CheckCXXCompilerFlag)
+include(CheckCXXSourceCompiles)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # Locate Vulkan headers + vk.xml across standard distro / SDK / NixOS prefixes, or auto-fetch Khronos Vulkan-Headers
@@ -73,6 +74,11 @@ add_custom_command(
     COMMENT "Generating Vulkan ICD dispatch & handle unwrappers from vk.xml"
 )
 
+set(CF_PORTABLE_SRCS "")
+if(CF_PORTABLE_BINARY)
+    list(APPEND CF_PORTABLE_SRCS src/portable_abi.cpp)
+endif()
+
 add_library(vulkan_d500_crossfire SHARED
     src/icd_entry.cpp
     src/instance.cpp
@@ -82,6 +88,7 @@ add_library(vulkan_d500_crossfire SHARED
     src/sync.cpp
     src/sdma.cpp
     src/swapchain.cpp
+    ${CF_PORTABLE_SRCS}
     "${GEN_DIR}/cf_mirror_gen.cpp"
 )
 
@@ -118,7 +125,24 @@ endif()
 if(CF_LTO_FLAG)
     list(APPEND CF_EXTRA_COMPILE_OPTS "${CF_LTO_FLAG}")
 endif()
-if(NOT CF_PORTABLE_BINARY AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+if(CF_PORTABLE_BINARY)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        check_cxx_compiler_flag("-march=x86-64" CF_HAS_MARCH_X86_64)
+        if(CF_HAS_MARCH_X86_64)
+            list(APPEND CF_EXTRA_COMPILE_OPTS "-march=x86-64")
+        endif()
+    endif()
+    set(_cf_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+    set(_cf_saved_req_link "${CMAKE_REQUIRED_LINK_OPTIONS}")
+    set(CMAKE_REQUIRED_FLAGS "-fPIC")
+    set(CMAKE_REQUIRED_LINK_OPTIONS "-shared;-static-libstdc++;-static-libgcc")
+    check_cxx_source_compiles(
+        "#include <string>\n#include <mutex>\nint main() { std::mutex m; std::lock_guard<std::mutex> g(m); return (int)std::string(\"cf\").size(); }"
+        CF_HAS_STATIC_STDLIB_PIC
+    )
+    set(CMAKE_REQUIRED_FLAGS "${_cf_saved_req_flags}")
+    set(CMAKE_REQUIRED_LINK_OPTIONS "${_cf_saved_req_link}")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     check_cxx_compiler_flag("-mtune=native" CF_HAS_MTUNE_NATIVE)
     if(CF_HAS_MTUNE_NATIVE)
         list(APPEND CF_EXTRA_COMPILE_OPTS "-mtune=native")
@@ -137,8 +161,15 @@ target_compile_options(vulkan_d500_crossfire PRIVATE
 )
 
 # Export ONLY the standard Vulkan ICD loader entry points!
+set(CF_ICD_LINK_FLAGS "${CF_LTO_FLAG} -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/icd.map")
+if(CF_PORTABLE_BINARY)
+    set(CF_ICD_LINK_FLAGS "${CF_ICD_LINK_FLAGS} -Wl,--enable-new-dtags,-rpath,/run/opengl-driver/lib -Wl,--wrap=arc4random -Wl,--wrap=__isoc23_strtoul")
+    if(CF_HAS_STATIC_STDLIB_PIC)
+        set(CF_ICD_LINK_FLAGS "${CF_ICD_LINK_FLAGS} -static-libstdc++ -static-libgcc")
+    endif()
+endif()
 set_target_properties(vulkan_d500_crossfire PROPERTIES
-    LINK_FLAGS "${CF_LTO_FLAG} -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/icd.map"
+    LINK_FLAGS "${CF_ICD_LINK_FLAGS}"
 )
 
 # Locate 64-bit libvulkan_radeon.so across multiarch/lib64/NixOS/Arch layouts (verifying ELFCLASS64 so
@@ -233,12 +264,35 @@ if(BUILD_BENCH)
             "${CMAKE_CURRENT_BINARY_DIR}/shader.vert.spv"
             "${CMAKE_CURRENT_BINARY_DIR}/shader.frag.spv"
         )
-        add_executable(cf-bench bench/cf_bench.cpp)
+        add_executable(cf-bench bench/cf_bench.cpp ${CF_PORTABLE_SRCS})
         add_dependencies(cf-bench cf_bench_shaders)
         target_include_directories(cf-bench PRIVATE "${VK_HEADERS_DIR}" ${XCB_INCLUDE_DIRS})
         target_compile_definitions(cf-bench PRIVATE CF_BENCH_SPV_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+        if(CF_PORTABLE_BINARY)
+            target_link_options(cf-bench PRIVATE -Wl,--wrap=arc4random -Wl,--wrap=__isoc23_strtoul)
+            if(CF_HAS_STATIC_STDLIB_PIC)
+                target_link_options(cf-bench PRIVATE -static-libstdc++ -static-libgcc)
+            endif()
+        endif()
         target_link_libraries(cf-bench PRIVATE ${VULKAN_LOADER_LIBRARIES} ${XCB_LIBRARIES})
     endif()
+endif()
+
+# Install / Staging layout for user-prefix & prebuilt release bundles
+install(TARGETS vulkan_d500_crossfire LIBRARY DESTINATION lib)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/d500_crossfire_icd.json.in"
+    "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+    DESTINATION share/d500-crossfire
+)
+if(TARGET cf-bench)
+    install(TARGETS cf-bench RUNTIME DESTINATION bin)
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/shader.vert.spv"
+        "${CMAKE_CURRENT_BINARY_DIR}/shader.frag.spv"
+        DESTINATION share/d500-crossfire
+    )
 endif()
 
 include(CTest)
@@ -248,8 +302,12 @@ if(BUILD_TESTING)
     add_executable(cf-sync-test tests/sync_test.cpp $<TARGET_OBJECTS:vulkan_d500_crossfire>)
     add_dependencies(cf-sync-test vulkan_d500_crossfire)
     target_compile_options(cf-sync-test PRIVATE -O3 ${CF_LTO_FLAG})
-    if(CF_LTO_FLAG)
-        set_target_properties(cf-sync-test PROPERTIES LINK_FLAGS "${CF_LTO_FLAG}")
+    set(CF_TEST_LINK_FLAGS "${CF_LTO_FLAG}")
+    if(CF_PORTABLE_BINARY)
+        set(CF_TEST_LINK_FLAGS "${CF_TEST_LINK_FLAGS} -Wl,--wrap=arc4random -Wl,--wrap=__isoc23_strtoul")
+    endif()
+    if(CF_TEST_LINK_FLAGS)
+        set_target_properties(cf-sync-test PROPERTIES LINK_FLAGS "${CF_TEST_LINK_FLAGS}")
     endif()
     target_include_directories(cf-sync-test PRIVATE "${VK_HEADERS_DIR}" src "${GEN_DIR}" ${LIBDRM_AMDGPU_INCLUDE_DIRS} ${LIBDRM_INCLUDE_DIRS})
     target_link_libraries(cf-sync-test PRIVATE ${CF_SDMA_LIBS} dl pthread)

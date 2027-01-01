@@ -94,6 +94,38 @@ struct CfConfig {
 const CfConfig& cf_get_config();
 const char* cf_mode_name(CfMode m);
 
+// Portable base-10 integer parsers: avoids glibc >= 2.38 C23 __isoc23_strtol /
+// __isoc23_strtoull symbol redirects so prebuilt binaries run on older distros
+// (Ubuntu 22.04+, Debian 12+, RHEL 9+, Steam Linux Runtime sniper, etc.).
+static inline int cf_parse_int(const char* s) {
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') ++s;
+    bool neg = false;
+    if (*s == '-' || *s == '+') {
+        neg = (*s == '-');
+        ++s;
+    }
+    uint64_t acc = 0;
+    while (*s >= '0' && *s <= '9') {
+        acc = acc * 10u + (uint64_t)(*s - '0');
+        if (acc > 0x7fffffffULL) break;
+        ++s;
+    }
+    return neg ? -(int)acc : (int)acc;
+}
+
+static inline uint64_t cf_parse_u64(const char* s) {
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') ++s;
+    if (*s == '+') ++s;
+    uint64_t acc = 0;
+    while (*s >= '0' && *s <= '9') {
+        acc = acc * 10u + (uint64_t)(*s - '0');
+        ++s;
+    }
+    return acc;
+}
+
 #define CF_LOG(fmt, ...) do { \
     if (cf_get_config().debug) \
         std::fprintf(stderr, "[d500-cf] " fmt "\n", ##__VA_ARGS__); \

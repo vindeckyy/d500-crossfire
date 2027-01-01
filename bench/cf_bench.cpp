@@ -26,6 +26,55 @@ struct FrameUBO {
     uint32_t frameIndex;
 };
 
+static int bench_parse_int(const char* s) {
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t') ++s;
+    bool neg = false;
+    if (*s == '-' || *s == '+') { neg = (*s == '-'); ++s; }
+    int acc = 0;
+    while (*s >= '0' && *s <= '9') { acc = acc * 10 + (*s - '0'); ++s; }
+    return neg ? -acc : acc;
+}
+
+static std::string resolve_spv_dir(const char* explicitDir) {
+    auto has_shaders = [](const std::string& d) -> bool {
+        if (d.empty()) return false;
+        std::string v = d + "/shader.vert.spv";
+        std::string f = d + "/shader.frag.spv";
+        return access(v.c_str(), R_OK) == 0 && access(f.c_str(), R_OK) == 0;
+    };
+    if (explicitDir && *explicitDir && has_shaders(explicitDir)) return explicitDir;
+    if (const char* envDir = std::getenv("CF_BENCH_SPV_DIR")) {
+        if (*envDir && has_shaders(envDir)) return envDir;
+    }
+    char exePath[1024] = {};
+    ssize_t n = readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+    if (n > 0) {
+        exePath[n] = '\0';
+        std::string exeDir(exePath);
+        size_t sl = exeDir.find_last_of('/');
+        if (sl != std::string::npos) {
+            exeDir.resize(sl);
+            const std::string rels[] = {
+                exeDir,
+                exeDir + "/../share/d500-crossfire",
+                exeDir + "/../share",
+                exeDir + "/../lib",
+            };
+            for (const auto& cand : rels) {
+                if (has_shaders(cand)) return cand;
+            }
+        }
+    }
+    if (has_shaders("build")) return "build";
+#ifdef CF_BENCH_SPV_DIR
+    if (has_shaders(CF_BENCH_SPV_DIR)) return CF_BENCH_SPV_DIR;
+    return CF_BENCH_SPV_DIR;
+#else
+    return "build";
+#endif
+}
+
 static std::vector<uint32_t> read_spv(const char* path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) { fprintf(stderr, "Failed to open %s\n", path); std::exit(1); }
@@ -49,26 +98,25 @@ int main(int argc, char** argv) {
     uint32_t totalFrames = 240;
     uint32_t warmupFrames = 30;
     uint32_t maxLag = 2;
-#ifndef CF_BENCH_SPV_DIR
-#define CF_BENCH_SPV_DIR "build"
-#endif
-    const char* spvDir = CF_BENCH_SPV_DIR;
+    const char* spvDirArg = nullptr;
     int fixedTime = 0;
     int fullscreen = 0;
     int gpuIndex = -1;
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) W = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) H = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) iters = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) totalFrames = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmupFrames = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--lag") == 0 && i + 1 < argc) maxLag = atoi(argv[++i]);
+        if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) W = (uint32_t)bench_parse_int(argv[++i]);
+        else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) H = (uint32_t)bench_parse_int(argv[++i]);
+        else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) iters = (uint32_t)bench_parse_int(argv[++i]);
+        else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) totalFrames = (uint32_t)bench_parse_int(argv[++i]);
+        else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmupFrames = (uint32_t)bench_parse_int(argv[++i]);
+        else if (strcmp(argv[i], "--lag") == 0 && i + 1 < argc) maxLag = (uint32_t)bench_parse_int(argv[++i]);
         else if (strcmp(argv[i], "--fixed-time") == 0) fixedTime = 1;
         else if (strcmp(argv[i], "--fullscreen") == 0) fullscreen = 1;
-        else if (strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) gpuIndex = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--spv-dir") == 0 && i + 1 < argc) spvDir = argv[++i];
+        else if (strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) gpuIndex = bench_parse_int(argv[++i]);
+        else if (strcmp(argv[i], "--spv-dir") == 0 && i + 1 < argc) spvDirArg = argv[++i];
     }
+    std::string spvDirStr = resolve_spv_dir(spvDirArg);
+    const char* spvDir = spvDirStr.c_str();
 
     // Create XCB window (works via XWayland on Wayland and native X11, supports IMMEDIATE/MAILBOX!)
     int scrIdx = 0;

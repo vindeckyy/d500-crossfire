@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build-and-verify:
+    name: Portable Build, Unit Tests & Installer Verification
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake pkg-config python3 \
+            libdrm-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers \
+            glslang-tools libxcb1-dev vulkan-tools shellcheck
+
+      - name: Validate shell scripts syntax
+        run: |
+          for s in scripts/install.sh scripts/d500-cf scripts/d500-cf-run scripts/d500-cf-gl scripts/d500-cf-doctor scripts/package-release.sh; do
+            bash -n "$s"
+          done
+          shellcheck -S error scripts/install.sh scripts/d500-cf scripts/d500-cf-run scripts/d500-cf-gl scripts/d500-cf-doctor scripts/package-release.sh
+
+      - name: Build, test & package portable release bundle
+        run: ./scripts/package-release.sh
+
+      - name: Test zero-compile prebuilt installation & clean uninstall
+        run: |
+          TEST_HOME="$(mktemp -d)"
+          HOME="$TEST_HOME" ./scripts/install.sh \
+            --tarball dist/d500-crossfire-linux-x86_64.tar.gz \
+            --prebuilt --yes --force --no-install-deps
+          test -f "$TEST_HOME/.local/share/d500-crossfire/lib/libvulkan_d500_crossfire.so"
+          test -f "$TEST_HOME/.local/share/d500-crossfire/d500_crossfire_icd.json"
+          test -L "$TEST_HOME/.local/bin/d500-cf"
+          HOME="$TEST_HOME" "$TEST_HOME/.local/bin/d500-cf" status
+          HOME="$TEST_HOME" "$TEST_HOME/.local/bin/d500-cf" mode sfr
+          test "$(HOME="$TEST_HOME" "$TEST_HOME/.local/bin/d500-cf" mode)" = "sfr"
+          HOME="$TEST_HOME" "$TEST_HOME/.local/bin/d500-cf" uninstall
+          test ! -d "$TEST_HOME/.local/share/d500-crossfire"

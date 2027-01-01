@@ -11,7 +11,7 @@ static std::once_flag g_cfgOnce;
 // never contend for dual-GPU queues, PCIe DMA, or GART while a game is running globally.
 static bool should_bypass_dual_gpu_for_utility_process() {
     if (const char* fa = std::getenv("D500_CF_FORCE_ALL")) {
-        if (std::atoi(fa) != 0) return false;
+        if (cf_parse_int(fa) != 0) return false;
     }
     char exePath[512] = {};
     ssize_t len = readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
@@ -84,9 +84,9 @@ const CfConfig& cf_get_config() {
             }
         }
         if (const char* sd = std::getenv("D500_CF_SFR_DYNAMIC"))
-            g_config.sfr_dynamic = (std::atoi(sd) != 0);
+            g_config.sfr_dynamic = (cf_parse_int(sd) != 0);
         if (const char* sc = std::getenv("D500_CF_SFR_CULL"))
-            g_config.sfr_scissor_cull = (std::atoi(sc) != 0);
+            g_config.sfr_scissor_cull = (cf_parse_int(sc) != 0);
         if (const char* aw = std::getenv("D500_CF_AFR_WEIGHT")) {
             float v = std::strtof(aw, nullptr);
             // 0.0 = every frame on GPU1 (GPU1-only renders are not presentable,
@@ -94,41 +94,41 @@ const CfConfig& cf_get_config() {
             if (v >= 0.05f && v <= 1.0f) g_config.afr_gpu0_weight = v;
         }
         if (const char* dp = std::getenv("D500_CF_DIRECT_PEER"))
-            g_config.direct_peer_image = (std::atoi(dp) != 0);
+            g_config.direct_peer_image = (cf_parse_int(dp) != 0);
         if (const char* oc = std::getenv("D500_CF_OVERLAP_COPY"))
-            g_config.afr_overlap_copy = (std::atoi(oc) != 0);
+            g_config.afr_overlap_copy = (cf_parse_int(oc) != 0);
         if (const char* as = std::getenv("D500_CF_ASYNC_SUBMIT"))
-            g_config.async_submit = (std::atoi(as) != 0);
+            g_config.async_submit = (cf_parse_int(as) != 0);
         if (const char* uh = std::getenv("D500_CF_USERPTR_HOST"))
-            g_config.use_userptr_host = (std::atoi(uh) != 0);
+            g_config.use_userptr_host = (cf_parse_int(uh) != 0);
         if (const char* thp = std::getenv("D500_CF_THP"))
-            g_config.swapchain_thp = (std::atoi(thp) != 0);
+            g_config.swapchain_thp = (cf_parse_int(thp) != 0);
         if (const char* sr = std::getenv("D500_CF_SINGLE_RECORD"))
-            g_config.single_gpu_record = (std::atoi(sr) != 0);
+            g_config.single_gpu_record = (cf_parse_int(sr) != 0);
         if (const char* hs = std::getenv("D500_CF_HAZARD_SYNC"))
-            g_config.hazard_sync = (std::atoi(hs) != 0);
+            g_config.hazard_sync = (cf_parse_int(hs) != 0);
         if (const char* st = std::getenv("D500_CF_STATS"))
-            g_config.stats = (std::atoi(st) != 0);
+            g_config.stats = (cf_parse_int(st) != 0);
         if (const char* dbg = std::getenv("D500_CF_DEBUG"))
-            g_config.debug = (std::atoi(dbg) != 0);
+            g_config.debug = (cf_parse_int(dbg) != 0);
         if (const char* be = std::getenv("D500_CF_BDA"))
-            g_config.bda_enable = (std::atoi(be) != 0);
+            g_config.bda_enable = (cf_parse_int(be) != 0);
         if (const char* bp = std::getenv("D500_CF_BDA_PROBE"))
-            g_config.bda_probe = (std::atoi(bp) != 0);
+            g_config.bda_probe = (cf_parse_int(bp) != 0);
         if (const char* dr = std::getenv("D500_CF_DESC_REUSE_WAIT"))
-            g_config.desc_reuse_wait = (std::atoi(dr) != 0);
+            g_config.desc_reuse_wait = (cf_parse_int(dr) != 0);
         if (const char* xd = std::getenv("D500_CF_XFER_DMABUF"))
-            g_config.xfer_dmabuf = (std::atoi(xd) != 0);
+            g_config.xfer_dmabuf = (cf_parse_int(xd) != 0);
         if (const char* xu = std::getenv("D500_CF_XFER_UNCACHED"))
-            g_config.xfer_uncached = (std::atoi(xu) != 0);
+            g_config.xfer_uncached = (cf_parse_int(xu) != 0);
         if (const char* sdma = std::getenv("D500_CF_SDMA"))
-            g_config.async_sdma = (std::atoi(sdma) != 0);
+            g_config.async_sdma = (cf_parse_int(sdma) != 0);
         if (const char* pf = std::getenv("D500_CF_PACE_FACTOR")) {
             float v = std::strtof(pf, nullptr);
             if (v >= 0.20f && v <= 1.00f) g_config.pace_factor = v;
         }
         if (const char* pc = std::getenv("D500_CF_PACE"))
-            g_config.afr_pace = (std::atoi(pc) != 0);
+            g_config.afr_pace = (cf_parse_int(pc) != 0);
         if (const char* pm = std::getenv("D500_CF_PRESENT_MODE")) {
             if (std::strcmp(pm, "immediate") == 0 || std::strcmp(pm, "0") == 0)
                 g_config.force_present_mode = (int)VK_PRESENT_MODE_IMMEDIATE_KHR;
@@ -138,11 +138,11 @@ const CfConfig& cf_get_config() {
                 g_config.force_present_mode = (int)VK_PRESENT_MODE_FIFO_KHR;
         }
         if (const char* df = std::getenv("D500_CF_DUMP_FRAME"))
-            g_config.dump_frame = std::atoi(df);
+            g_config.dump_frame = cf_parse_int(df);
         if (const char* dp = std::getenv("D500_CF_DUMP_PATH"))
             g_config.dump_path = dp;
         if (const char* ms = std::getenv("D500_CF_MIN_IMAGES")) {
-            int v = std::atoi(ms);
+            int v = cf_parse_int(ms);
             if (v >= 2 && v <= 8) {
                 g_config.min_swap_images = (uint32_t)v;
                 g_config.min_swap_images_explicit = true;

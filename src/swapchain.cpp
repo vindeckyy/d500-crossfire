@@ -310,7 +310,7 @@ static bool try_create_direct_optimal_peer(CfDevice* dev, CfSwapchain* sc, CfSwa
     uint32_t devId = dev->physDev->props[0].deviceID;
     if (dev->physDev->props[0].vendorID == 0x1002 && devId >= 0x6780 && devId <= 0x679f) {
         const char* forceTahiti = std::getenv("D500_CF_FORCE_TAHITI_DIRECT_PEER");
-        if (!forceTahiti || std::atoi(forceTahiti) == 0) return false;
+        if (!forceTahiti || cf_parse_int(forceTahiti) == 0) return false;
     }
     // Direct OPTIMAL layout sharing requires identical GPU vendor & device IDs (e.g. dual FirePro D500)
     if (dev->physDev->props[0].vendorID != dev->physDev->props[1].vendorID ||

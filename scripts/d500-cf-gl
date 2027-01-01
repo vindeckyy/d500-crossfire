@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
+# Launch an OpenGL application routed through Mesa Zink -> D500-CrossFire Dual-GPU Vulkan ICD.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# Route OpenGL applications through Mesa Zink -> our custom Dual-D500 Vulkan ICD!
+
+resolve_self_dir() {
+    local src="${BASH_SOURCE[0]:-$0}"
+    if command -v readlink >/dev/null 2>&1; then
+        local resolved
+        resolved="$(readlink -f "$src" 2>/dev/null || true)"
+        [ -n "$resolved" ] && src="$resolved"
+    fi
+    cd "$(dirname "$src")" && pwd
+}
+
+SCRIPT_DIR="$(resolve_self_dir)"
 export MESA_LOADER_DRIVER_OVERRIDE=zink
-exec "$ROOT/scripts/d500-cf-run" "$@"
+exec "$SCRIPT_DIR/d500-cf-run" "$@"

@@ -109,7 +109,7 @@ static uint64_t read_sysfs_u64(const char* path) {
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0) return 0;
-    return (uint64_t)std::strtoull(buf, nullptr, 10);
+    return cf_parse_u64(buf);
 }
 
 static void refresh_gpu_mem_pressure(CfDevice* dev, bool forceNow) {

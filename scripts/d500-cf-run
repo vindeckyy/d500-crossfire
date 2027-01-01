@@ -1,28 +1,137 @@
 #!/usr/bin/env bash
+# Launch a Vulkan / Steam / Proton application on the D500-CrossFire fused dual-GPU ICD.
+#
+#   d500-cf-run [wrapper-options] <command> [args...]
+#
+# Wrapper options (before <command>):
+#   --mode <afr|sfr|single>   Select rendering mode (default: afr)
+#   --afr | --sfr | --single  Shorthand mode selectors
+#   --unlock-fps              Force VK_PRESENT_MODE_IMMEDIATE_KHR (disable VSync)
+#   --stats | --no-stats      Enable (default in wrapper) or silence 1 Hz FPS telemetry
+#   -h, --help                Show usage
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ICD_64="$ROOT/build/d500_crossfire_icd.json"
-[ -f "$ICD_64" ] || ICD_64="$ROOT/d500_crossfire_icd.json"
-ICD_32="$ROOT/build/radeon_icd_i386.json"
-[ -f "$ICD_32" ] || ICD_32="$ROOT/radeon_icd_i386.json"
+
+resolve_self_dir() {
+    local src="${BASH_SOURCE[0]:-$0}"
+    if command -v readlink >/dev/null 2>&1; then
+        local resolved
+        resolved="$(readlink -f "$src" 2>/dev/null || true)"
+        [ -n "$resolved" ] && src="$resolved"
+    fi
+    cd "$(dirname "$src")" && pwd
+}
+
+SCRIPT_DIR="$(resolve_self_dir)"
+PARENT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+case "${XDG_DATA_HOME:-}" in
+    "$HOME"/*) XDG_PREFIX="$XDG_DATA_HOME/d500-crossfire" ;;
+    *)         XDG_PREFIX="$HOME/.local/share/d500-crossfire" ;;
+esac
+
+manifest_lib_exists() {
+    local mf="$1"
+    [ -f "$mf" ] || return 1
+    local lp
+    lp="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$mf" | head -1)"
+    [ -n "$lp" ] && [ -f "$lp" ]
+}
+
+ICD_64=""
+ICD_32=""
+for base in \
+    "${D500_CF_PREFIX:-}" \
+    "$( [ -f "$PARENT_ROOT/CMakeLists.txt" ] && printf '%s' "$PARENT_ROOT/build" )" \
+    "$PARENT_ROOT" \
+    "$XDG_PREFIX"; do
+    [ -n "$base" ] || continue
+    if manifest_lib_exists "$base/d500_crossfire_icd.json"; then
+        ICD_64="$base/d500_crossfire_icd.json"
+        if [ -f "$base/radeon_icd_i386.json" ]; then
+            ICD_32="$base/radeon_icd_i386.json"
+        elif [ -f "$PARENT_ROOT/build/radeon_icd_i386.json" ]; then
+            ICD_32="$PARENT_ROOT/build/radeon_icd_i386.json"
+        elif [ -f "$PARENT_ROOT/radeon_icd_i386.json" ]; then
+            ICD_32="$PARENT_ROOT/radeon_icd_i386.json"
+        fi
+        break
+    fi
+done
+
+WRAP_MODE=""
+WRAP_STATS=""
+WRAP_PRESENT=""
+
+show_help() {
+    cat <<'EOF'
+Usage: d500-cf-run [options] <command> [args...]
+
+Run a single Vulkan, DXVK/Proton, or Steam command on the D500-CrossFire dual-GPU driver.
+
+Options:
+  --mode <afr|sfr|single>   Select dual-GPU rendering mode (default: $D500_CF_MODE or afr)
+  --afr / --sfr / --single  Shorthand mode flags
+  --unlock-fps              Override VSync with VK_PRESENT_MODE_IMMEDIATE_KHR
+  --stats / --no-stats      Enable (default) or disable 1 Hz per-GPU telemetry on stderr
+  -h, --help                Show this help
+
+Examples:
+  d500-cf-run vkcube --present_mode 0
+  d500-cf-run --sfr --unlock-fps ./my-game
+  /path/to/d500-cf-run %command%            # Steam Launch Options
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --mode)
+            [ $# -ge 2 ] || { echo "d500-cf-run: --mode requires afr, sfr, or single" >&2; exit 2; }
+            WRAP_MODE="$2"; shift 2 ;;
+        --mode=*)
+            WRAP_MODE="${1#*=}"; shift ;;
+        --afr)        WRAP_MODE="afr"; shift ;;
+        --sfr)        WRAP_MODE="sfr"; shift ;;
+        --single)     WRAP_MODE="single"; shift ;;
+        --unlock-fps|--immediate)
+            WRAP_PRESENT="immediate"; shift ;;
+        --stats)      WRAP_STATS="1"; shift ;;
+        --no-stats|--quiet)
+            WRAP_STATS="0"; shift ;;
+        -h|--help)
+            show_help; exit 0 ;;
+        --)
+            shift; break ;;
+        -*)
+            echo "d500-cf-run: unknown wrapper option '$1' (use -- before command if needed)" >&2
+            exit 2 ;;
+        *)
+            break ;;
+    esac
+done
+
+if [ $# -eq 0 ]; then
+    show_help >&2
+    exit 1
+fi
+
+if [ -z "$ICD_64" ]; then
+    echo "d500-cf-run: D500-CrossFire ICD manifest/library not found. Run install.sh first." >&2
+    exit 1
+fi
 
 ICDS="$ICD_64"
-if [ -f "$ICD_32" ]; then
-    LIB32="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ICD_32" | head -1)"
-    if [ -n "$LIB32" ] && [ -f "$LIB32" ]; then
-        ICDS="$ICD_64:$ICD_32"
-    fi
+if [ -n "$ICD_32" ] && manifest_lib_exists "$ICD_32"; then
+    ICDS="$ICD_64:$ICD_32"
 fi
 
 export VK_DRIVER_FILES="$ICDS"
 export VK_ICD_FILENAMES="$ICDS"
-# Disable Mesa device select layer since our ICD already presents 1 fused virtual dual-GPU device
 export NODEVICE_SELECT=1
 export MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1
-export D500_CF_MODE="${D500_CF_MODE:-afr}"
-export D500_CF_STATS="${D500_CF_STATS:-1}"
-if (( $# == 0 )); then
-    echo "Usage: D500_CF_MODE=[afr|sfr|single] D500_CF_STATS=1 $0 <command> [args...]"
-    exit 1
+export D500_CF_MODE="${WRAP_MODE:-${D500_CF_MODE:-afr}}"
+export D500_CF_PACE="${D500_CF_PACE:-1}"
+export D500_CF_STATS="${WRAP_STATS:-${D500_CF_STATS:-1}}"
+if [ -n "$WRAP_PRESENT" ]; then
+    export D500_CF_PRESENT_MODE="$WRAP_PRESENT"
 fi
+
 exec "$@"
