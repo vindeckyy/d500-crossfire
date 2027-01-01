@@ -1,4 +1,4 @@
-# D500-CrossFire (`d500-crossfire`) — Virtual Dual-GPU Vulkan ICD v2.3 Architecture
+# D500-CrossFire (`d500-crossfire`) — Virtual Dual-GPU Vulkan ICD v2.3.1 Architecture
 
 ## 1. Objective & Empirical Hardware Discoveries
 
@@ -58,8 +58,8 @@ Because both FirePro D500s are identical Tahiti LE silicon running the exact sam
 >    (`0.11 ms` SFR) local GDDR5 VRAM retile** into `realSwapImage0`.
 > 4. Combined with pipelined AFR overlap + CPU-budget-aware half-period pacing, half-band
 >    page-aligned SFR copies, band-subdividing SFR load balancing, SFR zero-area scissor
->    draw culling, intra-pass state deduplication, LTO, and a 192 MiB fence-retired
->    `DEVICE_LOCAL` VRAM slab pool, **v2.3 surpasses even the unsafe v2.0 direct-userptr
+>    draw culling, intra-pass state deduplication, LTO, and a **128 MiB** fence-retired
+>    `DEVICE_LOCAL` VRAM slab pool, **v2.3+ surpasses even the unsafe v2.0 direct-userptr
 >    numbers on the 100% stable pure-VRAM Tahiti profile**:
 >    - `cf-bench` 1080p `--iters 128`: **64.58 FPS (`1.97×`, `p50=15.42 ms`)** AFR / **63.23 FPS (`1.93×`, `p50=15.72 ms`)** SFR
 >    - `cf-bench` 1080p `--iters 64`:  **125.91 FPS (`1.94×`, `p50=7.91 ms`)** AFR / **124.09 FPS (`1.91×`, `p50=7.96 ms`)** SFR
@@ -74,7 +74,7 @@ Because both FirePro D500s are identical Tahiti LE silicon running the exact sam
 
 ### Single-GPU AFR Command Recording, Intra-Pass State Deduplication & LTO (`-flto=auto`)
 - On `ONE_TIME_SUBMIT` primary command buffers in AFR mode, `cf_vkCmdBeginRenderPass`, `cf_vkCmdBeginRendering`, `cf_vkCmdDispatch*`, and swapchain blit/copy hooks lock `cb->activeRecordGpu = cb->recordedForGpu = targetGpu`.
-- Hot command hooks (`BindPipeline`, `BindDescriptorSets`, `SetViewport`, `SetScissor`, `BindVertexBuffers`, `BindIndexBuffer`, `PushConstants`, `Draw*`) take a direct single-GPU branch without `CfArena` stack frames, deduplicate redundant intra-pass `BindPipeline(GRAPHICS)`, `SetViewport(0, 1)`, and `BindDescriptorSets(GRAPHICS, set 0, 0 dynOffsets)` state (invalidated cleanly across pass boundaries, `ExecuteCommands`, and layout changes), and compile with `-flto=auto -fno-plt -mtune=ivybridge`.
+- Hot command hooks (`BindPipeline`, `BindDescriptorSets`, `SetViewport`, `SetScissor`, `BindVertexBuffers`, `BindIndexBuffer`, `PushConstants`, `Draw*`) take a direct single-GPU branch without `CfArena` stack frames, deduplicate redundant intra-pass `BindPipeline(GRAPHICS)`, `SetViewport(0, 1)`, and `BindDescriptorSets(GRAPHICS, set 0, 0 dynOffsets)` state (invalidated cleanly across pass boundaries, `ExecuteCommands`, and layout changes), and compile with `-flto=auto -fno-plt` (plus `-mtune=native` for local builds, or `-march=x86-64` when `-DCF_PORTABLE_BINARY=ON`).
 - **Measured gain (`probes/cpu_draw_bench.cpp`, 4,000 draws = 20,000 `vkCmd*` calls/frame):** CPU recording time drops from `1.32 ms` (v2.2 AFR) / `2.57 ms` (v2.2 SFR) to **`0.49 ms` in AFR (`148.3 FPS = 1.95×`, 2.7× faster CPU)** and **`0.57 ms` in SFR (`143.5 FPS = 1.88×`, 4.5× faster CPU)**.
 
 ### 256 MiB Pinned `USERPTR` Pool + 128 MiB Fence-Retired `DEVICE_LOCAL` VRAM Pool (Idle-TTL & Sysfs Pressure-Guarded)
@@ -105,10 +105,10 @@ Real engines (such as Unity) assume single-GPU FIFO completion: once Frame $N$'s
                               |  (VK_DRIVER_FILES=d500_crossfire_icd.json)
                               v
         +---------------------------------------------------------------+
-        |            libvulkan_d500_crossfire.so (v2.3, LTO)            |
+        |           libvulkan_d500_crossfire.so (v2.3.1, LTO)           |
         |   Virtual GPU: "AMD FirePro D500 x2 (CrossFire-VK)"           |
         |                                                               |
-        |  [1] ICD v5 Entry & O(log N) 524-Proc Dispatch                |
+        |  [1] ICD v5 Entry & O(log N) 524-Proc Dispatch (439D + 85I)   |
         |  [2] Parallel Dual-GPU PSO Compile & CfQueryPool Ownership    |
         |  [3] 256MB USERPTR + 128MB VRAM Pools (TTL & Pressure-Trimmed)|
         |  [4] Single-GPU AFR Recorder, State Dedup & SFR Scissor Cull  |
@@ -116,6 +116,7 @@ Real engines (such as Unity) assume single-GPU FIFO completion: once Frame $N$'s
         |  [6] Dedicated Hardware Async SDMA Engine & CPU-Aware Pacer   |
         +------------------------------+--------------------------------+
               dlopen("libvulkan_radeon.so") + isolated libdrm_amdgpu
+             (linked --no-as-needed for Steam Pressure Vessel capture)
                   +--------------------+--------------------+
                   v                                         v
        +-----------------------+                 +-----------------------+
@@ -141,7 +142,7 @@ Every hard reset (`Apple SMC MSSD=-2`), ring deadlock (`PKT3_WAIT_REG_MEM`), or 
    - GCN 1.0 (`gmc_v6_0`) lacks recoverable XNACK page-fault replay. If `khugepaged` collapses 4 KiB pages into a 2 MiB Transparent Hugepage (or if `glibc` `free()` trims a neighboring heap chunk) while an `si_dma` or `GFX` userptr read is in flight, the `mmu_notifier` PTE invalidation faults `gmc_v6_0`. All shared host slabs use dedicated page-aligned `mmap` VMAs marked `MADV_DONTFORK` with `D500_CF_THP=0` by default.
 4. **Same-GPU `AMDGPU_GEM_CREATE_EXPLICIT_SYNC` Bounce BOs — Never Cross-GPU `DMA_BUF` (`src/sdma.cpp`):**
    - Cross-GPU PRIME `DMA_BUF` sharing either serializes both devices via `global_bo_list` `dma_resv` fences or triggers `17–34 ms/frame` TTM buffer ping-pong migrations on alternating GPU access. Instead, `src/sdma.cpp` allocates one linear GDDR5 VRAM bounce BO **per GPU** with `AMDGPU_GEM_CREATE_EXPLICIT_SYNC` (imported only into that same GPU's RADV device) and bridges PCIe via dual `AMDGPU_GEM_USERPTR` mappings + explicit `SYNC_FD` / `drm_syncobj` handoffs.
-   - The `si_dma` packet encoder (`SDMA_OP_COPY` linear sub-op `0x32`, `0xfffff`-byte max chunking) specifically checks `AMDGPU_HW_IP_DMA` `hw_ip_version_major == 1` (GFX6 Southern Islands) and cleanly falls back to pure-Vulkan `xferBuf` copies on newer DMA IP generations or when `D500_CF_SDMA=0`.
+   - The `si_dma` packet encoder (`DMA_PACKET(DMA_PACKET_COPY=3, sub_cmd=4 [byte-linear], count)` = `0x34000000 | count`, `0x0ff000`-byte 4 KiB-aligned chunks within the `0x0ffff8` hardware limit) specifically checks `AMDGPU_HW_IP_DMA` `hw_ip_version_major == 1` (GFX6 Southern Islands) and cleanly falls back to pure-Vulkan `xferBuf` copies on newer DMA IP generations or when `D500_CF_SDMA=0`.
 5. **Bounded GART & VRAM Footprint (`32 MiB` Defer Cap + `256 MiB` `USERPTR` Pool + `128 MiB` `VRAM` Pool + Live Pressure/TTL Trim):**
    - Tahiti provides `1,024 MiB` of GART alongside `3,072 MiB` of GDDR5 VRAM (each GPU must mirror the active working set, and GPU0 shares VRAM/GART with desktop compositors). `src/memory.cpp` caps unretired deferred-destruction batches at **`32 MiB` (`kDeferHighWaterBytes`) / `512` items**, recycles pinned `HOST_VISIBLE` slabs up to **`256 MiB`** (`userptrPool`) and non-dedicated `DEVICE_LOCAL` slabs up to **`128 MiB`** (`vramPool`), automatically expires idle match slabs (`>240` / `>1200` frames or on `vkTrimCommandPool`), proactively trims pools via PCI sysfs (`mem_info_vram_used > 78%` or Tahiti `mem_info_gtt_used > 608 MiB`), and clamps Tahiti's dual-GPU `VK_EXT_memory_budget` GTT budget to `768 MiB`.
 6. **Lazy GCN 1.0 CMASK/FMASK/HTILE Peer Initialization & Companion `uploadCb` Signaling (`src/cmdbuf.cpp`, `src/resources.cpp`):**
@@ -149,10 +150,12 @@ Every hard reset (`Apple SMC MSSD=-2`), ring deadlock (`PKT3_WAIT_REG_MEM`), or 
    - Queries (`vkCmdResetQueryPool`, `vkCmdBeginQuery`/`EndQuery`, `vkCmdWriteTimestamp*`) and `VkEvent` operations recorded on a single-GPU AFR command buffer emit lightweight companion ops onto the peer GPU's `uploadCb` so subsequent `vkCmdCopyQueryPoolResults(WAIT_BIT)` or `vkCmdWaitEvents` calls never stall on `PKT3_WAIT_REG_MEM`.
 7. **Utility-Process Auto-Bypass (`src/icd_entry.cpp`):**
    - Desktop compositors (`Hyprland`, `Xwayland`), `steam` / `steamwebhelper`, browsers, media players, and `vulkaninfo` automatically drop to `CfMode::SINGLE` unless `D500_CF_FORCE_ALL=1` is set, ensuring background processes allocate zero peer VRAM bounce BOs, `si_dma` contexts, or GART userptr slabs while a game runs.
+8. **Zero-Cleared VRAM BOs & Synchronous GPUVM Map Updates (`src/icd_entry.cpp`):**
+   - `cf_get_radv_lib()` ensures `RADV_DEBUG` contains `zerovram` (prevents uninitialized `0xFFFFFFFF` indirect draw counts or SSBO loop bounds from hanging the GCN 1.0 GFX ring) and defaults `radv_wait_for_vm_map_updates=true` (guarantees GPUVM PTE updates complete before cross-GPU `USERPTR` / `SYNC_FD` submissions execute).
 
 ### Crash & Hang Diagnostics on Mac Pro 6,1
 - **Kernel parameters:** Booting with `amdgpu.lockup_timeout=1000 amdgpu.gpu_recovery=0` ensures a stalled `GFX` or `si_dma` ring logs its exact `VM_CONTEXT1_PROTECTION_FAULT_ADDR` / ring read-write pointers to `dmesg` (`journalctl -k -b -1`) rather than triggering a silent bus reset.
-- **Live engine utilization & breadcrumbs:** Per-process GPU engine activity is exposed by the kernel in `/proc/<pid>/fdinfo/*` (`drm-engine-gfx` and `drm-engine-dma`). `scripts/d500-cf-doctor` also detects an optional `gpu-crash-log.service` systemd unit (a lightweight loop appending `/sys/kernel/debug/dri/*/amdgpu_fence_info` + sensor/ring telemetry to `/var/log/gpu-crash-tail.log`) when diagnosing silent Apple SMC power cuts.
+- **Live engine utilization & breadcrumbs:** Per-process GPU engine activity is exposed by the kernel in `/proc/<pid>/fdinfo/*` (`drm-engine-gfx` and `drm-engine-dma`). `d500-cf doctor` (`scripts/d500-cf-doctor`) also detects an optional `gpu-crash-log.service` systemd unit (a lightweight loop appending `/sys/kernel/debug/dri/*/amdgpu_fence_info` + sensor/ring telemetry to `/var/log/gpu-crash-tail.log`) when diagnosing silent Apple SMC power cuts.
 
 ---
 
@@ -172,3 +175,18 @@ Transparent multi-GPU rendering delivers **1.81×–2.09× measured real FPS** a
    - Measured on a capped *Combat Master* session: the main thread sat at ~60–68% of one core with both GPUs near 45%. When GPU, CPU and main thread are *all* well under 100% simultaneously, the game is frame-capped, and no amount of dual-GPU scaling will raise it.
 5. **Cross-GPU PCIe transfer overhead (~0.32 ms 3D ring cost @ 1080p with `si_dma`):**
    - By detiling/retiling locally in GDDR5 VRAM (`~0.16 ms` per GPU) and streaming linear frames across PCIe 3.0 x16 on Tahiti's dedicated hardware `si_dma` engines (`9.94 GB/s` out / `8.47 GB/s` in) concurrently with 3D shading, cross-GPU transfer overhead is reduced below `0.35 ms` of 3D engine time at 1080p, enabling `1.81×–1.97×` scaling from 32 FPS all the way past 450 FPS.
+
+---
+
+## 6. Portable Distribution, ABI Compatibility & Cross-Distro Runtime (`v2.3.1`)
+
+- **Baseline Portable Binaries (`CMakeLists.txt`, `src/portable_abi.cpp`, `src/cf_internal.h`):**
+  - Enabling `-DCF_PORTABLE_BINARY=ON` compiles with `-march=x86-64`, statically links `libstdc++` and `libgcc` (eliminating `GLIBCXX_*` runtime mismatches across distros), embeds an rpath for `/run/opengl-driver/lib`, and wraps toolchain-injected `arc4random` (`GLIBC_2.36`) and `__isoc23_strtoul` (`GLIBC_2.38`) symbols so prebuilt archives require only **`GLIBC <= 2.35`** (Ubuntu 22.04+, Debian 12+, Steam Linux Runtime `sniper`, Fedora, openSUSE, Arch/Omarchy, Void, Gentoo, Solus, RHEL 9+).
+  - Driver integer parsing uses `cf_parse_int` / `cf_parse_u64` instead of `atoi` / `strtoull` to avoid C23 `__isoc23_*` symbol redirects on newer GCC/glibc builders.
+  - System Vulkan header discovery verifies `VK_VERSION_1_4` (required by `VkMemoryMapInfo` / `VkMemoryUnmapInfo`) and automatically falls back to Khronos `Vulkan-Headers v1.4.304` via `FetchContent` when system headers are older (e.g., Ubuntu 24.04 LTS) or absent.
+- **Generic Dual-GPU Display Selection (`src/instance.cpp`):**
+  - Prefers Mac Pro 6,1 PCI bus `06:00.0` when present and otherwise selects the first enumerated discrete GPU for WSI display, supporting arbitrary identical dual-RADV AMD pairs with automatic pure-Vulkan transfer fallback outside GFX6 `si_dma` v1.x.
+- **Automated Release Packaging & Zero-Python User Tooling:**
+  - `scripts/package-release.sh` builds `-DCF_PORTABLE_BINARY=ON`, runs `cf-sync-test`, audits ELF dynamic dependencies and `GLIBC` symbol ceilings, strips binaries, and generates versioned/latest tarballs plus `SHA256SUMS` (automated by `.github/workflows/ci.yml` and `.github/workflows/release.yml`).
+  - `scripts/install.sh` (curl-pipe ready), `scripts/d500-cf`, `scripts/d500-cf-doctor`, `scripts/d500-cf-run`, and `scripts/d500-cf-gl` operate without Python, auto-detecting distro packages, 64/32-bit ELF RADV paths, desktop session hooks (`uwsm`, `systemd` `environment.d`, KDE Plasma, X11 `~/.xsessionrc`, OpenRC/runit `~/.profile`, Flatpak Steam), and live Vulkan loader health.
+  - `bench/cf_bench.cpp` resolves `shader.vert.spv` / `shader.frag.spv` relative to `/proc/self/exe` (falling back to `CF_BENCH_SPV_DIR` and `build/`), enabling relocatable benchmark installs in `~/.local/share/d500-crossfire`.

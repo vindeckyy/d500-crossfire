@@ -349,7 +349,7 @@ struct CfDevice {
     std::vector<DeferFencePair> freeDeferFences;
 
     // Recycled HOST_VISIBLE userptr slab pool: caches BOTH (hostPtr, hostSize) AND pinned
-    // (VkDeviceMemory real[0..1]) up to 384 MiB with LRU/FIFO eviction of stale size classes!
+    // (VkDeviceMemory real[0..1]) up to 256 MiB with idle-TTL & sysfs GART pressure trimming!
     // Eliminates BOTH munmap() mmu_notifier storms AND DRM_AMDGPU_GEM_USERPTR / gmc_v6_0 GPUVM
     // page-table unmap/remap churn during match loads and 130k+ asset map unloads!
     struct UserptrPoolEntry {

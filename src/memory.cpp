@@ -17,10 +17,11 @@ uint64_t cf_current_tid() {
 // Hardware Fence-Tracked Non-Stalling Deferred Destruction
 // - HOST_VISIBLE allocations -> isolated page-aligned MADV_DONTFORK RAM imported
 //   independently onto GPU0 and GPU1 via VK_EXT_external_memory_host (zero shared
-//   dma_resv serialization, zero CPU shadow memcpy) and recycled up to 384 MiB
+//   dma_resv serialization, zero CPU shadow memcpy) and recycled up to 256 MiB
 //   in `userptrPool` without redundant host zeroing or GPUVM remap churn.
-// - Non-dedicated DEVICE_LOCAL allocations -> recycled up to 192 MiB per GPU in
-//   `vramPool` once dual-GPU retirement fences signal, with immediate OOM eviction.
+// - Non-dedicated DEVICE_LOCAL allocations -> recycled up to 128 MiB per GPU in
+//   `vramPool` once dual-GPU retirement fences signal, with idle-TTL, live sysfs
+//   VRAM/GART pressure trimming, and immediate OOM eviction.
 // - vkFreeMemory / vkDestroy* in dual-GPU mode -> deferred behind real hardware
 //   fences on BOTH GPUs (32 MiB / 512-item high-water cap protecting Tahiti's
 //   1 GiB GART & 3 GiB VRAM) instead of synchronous vkDeviceWaitIdle stalls.
@@ -854,7 +855,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
             }
             // CRITICAL GCN 1.0 TAHITI STABILITY + PERFORMANCE:
             // Cache BOTH (hostAllocPtr, hostAllocSize) AND pinned (mem->real[0..1]) together in userptrPool
-            // up to 384 MiB (evicting oldest unused startup size classes FIFO only when over cap).
+            // up to 256 MiB (evicting oldest unused startup size classes FIFO only when over cap).
             // Eliminates BOTH munmap() mmu_notifier storms AND DRM_AMDGPU_GEM_USERPTR / gmc_v6_0 GPUVM
             // page-table unmap/remap churn on active 16.25 MiB Unity staging slabs!
             refresh_gpu_mem_pressure(dev, false);

@@ -1,6 +1,7 @@
 # D500-CrossFire (`d500-crossfire`)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/release-v2.3.1-0ea5e9.svg)](https://github.com/vindeckyy/d500-crossfire/releases/tag/v2.3.1)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#quick-start)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.3%20ICD%20v5-red.svg)](#v23-architecture-highlights)
 [![GPUs](https://img.shields.io/badge/fuses-2%C3%97%20AMD%20GCN%201.0-important.svg)](#the-payoff)
@@ -14,31 +15,34 @@ It performs **real hardware dual-GPU rendering** — **Alternate Frame Rendering
 
 ## The payoff
 
-Same two GPUs, same game settings, **~1.9×–2.0× the frames** — measured on this exact
-machine, 1920×1080, stable pure-VRAM rendering + hardware async SDMA (`si_dma`):
+Same two GPUs, same settings, **~1.9×–2.0× real frames** — measured on this machine at 1920×1080 (`cf-bench --fullscreen`, pure GDDR5 VRAM + hardware async `si_dma`):
 
+| GPU-bound (`--iters 128`) | Mid (`--iters 64`) | High-FPS (`--iters 24`) |
+| :---: | :---: | :---: |
+| **1.97×** FPS &nbsp;·&nbsp; **+97%** | **1.94×** FPS &nbsp;·&nbsp; **+94%** | **1.88×** FPS &nbsp;·&nbsp; **+88%** |
+| 32.8 → **64.6 FPS** | 64.9 → **125.9 FPS** | 168.9 → **318.1 FPS** |
+| 30.5 ms → **15.4 ms** p50 *(−49.5%)* | 15.4 ms → **7.9 ms** p50 *(−48.7%)* | 5.92 ms → **3.10 ms** p50 *(−47.6%)* |
+
+| Workload (`cf-bench`, 1080p) | Mode | Single D500 | Both D500s | Avg Frame Time | Median (`p50`) | Speedup |
+| :--- | :---: | ---: | ---: | :---: | :---: | :---: |
+| **GPU-bound** (`--iters 128`) | `AFR` | 32.8 FPS | **64.6 FPS** | 30.5 → **15.5 ms** | **15.4 ms** | **▲ 1.97×** |
+| **Mid** (`--iters 64`) | `AFR` | 64.9 FPS | **125.9 FPS** | 15.4 → **7.9 ms** | **7.9 ms** | **▲ 1.94×** |
+| **High-FPS** (`--iters 24`) | `SFR` | 168.9 FPS | **318.1 FPS** | 5.92 → **3.14 ms** | **3.10 ms** | **▲ 1.88×** |
+
+```mermaid
+xychart-beta
+    title "1080p Raymarcher Throughput (FPS) — Single vs Both FirePro D500s"
+    x-axis ["GPU-bound (iters 128)", "Mid (iters 64)", "High-FPS (iters 24)"]
+    y-axis "Frames per Second (FPS)" 0 --> 350
+    bar [32.8, 64.9, 168.9]
+    bar [64.6, 125.9, 318.1]
 ```
-GPU-bound workload (cf-bench, --iters 128)
-  single D500    ████████████████                32.8 FPS    30.5 ms/frame
-  both D500s     ███████████████████████████████ 64.6 FPS    15.5 ms/frame   ▲ 1.97x (p50 15.4 ms)
 
-Mid workload (--iters 64)
-  single D500    ████████████████                64.9 FPS    15.4 ms/frame
-  both D500s     ███████████████████████████████ 125.9 FPS    7.9 ms/frame   ▲ 1.94x (p50  7.9 ms)
+> *Bar legend: first bar = single D500 · second bar = both D500s (`CrossFire-VK`). Full `AFR`/`SFR`, `--iters 12`, CPU draw-call, and VRAM streaming numbers are in [Measured Benchmarks](#measured-benchmarks-apple-mac-pro-61--dual-firepro-d500-linux-73--mesa-263-radv).*
 
-High-FPS workload (--iters 24)
-  single D500    ████████████████                168.9 FPS   5.92 ms/frame
-  both D500s     ██████████████████████████████  318.1 FPS   3.14 ms/frame   ▲ 1.88x (p50 3.10 ms)
-```
+> **30.5 ms → 15.4 ms** per frame is the difference between a title that stutters around 33 FPS and one that holds ~65 FPS — delivered strictly by *using the second GPU you already own*, with no upscaling, no frame generation, and no lowered settings.
 
-30.5 ms → **15.4 ms** per frame is the difference between a title that stutters
-around 33 FPS and one that holds ~65 FPS. That is a class change, not a tweak —
-and it comes from *using the second GPU you already own*, not from upscaling,
-frame generation, or lowered settings.
-
-A title that is CPU-limited or frame-capped will still sit at ~1.0× no matter
-what the driver does. Every caveat lives in one place: **[Limits &
-compatibility](#limits--compatibility)**.
+A title that is CPU-limited or frame-capped will still sit at ~1.0× no matter what the driver does. Every caveat lives in one place: **[Limits & compatibility](#limits--compatibility)**.
 
 ## Highlights
 
@@ -55,10 +59,15 @@ compatibility](#limits--compatibility)**.
 - **Diagnosable by design.** FPS logged every 10 s with no configuration, per-GPU
   render/copy/idle telemetry on demand, and a one-command `d500-cf-doctor` that
   tells you *why* something is not working.
-- **No root, no daemons, no permanent changes.** User-level install, one file to
-  write and one file to delete. `--uninstall` reverts to stock RADV.
+- **No daemons, no system library overwrites, fully reversible.** Installs cleanly
+  into `~/.local/share/d500-crossfire` and `~/.local/bin`, uses `sudo` only if
+  required distro packages are missing, and `d500-cf uninstall` removes all
+  session hooks, Flatpak overrides, and user files cleanly (never deleting a git
+  checkout).
 
-## Quick start (Any Linux Distro — Zero Source Build Required)
+## Quick start
+
+*Any Linux distro — zero source build required.*
 
 **Runtime requirements:** a 64-bit Linux system with Mesa RADV, `libdrm` (`libdrm_amdgpu`), and **two identical AMD GPUs**. **No compiler, CMake, or `-dev` headers are required** when installing prebuilt releases — and if anything is missing on your distro, `install.sh` detects and installs it automatically.
 
@@ -123,8 +132,9 @@ Inspect exact detected runtime and build package commands on any machine with `.
   # Prebuilt install works directly in ~/.local with zero root or distrobox setup!
   ./scripts/install.sh
   ```
-- **Gentoo / Alpine / Solus / NixOS** (source build auto-handled by `install.sh`):
+- **Gentoo / Alpine / Solus / NixOS** (source build auto-handled by `install.sh`, including required `libx11` / `libxcb` / `wayland` WSI headers):
   Run `./scripts/install.sh --print-deps` to view exact build & runtime package commands for your system.
+- **Immutable OS source-build fallback**: When `--from-source` is requested on an immutable desktop without host compilers, `install.sh` automatically compiles a portable binary inside an ephemeral `podman` Fedora container (if `podman` is available).
 
 </details>
 
@@ -140,19 +150,44 @@ d500-cf doctor      # confirm everything is live and healthy
 | Command | Effect |
 |---|---|
 | `d500-cf status` | Show active GPUs, `si_dma` support, rendering mode, and session status |
-| `d500-cf doctor` | Full health check (`--quiet` for exit code `0`/`1` in scripts) |
-| `d500-cf mode <afr\|sfr\|single>` | Switch default rendering mode across session & Flatpak Steam in one step |
-| `d500-cf run [--sfr] <cmd...>` | Run a single game or Vulkan app on the fused GPU immediately |
-| `d500-cf gl <cmd...>` | Run an OpenGL 4.6 app routed through Mesa Zink on the fused GPU |
-| `d500-cf bench --compare` | Run a 1-GPU (`SINGLE`) vs 2-GPU (`AFR`) FPS scaling comparison |
-| `d500-cf disable` / `d500-cf enable` | Toggle global desktop enablement while keeping `d500-cf run` installed |
-| `d500-cf update` | Update to the latest release or rebuild |
+| `d500-cf doctor` | Full health check (`--quiet` / `-q` for exit code `0`/`1` in scripts; zero Python required) |
+| `d500-cf mode <afr\|sfr\|single>` | Switch default rendering mode across session configs & Flatpak Steam in one step |
+| `d500-cf run [opts] <cmd...>` | Run a single game or Vulkan app on the fused GPU immediately (`--afr`, `--sfr`, `--single`, `--unlock-fps`, `--no-stats`) |
+| `d500-cf gl [opts] <cmd...>` | Run an OpenGL 4.6 app routed through Mesa Zink on the fused GPU |
+| `d500-cf bench --compare` | Run a 1-GPU (`SINGLE`) vs 2-GPU (`AFR`) 1080p FPS scaling comparison |
+| `d500-cf disable` / `d500-cf enable [--mode MODE]` | Toggle global desktop enablement while keeping `d500-cf run` installed |
+| `d500-cf update` | Update to the latest GitHub Release or rebuild from latest source |
 | `d500-cf uninstall` | Remove all session hooks, Flatpak overrides, and installed user files |
-| `./scripts/install.sh -y` | Non-interactive automatic install (auto-installs missing distro packages) |
-| `./scripts/install.sh --from-source` | Force a native local C++20/LTO compile instead of prebuilt binary |
-| `./scripts/install.sh --local-only` | Install driver & `d500-cf` wrappers without global session hooks |
-| `./scripts/install.sh --print-deps` | Print detected distro runtime & build package commands without `sudo` |
-| `./scripts/install.sh --check` | Verify binary/build, ABI linkage, and unit tests without changing files |
+
+<details>
+<summary><strong>Full <code>install.sh</code> flag reference</strong></summary>
+
+| Flag | Effect |
+|---|---|
+| `--prebuilt` | Use prebuilt binary only (never compile from source) |
+| `--from-source`, `--build` | Force a native local C++20/LTO compile (auto-installs build deps if missing) |
+| `--portable` | Pass `-DCF_PORTABLE_BINARY=ON` when compiling from source |
+| `--tarball <file.tar.gz>` | Install from a downloaded local release archive |
+| `--version <vX.Y.Z>` | Install a specific GitHub Release tag instead of `latest` |
+| `--update` | Update an existing installation to the latest release or source |
+| `--in-place` | Point session hooks directly at this git checkout instead of `~/.local` |
+| `--mode <afr\|sfr\|single>` | Set default rendering mode (default: `afr`) |
+| `--local-only`, `--no-global` | Install driver & `d500-cf` wrappers without global session hooks |
+| `--enable-only` | Enable or refresh global session hooks for an existing install |
+| `--disable-session` | Remove global session hooks while keeping installed driver files |
+| `--prefix <dir>` | Custom install prefix (default: `~/.local/share/d500-crossfire`) |
+| `--bin-dir <dir>` | Custom CLI symlink directory (default: `~/.local/bin`) |
+| `--install-deps` | Force distro package installation even if runtime libraries are already present |
+| `--no-install-deps` | Never invoke system package managers (check & report only) |
+| `-y`, `--yes` | Automatic yes to package installation & permission prompts |
+| `--non-interactive` | Never prompt on `/dev/tty` (accepts safe defaults) |
+| `--print-deps` | Print detected distro runtime, build & 32-bit package commands without `sudo` |
+| `--check` | Verify binary/build, ABI linkage, and unit tests without modifying user files |
+| `--force` | Proceed even if fewer than 2 identical AMD GPUs are detected |
+| `--uninstall` | Remove session hooks, Flatpak overrides, and installed user files |
+| `-v`, `--verbose` | Stream full compiler and package-manager output |
+
+</details>
 
 To try it on one Steam game without enabling it globally, set Steam Launch Options to:
 
@@ -263,10 +298,21 @@ All numbers below are measured on the **100% stable shipping Tahiti configuratio
 ## Building from Source
 
 ### Dependencies
-- C++20 compiler (`g++` or `clang++`), `cmake` (≥ 3.16), `python3`
-- Mesa RADV (`vulkan-radeon` / `mesa-vulkan-drivers` / `libvulkan_radeon` / `mesa-vulkan-ati`, plus optional 32-bit RADV for 32-bit games) and `libdrm` (`libdrm_amdgpu`)
-- `vulkan-headers` (optional — CMake finds system/SDK/NixOS headers or automatically fetches Khronos `Vulkan-Headers` if not installed)
-- Optional (for `cf-bench` & `cf-unity-stress`): `glslc` (`shaderc`) **or** `glslangValidator` (`glslang` / `glslang-tools`), `libxcb` dev headers, and Vulkan loader (`libvulkan`)
+- C++20 compiler (`g++` or `clang++`), `cmake` (≥ 3.16), `python3`, `git` (only if `FetchContent` needs to download Vulkan headers)
+- Mesa RADV (`vulkan-radeon` / `mesa-vulkan-drivers` / `libvulkan_radeon` / `mesa-vulkan-ati`, plus optional 32-bit RADV for 32-bit games) and `libdrm` (`libdrm_amdgpu` dev headers)
+- WSI development headers required by `vulkan.h`: `libx11-dev` (`libX11-devel`), `libxcb1-dev` (`libxcb-devel`), and `libwayland-dev` (`wayland-devel`)
+- `vulkan-headers` + `vk.xml` (**Vulkan 1.4+**, optional — CMake automatically fetches Khronos `Vulkan-Headers v1.4.304` when system headers are missing or older, e.g., Ubuntu 24.04 LTS's Vulkan 1.3 package)
+- Optional (for `cf-bench` & `cf-unity-stress`): `glslc` (`shaderc`) **or** `glslangValidator` (`glslang` / `glslang-tools`), `vulkan-loader` (`libvulkan-dev` / `vulkan-loader-devel`)
+
+### CMake Options
+
+| Option | Default | Description |
+|---|---|---|
+| `BUILD_BENCH` | `ON` | Build `cf-bench` + SPIR-V shaders when `glslc`/`glslangValidator`, `xcb`, and `libvulkan` are available |
+| `BUILD_TESTING` | `ON` (via `CTest`) | Build GPU-independent `cf-sync-test` (`ctest`), plus opt-in `cf-queue-sync` / `cf-unity-stress` targets |
+| `CF_PORTABLE_BINARY` | `OFF` | Target baseline `x86-64`, statically link `libstdc++`/`libgcc`, and enable `GLIBC <= 2.35` linker shims (`src/portable_abi.cpp`) |
+| `VK_HEADERS_DIR` | *(auto)* | Override path to Vulkan-Headers `include/` directory |
+| `VK_XML_PATH` | *(auto)* | Override path to Khronos `vk.xml` registry file |
 
 ### Build
 ```bash
@@ -279,7 +325,7 @@ This builds `build/libvulkan_d500_crossfire.so`, generates `d500_crossfire_icd.j
 
 To build and verify a portable prebuilt release tarball (`GLIBC <= 2.35`, baseline `x86-64`, statically linked `libstdc++`/`libgcc`, `SHA256SUMS`) for distribution or GitHub Releases:
 ```bash
-./scripts/package-release.sh
+./scripts/package-release.sh [--version vX.Y.Z] [--out-dir dist]
 ```
 Pushing any `v*` tag (or running the **Release Prebuilt Binaries** GitHub Actions workflow) builds, symbol-audits, tests, and publishes the prebuilt archives to GitHub Releases automatically.
 
@@ -313,7 +359,7 @@ D500_CF_MODE=afr ./scripts/d500-cf-run ./build/cpu_draw_bench --draws 4000 --fra
 D500_CF_MODE=afr ./scripts/d500-cf-run ./build/alloc_free_stress
 ```
 
-Look for `Checked dual-GPU queue submission enabled` in stderr or Unity's `Player.log` to confirm the running build. A `Device lost during` message identifies the failed operation, physical GPU, and underlying Vulkan result. An abrupt system restart can prevent the final message from reaching disk.
+Look for `Checked dual-GPU queue submission enabled (sequential)` (or `(parallel)` on non-Tahiti GPUs with `D500_CF_ASYNC_SUBMIT=1`) in stderr or Unity's `Player.log` to confirm the running build. A `Device lost during` message identifies the failed operation, physical GPU, and underlying Vulkan result. An abrupt system restart can prevent the final message from reaching disk.
 
 ---
 
@@ -322,23 +368,26 @@ Look for `Checked dual-GPU queue submission enabled` in stderr or Unity's `Playe
 ### Run a Single App or Game
 ```bash
 # Verify the virtual dual-GPU device (D500_CF_FORCE_ALL=1 overrides vulkaninfo's SINGLE-mode utility bypass)
-D500_CF_FORCE_ALL=1 ./scripts/d500-cf-run vulkaninfo --summary
+D500_CF_FORCE_ALL=1 d500-cf run vulkaninfo --summary
 
-# Run a Vulkan app in AFR (default) or SFR mode
+# Run a Vulkan app in AFR (default) or SFR mode with optional wrapper flags
 # (not sure which? see "Choosing a mode" above for measured trade-offs)
-./scripts/d500-cf-run vkcube --present_mode 0
-D500_CF_MODE=sfr ./scripts/d500-cf-run vkcube --present_mode 0
+d500-cf run vkcube --present_mode 0
+d500-cf run --sfr --unlock-fps --no-stats vkcube --present_mode 0
 
 # Run an OpenGL 4.6 app routed through Mesa Zink (MESA_LOADER_DRIVER_OVERRIDE=zink) -> CrossFire-VK
-./scripts/d500-cf-gl glxgears
+d500-cf gl glxgears
 ```
+> When running directly from an uninstalled git checkout, replace `d500-cf run` / `d500-cf gl` with `./scripts/d500-cf-run` / `./scripts/d500-cf-gl`.
+
+Wrapper flags supported by `d500-cf-run` (and `d500-cf run` / `d500-cf gl`): `--mode <afr|sfr|single>`, `--afr`, `--sfr`, `--single`, `--unlock-fps` (`--immediate`), `--stats`, and `--no-stats` (`--quiet`). Place wrapper flags before the command (or use `--` before a command with its own flags).
 
 ### Steam Launch Options
-If you ran `./scripts/install.sh` and logged out and back in, **no Steam launch options are required** (`D500_CF_MODE=afr` and `D500_CF_PACE=1` are already active session-wide; remember to use **Proton 9.0** / DXVK 2.x for DX8–11 titles).
+If you ran `install.sh` and logged out and back in, **no Steam launch options are required** (`D500_CF_MODE=afr` and `D500_CF_PACE=1` are already active session-wide; remember to use **Proton 9.0** / DXVK 2.x for DX8–11 titles).
 
-If you did *not* enable the driver globally (or if a Steam `pressure-vessel` container cannot see your manifest path), wrap the game command:
+If you installed with `--local-only` (or if a Steam `pressure-vessel` container cannot see your session manifest), wrap the game command:
 ```bash
-/path/to/d500-crossfire/scripts/d500-cf-run %command%
+~/.local/bin/d500-cf-run %command%
 ```
 To override VSync (unlock FPS) or select `sfr` / `single` per game:
 ```bash
@@ -346,11 +395,11 @@ D500_CF_PRESENT_MODE=immediate %command%
 D500_CF_MODE=sfr %command%
 ```
 
-**Flatpak Steam (`com.valvesoftware.Steam`)**: Flatpak sandboxes `$HOME` by default, so grant read-only access to your build directory and pass the ICD manifest into the Flatpak environment once:
+**Flatpak Steam (`com.valvesoftware.Steam`)**: `install.sh` and `d500-cf mode` **automatically configure and update** Flatpak Steam overrides when Flatpak Steam is detected. If you need to apply it manually (or point at a git checkout):
 ```bash
 flatpak override --user \
-  --filesystem="/full/path/to/d500-crossfire:ro" \
-  --env=VK_DRIVER_FILES="/full/path/to/d500-crossfire/d500_crossfire_icd.json:/full/path/to/d500-crossfire/build/radeon_icd_i386.json" \
+  --filesystem="$HOME/.local/share/d500-crossfire:ro" \
+  --env=VK_DRIVER_FILES="$HOME/.local/share/d500-crossfire/d500_crossfire_icd.json:$HOME/.local/share/d500-crossfire/radeon_icd_i386.json" \
   --env=NODEVICE_SELECT=1 \
   --env=MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1 \
   --env=D500_CF_MODE=afr \
@@ -360,15 +409,18 @@ flatpak override --user \
 
 ### Run the Built-In Benchmark
 ```bash
-D500_CF_MODE=single ./scripts/d500-cf-run ./build/cf-bench --fullscreen --iters 128 --frames 160
-D500_CF_MODE=afr    ./scripts/d500-cf-run ./build/cf-bench --fullscreen --iters 128 --frames 160
-D500_CF_MODE=sfr    ./scripts/d500-cf-run ./build/cf-bench --fullscreen --iters 128 --frames 160
+# Quick 1-GPU (SINGLE) vs 2-GPU (AFR) comparison (works with prebuilt installs too!)
+d500-cf bench --compare
+
+# Custom parameters (flags: --width, --height, --iters, --frames, --warmup, --lag, --fixed-time, --fullscreen, --gpu, --spv-dir)
+d500-cf run --afr ./build/cf-bench --fullscreen --iters 128 --frames 160
+d500-cf run --sfr ./build/cf-bench --fullscreen --iters 128 --frames 160
 ```
 
 ### Global Desktop Enablement (Optional)
-Export `VK_DRIVER_FILES` in your session environment (for example `~/.config/uwsm/env.d/50-d500-crossfire` on Hyprland/Omarchy or `~/.config/environment.d/`):
+Use `d500-cf enable [--mode afr|sfr|single]` and `d500-cf disable` to toggle global session hooks automatically (`uwsm`, `systemd` `environment.d`, KDE Plasma, X11 `~/.xsessionrc`, OpenRC/runit `~/.profile`, and Flatpak Steam), or export manually:
 ```bash
-export VK_DRIVER_FILES="/path/to/d500-crossfire/d500_crossfire_icd.json:/path/to/d500-crossfire/radeon_icd_i386.json"
+export VK_DRIVER_FILES="$HOME/.local/share/d500-crossfire/d500_crossfire_icd.json:$HOME/.local/share/d500-crossfire/radeon_icd_i386.json"
 export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
 export NODEVICE_SELECT=1
 export MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1
@@ -416,6 +468,20 @@ export D500_CF_STATS=0
 > **Lab-Only Tahiti Hardware Guard Overrides (Do Not Enable on Mac Pro 6,1 / GCN 1.0 Tahiti):**
 > `D500_CF_FORCE_TAHITI_DIRECT_PEER=1` and `D500_CF_FORCE_TAHITI_ASYNC_SUBMIT=1` exist solely for kernel/hardware fault reproduction probes (`src/swapchain.cpp`, `src/instance.cpp`). On Tahiti (`0x6780..0x679f`), coherent-snooped PCIe CB/CMASK writes and concurrent dual-GPU `DRM_IOCTL_AMDGPU_CS` on shared `current->mm` `USERPTR` pages trigger PCIe completion timeouts and Apple SMC `MSSD=-2` hard resets. Leave both unset (`0`).
 
+### Installer, CLI & Packaging Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `D500_CF_PREFIX` | *(auto)* | Override installed driver prefix lookup for `d500-cf` and `d500-cf-run`. |
+| `D500_CF_REPO` | `vindeckyy/d500-crossfire` | GitHub `owner/repo` used by `install.sh` when fetching releases or source archives. |
+| `D500_CF_BRANCH` | `main` | Branch name used by `install.sh` when falling back to a source archive download. |
+| `D500_CF_RELEASE_BASE_URL` | *(GitHub Releases)* | Override base URL (e.g. local mirror or `file://` path) for prebuilt tarball + `SHA256SUMS`. |
+| `D500_CF_SKIP_LIVE_SESSION` | `0` | `1` prevents `install.sh` from touching live `systemctl --user`, D-Bus, or Flatpak state. |
+| `CF_BENCH_SPV_DIR` | *(auto relative to binary)* | Override directory containing `shader.vert.spv` and `shader.frag.spv` for `cf-bench`. |
+| `CF_MAX_GLIBC_MINOR` | `35` | Maximum allowed `GLIBC_2.x` symbol version enforced by `scripts/package-release.sh`. |
+
+> **Automatic RADV safety variables:** On initialization, `src/icd_entry.cpp` automatically appends `zerovram` to `RADV_DEBUG` and sets `radv_wait_for_vm_map_updates=true` (if unset) to guarantee zero-cleared VRAM BOs and synchronous GPUVM map updates on GCN 1.0 Tahiti. Any resulting Mesa notice (`RADV_DEBUG=zerovram is deprecated` or `radv_wait_for_vm_map_updates overridden by environment`) is expected and harmless.
+
 ---
 
 ## Limits & compatibility
@@ -437,9 +503,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 ## Repository Structure
 
 ```
-├── ARCHITECTURE.md           # Full v2.3 architecture, hardware SDMA findings & safety model
 ├── .github/workflows/        # Automated CI & prebuilt GitHub Release workflows (ci.yml, release.yml)
-├── ARCHITECTURE.md           # Full v2.3 architecture, hardware SDMA findings & safety model
+├── ARCHITECTURE.md           # Full v2.3.1 architecture, hardware SDMA findings & safety model
 ├── CMakeLists.txt            # Cross-distro CMake build (portable static-stdlib mode, LTO, auto Vulkan-Headers)
 ├── shell.nix                 # Ready-to-use NixOS build & runtime development shell
 ├── d500_crossfire_icd.json.in# Template for generated 64-bit ICD manifest
@@ -475,7 +540,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 
 ## Troubleshooting
 
-Start with `./scripts/d500-cf-doctor` — it checks all of the below automatically.
+Start with `d500-cf doctor` (or `./scripts/d500-cf-doctor` from a checkout) — it requires no Python and checks all of the below automatically (including querying the fused `AFR`/`SFR` device with `D500_CF_FORCE_ALL=1`).
 
 **`vulkaninfo` says `CrossFire-VK SINGLE` even though `D500_CF_MODE=afr`.**
 That is intentional: `vulkaninfo` (along with `Hyprland`, `Xwayland`, `steam`,
@@ -487,14 +552,16 @@ your configured dual-GPU mode.
 
 **`vulkaninfo` still shows stock RADV / the game ignores the driver.**
 The ICD manifest must point at a library that exists. Check with
-`./scripts/d500-cf-doctor`, or directly:
-`python3 -c 'import json;print(json.load(open("d500_crossfire_icd.json"))["ICD"]["library_path"])'`.
-If you moved the build directory, regenerate the manifest or re-run `install.sh`.
+`d500-cf doctor`, or directly:
+`cat ~/.local/share/d500-crossfire/d500_crossfire_icd.json` (or `d500_crossfire_icd.json`
+in a git checkout). If you moved the install or build directory, re-run
+`d500-cf update` or `install.sh`.
 
 **Enabled it globally but a game still uses stock RADV.** Steam's
 `SteamLinuxRuntime` (pressure-vessel) rewrites `VK_DRIVER_FILES` into its own
 override namespace. If the manifest is not reachable there, use the wrapper
-(`scripts/d500-cf-run %command%`) as the launch option instead.
+(`~/.local/bin/d500-cf-run %command%` or `/path/to/d500-crossfire/scripts/d500-cf-run %command%`)
+as the Steam launch option instead.
 
 **Laggy and stuttery even though the FPS number looks fine.** This is frame
 pacing, not throughput: frames arrive in bursts. `D500_CF_PACE` must be `1`
@@ -539,6 +606,11 @@ DXVK 3 cannot use the fused device at all.
 **Screen goes black, artefacts, or the machine hard-reboots.** Stop and read the
 next section. Do not set `D500_CF_DIRECT_PEER=1`; that path is disabled on Tahiti
 precisely because it trips the Apple SMC reset.
+
+**Harmless Mesa warnings on stderr (`RADV_DEBUG=zerovram is deprecated`, `radv_wait_for_vm_map_updates overridden`).**
+`src/icd_entry.cpp` intentionally enables both options so newly allocated VRAM BOs
+are zero-cleared and GPUVM page-table updates complete synchronously on GCN 1.0
+Tahiti before cross-GPU `USERPTR` / `SYNC_FD` submissions run. No action is needed.
 
 **Investigating a crash / silent reboot.** The driver logs
 `FPS [mode] N (M ms/frame)` every 10 s by default, and `D500_CF_STATS=1` gives a
