@@ -933,10 +933,46 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateDescriptorSets(
         ds->real[0] = raw0[i];
         ds->real[1] = raw1[i];
         ds->pool = dp;
+        ds->poolIndex = (uint32_t)dp->allocated.size();
         dp->allocated.push_back(ds);
         pDescriptorSets[i] = reinterpret_cast<VkDescriptorSet>(ds);
     }
     return VK_SUCCESS;
+}
+
+// Wait ONLY for the specific descriptor sets being mutated or freed — NEVER
+// false-stall on unrelated sets sharing the same VkDescriptorPool! In Unity 6,
+// dynamic per-frame sets and static material sets share large VkDescriptorPools
+// after asset unloads; pool-wide waiting called vkQueueWaitIdle on the peer GPU
+// every frame, collapsing 2x parallel AFR (~180 FPS) to 1x serialized (~96 FPS).
+static bool wait_descriptor_sets_idle(CfDevice* dev, CfDescriptorSet* const* sets, uint32_t count) {
+    if (!dev || !dev->hasPeer || dev->mode == CfMode::SINGLE || count == 0) return true;
+    CfQueue* q = nullptr;
+    uint64_t maxSer0 = 0, maxSer1 = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        CfDescriptorSet* ds = sets[i];
+        if (!ds) continue;
+        CfQueue* dsq = ds->lastQueue.load(std::memory_order_acquire);
+        if (!dsq) continue;
+        uint64_t s0 = ds->lastSubmitSerial[0].load(std::memory_order_acquire);
+        uint64_t s1 = ds->lastSubmitSerial[1].load(std::memory_order_acquire);
+        const bool busy0 = (s0 > 0) && (dsq->completedSerial[0].load(std::memory_order_acquire) < s0);
+        const bool busy1 = (s1 > 0) && (dsq->completedSerial[1].load(std::memory_order_acquire) < s1);
+        if (!busy0 && !busy1) continue;
+        if (!q || dsq == q) {
+            q = dsq;
+            if (busy0 && s0 > maxSer0) maxSer0 = s0;
+            if (busy1 && s1 > maxSer1) maxSer1 = s1;
+        } else {
+            if (!cf_wait_queue_serial_done(dev, dsq, busy0 ? s0 : 0, busy1 ? s1 : 0))
+                return false;
+        }
+    }
+    if (q && (maxSer0 > 0 || maxSer1 > 0)) {
+        if (!cf_wait_queue_serial_done(dev, q, maxSer0, maxSer1))
+            return false;
+    }
+    return true;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkFreeDescriptorSets(
@@ -944,22 +980,32 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkFreeDescriptorSets(
     uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* dp = reinterpret_cast<CfDescriptorPool*>(descriptorPool);
-    if (!cf_wait_for_reuse(dev, dp)) return VK_ERROR_DEVICE_LOST;
     CfArena arena;
+    auto** cfSets = arena.alloc<CfDescriptorSet*>(descriptorSetCount);
     VkDescriptorSet* raw0 = arena.alloc<VkDescriptorSet>(descriptorSetCount);
     VkDescriptorSet* raw1 = arena.alloc<VkDescriptorSet>(descriptorSetCount);
     for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+        cfSets[i] = reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]);
         raw0[i] = cf_unwrap_handle(pDescriptorSets[i], 0);
         raw1[i] = cf_unwrap_handle(pDescriptorSets[i], 1);
     }
+    if (!wait_descriptor_sets_idle(dev, cfSets, descriptorSetCount)) return VK_ERROR_DEVICE_LOST;
     VkResult r0 = dev->radv[0].vkFreeDescriptorSets(dev->real[0], dp->real[0], descriptorSetCount, raw0);
     VkResult r1 = dev->radv[1].vkFreeDescriptorSets(dev->real[1], dp->real[1], descriptorSetCount, raw1);
     {
         std::lock_guard<std::mutex> lock(dp->mutex);
         for (uint32_t i = 0; i < descriptorSetCount; ++i) {
-            auto* ds = reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]);
+            auto* ds = cfSets[i];
             if (!ds) continue;
-            dp->allocated.erase(std::remove(dp->allocated.begin(), dp->allocated.end(), ds), dp->allocated.end());
+            uint32_t idx = ds->poolIndex;
+            if (idx < dp->allocated.size() && dp->allocated[idx] == ds) {
+                CfDescriptorSet* back = dp->allocated.back();
+                dp->allocated[idx] = back;
+                if (back) back->poolIndex = idx;
+                dp->allocated.pop_back();
+            } else {
+                dp->allocated.erase(std::remove(dp->allocated.begin(), dp->allocated.end(), ds), dp->allocated.end());
+            }
             delete ds;
         }
     }
@@ -970,32 +1016,24 @@ VKAPI_ATTR void VKAPI_CALL cf_vkUpdateDescriptorSets(
     VkDevice device, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites,
     uint32_t descriptorCopyCount, const VkCopyDescriptorSet* pDescriptorCopies) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
-    // An update rewrites GPU-visible descriptor memory on both cards. Reset and
-    // Free both wait for reuse before touching it; updates did not, so an
-    // application could recycle a set the GPU was still fetching. A streaming
-    // title does exactly that on asset loads, which is when this machine dies.
-    if (cf_get_config().desc_reuse_wait) {
-        CfDescriptorPool* seen[8];
-        int nSeen = 0;
-        auto gate = [&](CfDescriptorSet* ds) -> bool {
-            if (!ds || !ds->pool) return true;
-            for (int i = 0; i < nSeen; ++i)
-                if (seen[i] == ds->pool) return true;
-            if (!cf_wait_for_reuse(dev, ds->pool)) return false;
-            if (nSeen < 8) seen[nSeen++] = ds->pool;
-            return true;
-        };
-        for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
-            if (!gate(reinterpret_cast<CfDescriptorSet*>(pDescriptorWrites[i].dstSet))) {
-                dev->lost.store(true, std::memory_order_relaxed);
-                return;
-            }
-        }
+    // Gate exclusively on the individual CfDescriptorSet(s) being overwritten or copied —
+    // never on the entire CfDescriptorPool, which would serialize GPU0 and GPU1 whenever
+    // Frame N and Frame N+1 update distinct descriptor sets from the same shared pool!
+    if (cf_get_config().desc_reuse_wait && dev->hasPeer && dev->mode != CfMode::SINGLE) {
+        CfDescriptorSet* stackSets[32];
+        const uint32_t maxSets = descriptorWriteCount + descriptorCopyCount * 2;
+        CfArena gateArena;
+        CfDescriptorSet** sets = (maxSets <= 32) ? stackSets : gateArena.alloc<CfDescriptorSet*>(maxSets);
+        uint32_t nSets = 0;
+        for (uint32_t i = 0; i < descriptorWriteCount; ++i)
+            sets[nSets++] = reinterpret_cast<CfDescriptorSet*>(pDescriptorWrites[i].dstSet);
         for (uint32_t i = 0; i < descriptorCopyCount; ++i) {
-            if (!gate(reinterpret_cast<CfDescriptorSet*>(pDescriptorCopies[i].dstSet))) {
-                dev->lost.store(true, std::memory_order_relaxed);
-                return;
-            }
+            sets[nSets++] = reinterpret_cast<CfDescriptorSet*>(pDescriptorCopies[i].srcSet);
+            sets[nSets++] = reinterpret_cast<CfDescriptorSet*>(pDescriptorCopies[i].dstSet);
+        }
+        if (!wait_descriptor_sets_idle(dev, sets, nSets)) {
+            dev->lost.store(true, std::memory_order_relaxed);
+            return;
         }
     }
     // Only track sampled/storage RT images when hazard tracking or stats telemetry is active
@@ -1154,6 +1192,13 @@ VKAPI_ATTR void VKAPI_CALL cf_vkUpdateDescriptorSetWithTemplate(
     VkDevice device, VkDescriptorSet descriptorSet,
     VkDescriptorUpdateTemplate descriptorUpdateTemplate, const void* pData) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* ds = reinterpret_cast<CfDescriptorSet*>(descriptorSet);
+    if (cf_get_config().desc_reuse_wait && dev->hasPeer && dev->mode != CfMode::SINGLE && ds) {
+        if (!wait_descriptor_sets_idle(dev, &ds, 1)) {
+            dev->lost.store(true, std::memory_order_relaxed);
+            return;
+        }
+    }
     auto* tpl = reinterpret_cast<CfDescriptorUpdateTemplate*>(descriptorUpdateTemplate);
     CfArena arena;
     for (int g = 0; g < 2; ++g) {
@@ -1350,7 +1395,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkSetPrivateData(
     if (!privateDataSlot) return VK_SUCCESS;
     auto* slot = reinterpret_cast<CfPrivateDataSlot*>(privateDataSlot);
     std::lock_guard<std::mutex> lk(slot->mutex);
-    slot->values[objectHandle] = data;
+    if (data == 0) slot->values.erase(objectHandle);
+    else           slot->values[objectHandle] = data;
     return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkSetPrivateDataEXT(

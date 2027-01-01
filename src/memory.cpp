@@ -1,9 +1,16 @@
 #include "cf_internal.h"
 #include "cf_unwrap_gen.h"
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <algorithm>
 #include <bit>
+
+uint64_t cf_current_tid() {
+    thread_local uint64_t tl_tid = (uint64_t)syscall(SYS_gettid);
+    return tl_tid;
+}
 
 // =============================================================================
 // CrossFire-VK v2.3 Zero-Serialization Dual-GPU Memory Manager, Slab Pools &
@@ -83,12 +90,58 @@ static size_t align_page(VkDeviceSize sz) {
 
 // Tight size classes (16 KB .. 64 MB, 256 KB granularity above 2 MB so 16 MB+4 KB slabs
 // stay 16.25 MB instead of 24 MB!): pools BOTH (hostPtr, hostSize) AND pinned dual-GPU
-// (VkDeviceMemory real[0..1]) up to 384 MB (zero vkFreeMemory/munmap churn during gameplay & 130k map unloads!).
+// (VkDeviceMemory real[0..1]) up to 256 MiB USERPTR / 128 MiB VRAM with automatic idle-frame
+// TTL expiry and live sysfs VRAM/GART high-water trimming (preventing 3 GiB VRAM / 1 GiB GART
+// RADV global_bo_list overcommit & TTM eviction thrashing across multi-hour game sessions!).
 static constexpr size_t kMinUserptrPoolBucket = 16ull * 1024ull;
 static constexpr size_t kMaxUserptrEntryBytes = 64ull * 1024ull * 1024ull;
-static constexpr size_t kMaxUserptrPoolBytes  = 384ull * 1024ull * 1024ull;
+static constexpr size_t kMaxUserptrPoolBytes  = 256ull * 1024ull * 1024ull;
 static constexpr size_t kMaxVramEntryBytes    = 32ull * 1024ull * 1024ull;
-static constexpr size_t kMaxVramPoolBytes     = 192ull * 1024ull * 1024ull;
+static constexpr size_t kMaxVramPoolBytes     = 128ull * 1024ull * 1024ull;
+static constexpr uint64_t kVramPoolIdleFrames    = 240;  // ~2s @ 120 FPS: keeps active streaming hot, frees dead match slabs
+static constexpr uint64_t kUserptrPoolIdleFrames = 1200; // ~10s @ 120 FPS: keeps Unity upload rings hot, unpins stale GART slabs
+
+static uint64_t read_sysfs_u64(const char* path) {
+    if (!path || !path[0]) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[48]{};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    return (uint64_t)std::strtoull(buf, nullptr, 10);
+}
+
+static void refresh_gpu_mem_pressure(CfDevice* dev, bool forceNow) {
+    if (!dev || !dev->physDev) return;
+    const uint64_t nowNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const uint64_t prevNs = dev->lastMemPressureCheckNs.load(std::memory_order_relaxed);
+    if (!forceNow && prevNs != 0 && (nowNs - prevNs) < 250000000ull) return; // at most 4 Hz
+    dev->lastMemPressureCheckNs.store(nowNs, std::memory_order_relaxed);
+
+    const auto* pd = dev->physDev;
+    bool vramHigh = false;
+    bool gartHigh = false;
+    const int gCount = pd->hasPeer ? 2 : 1;
+    for (int g = 0; g < gCount; ++g) {
+        if (pd->vramTotalBytes[g] > 0) {
+            const uint64_t vramUsed = read_sysfs_u64(pd->sysfsVramUsedPath[g]);
+            // Trigger above 78% total VRAM (e.g. >2,396 MiB on 3,072 MiB D500, leaving >675 MiB
+            // headroom before TTM ever evicts active textures out of 240 GB/s GDDR5 into PCIe GTT).
+            if (vramUsed > (pd->vramTotalBytes[g] * 78ull) / 100ull)
+                vramHigh = true;
+        }
+        if (pd->isTahiti) {
+            const uint64_t gttUsed = read_sysfs_u64(pd->sysfsGttUsedPath[g]);
+            // Tahiti's hardware PCIe GART aperture is 1,024 MiB total; trim above 608 MiB.
+            if (gttUsed > 608ull * 1024ull * 1024ull)
+                gartHigh = true;
+        }
+    }
+    dev->vramPressureHigh.store(vramHigh, std::memory_order_relaxed);
+    dev->gartPressureHigh.store(gartHigh, std::memory_order_relaxed);
+}
 
 static size_t round_userptr_pool_size(size_t alignedSz) {
     if (alignedSz <= kMinUserptrPoolBucket) return kMinUserptrPoolBucket;
@@ -164,6 +217,55 @@ void cf_trim_vram_pool(CfDevice* dev, size_t targetMaxBytes) {
     }
     for (auto& e : evicted) {
         destroy_vram_pool_entry(dev, e);
+    }
+}
+
+void cf_maintenance_trim_pools(CfDevice* dev, bool aggressiveUnload) {
+    if (!dev || dev->lost.load()) return;
+    refresh_gpu_mem_pressure(dev, aggressiveUnload);
+    const bool vramHigh = dev->vramPressureHigh.load(std::memory_order_relaxed);
+    const bool gartHigh = dev->gartPressureHigh.load(std::memory_order_relaxed);
+    const uint64_t curFrame = dev->frameCounter.load(std::memory_order_relaxed);
+
+    if (aggressiveUnload || vramHigh) {
+        cf_trim_vram_pool(dev, 0);
+    } else {
+        std::vector<CfDevice::VramPoolEntry> expiredVram;
+        {
+            std::lock_guard<std::mutex> lk(dev->vramPoolMutex);
+            auto it = dev->vramPool.begin();
+            while (it != dev->vramPool.end()) {
+                if (curFrame > it->retiredFrame && (curFrame - it->retiredFrame) > kVramPoolIdleFrames) {
+                    dev->vramPoolBytes = (dev->vramPoolBytes >= it->allocSize) ? (dev->vramPoolBytes - it->allocSize) : 0;
+                    expiredVram.push_back(*it);
+                    it = dev->vramPool.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& e : expiredVram) destroy_vram_pool_entry(dev, e);
+    }
+
+    if (gartHigh) {
+        cf_trim_userptr_pool(dev, 32ull * 1024ull * 1024ull);
+    } else {
+        const uint64_t maxIdle = aggressiveUnload ? 60ull : kUserptrPoolIdleFrames;
+        std::vector<CfDevice::UserptrPoolEntry> expiredUptr;
+        {
+            std::lock_guard<std::mutex> lk(dev->userptrPoolMutex);
+            auto it = dev->userptrPool.begin();
+            while (it != dev->userptrPool.end()) {
+                if (curFrame > it->retiredFrame && (curFrame - it->retiredFrame) > maxIdle) {
+                    dev->userptrPoolBytes = (dev->userptrPoolBytes >= it->hostSize) ? (dev->userptrPoolBytes - it->hostSize) : 0;
+                    expiredUptr.push_back(*it);
+                    it = dev->userptrPool.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& e : expiredUptr) destroy_userptr_pool_entry(dev, e);
     }
 }
 
@@ -631,6 +733,29 @@ bool cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_
     uint64_t needed[2] = {ser0, ser1};
     for (int g = 0; g < 2; ++g) {
         if (needed[g] > 0 && q->completedSerial[g].load(std::memory_order_acquire) < needed[g]) {
+            // If an active deferred-retirement fence already covers `needed[g]`, wait ONLY up
+            // to that fence rather than draining newer pipelined frames with vkQueueWaitIdle!
+            VkFence coverFence = VK_NULL_HANDLE;
+            uint64_t coverSerial = 0;
+            {
+                std::lock_guard<std::mutex> dl(dev->deferMutex);
+                for (const auto& b : dev->activeDeferBatches) {
+                    if (b.queue == q && b.serial[g] >= needed[g] && b.fence[g]) {
+                        coverFence = b.fence[g];
+                        coverSerial = b.serial[g];
+                        break;
+                    }
+                }
+            }
+            if (coverFence) {
+                VkResult r = dev->radv[g].vkWaitForFences(dev->real[g], 1, &coverFence, VK_TRUE, UINT64_MAX);
+                if (r != VK_SUCCESS) {
+                    cf_device_lost(dev, "wait before reuse", g, r);
+                    return false;
+                }
+                cf_advance_queue_completed_serial(q, g, coverSerial);
+                continue;
+            }
             uint64_t curSub = q->submitSerial[g].load(std::memory_order_acquire);
             VkResult r = dev->radv[g].vkQueueWaitIdle(q->real[g]);
             if (r != VK_SUCCESS) {
@@ -732,15 +857,19 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
             // up to 384 MiB (evicting oldest unused startup size classes FIFO only when over cap).
             // Eliminates BOTH munmap() mmu_notifier storms AND DRM_AMDGPU_GEM_USERPTR / gmc_v6_0 GPUVM
             // page-table unmap/remap churn on active 16.25 MiB Unity staging slabs!
+            refresh_gpu_mem_pressure(dev, false);
+            const size_t effUserptrCap = dev->gartPressureHigh.load(std::memory_order_relaxed)
+                ? (32ull * 1024ull * 1024ull)
+                : kMaxUserptrPoolBytes;
             if (mem->isUserptrShared && !mem->appImportedHostPtr &&
                 mem->hostAllocPtr && mem->real[0] && mem->real[1] &&
                 mem->hostAllocSize <= kMaxUserptrEntryBytes &&
-                mem->hostAllocSize <= kMaxUserptrPoolBytes &&
+                mem->hostAllocSize <= effUserptrCap &&
                 !dev->lost.load()) {
                 std::vector<CfDevice::UserptrPoolEntry> evicted;
                 {
                     std::lock_guard<std::mutex> plk(dev->userptrPoolMutex);
-                    while (dev->userptrPoolBytes + mem->hostAllocSize > kMaxUserptrPoolBytes &&
+                    while (dev->userptrPoolBytes + mem->hostAllocSize > effUserptrCap &&
                            !dev->userptrPool.empty()) {
                         auto old = dev->userptrPool.front();
                         dev->userptrPool.pop_front();
@@ -748,7 +877,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
                             ? (dev->userptrPoolBytes - old.hostSize) : 0;
                         evicted.push_back(old);
                     }
-                    if (dev->userptrPoolBytes + mem->hostAllocSize <= kMaxUserptrPoolBytes) {
+                    if (dev->userptrPoolBytes + mem->hostAllocSize <= effUserptrCap) {
                         CfDevice::UserptrPoolEntry entry{};
                         entry.hostPtr = mem->hostAllocPtr;
                         entry.hostSize = mem->hostAllocSize;
@@ -756,6 +885,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
                         entry.real[1] = mem->real[1];
                         entry.realMemTypeIndex[0] = mem->realMemTypeIndex[0];
                         entry.realMemTypeIndex[1] = mem->realMemTypeIndex[1];
+                        entry.retiredFrame = dev->frameCounter.load(std::memory_order_relaxed);
                         dev->userptrPool.push_back(entry);
                         dev->userptrPoolBytes += mem->hostAllocSize;
                         mem->hostAllocPtr = nullptr;
@@ -771,8 +901,11 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
                     return;
                 }
             }
-            // Recycle plain fence-retired DEVICE_LOCAL VRAM slabs in vramPool!
-            if (!mem->isHostVisible && !mem->isUserptrShared && !mem->hostAllocPtr &&
+            // Recycle plain fence-retired DEVICE_LOCAL VRAM slabs in vramPool ONLY while VRAM has safe headroom!
+            const bool vramHigh = dev->vramPressureHigh.load(std::memory_order_relaxed);
+            if (vramHigh) {
+                cf_trim_vram_pool(dev, 0);
+            } else if (!mem->isHostVisible && !mem->isUserptrShared && !mem->hostAllocPtr &&
                 mem->hostAllocSize > 0 && mem->hostAllocSize <= kMaxVramEntryBytes &&
                 mem->real[0] && mem->real[1] && !dev->lost.load()) {
                 std::vector<CfDevice::VramPoolEntry> evicted;
@@ -795,6 +928,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
                         ve.appMemTypeIndex = mem->appMemTypeIndex;
                         ve.realMemTypeIndex[0] = mem->realMemTypeIndex[0];
                         ve.realMemTypeIndex[1] = mem->realMemTypeIndex[1];
+                        ve.retiredFrame = dev->frameCounter.load(std::memory_order_relaxed);
                         dev->vramPool.push_back(ve);
                         dev->vramPoolBytes += mem->hostAllocSize;
                         mem->real[0] = VK_NULL_HANDLE;

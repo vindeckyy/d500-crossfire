@@ -172,7 +172,7 @@ every 10 s:
 - **CPU-Budget-Aware Pipelined AFR Pacing**: Combines pipelined odd-frame SDMA overlap (`D500_CF_OVERLAP_COPY=1`) with half-period pacing (`D500_CF_PACE=1`) that automatically accounts for per-frame CPU preparation time — delivering **1.97×** GPU-bound scaling (`p50=15.42 ms`, `p95=15.70 ms`) without throttling CPU-heavy or streaming frames.
 - **Half-Band SFR Transfers, Binary-Search Auto-Balancer & Zero-Area Scissor Draw Culling**: SFR transfers only GPU1's `[splitY .. H)` band into page-aligned bounce offset `0`, balances per-GPU ring busy time with band-proportional binary-search steps across `[16 .. H-16]`, and safely culls graphics draw calls whose clamped SFR scissor has zero area (`D500_CF_SFR_CULL=1`).
 - **Single-GPU AFR Command Recording, State Deduplication & LTO (`-flto=auto`)**: Eliminates per-draw `CfArena` stack frames on vertex/descriptor binds, deduplicates redundant intra-pass `BindPipeline`/`SetViewport`/`BindDescriptorSets` calls (`0.49 ms` CPU recording for 4,000 draws — **2.7× faster** than v2.2), and enables cross-TU link-time optimization.
-- **Zero-Churn 384 MiB Pinned `USERPTR` Pool + 192 MiB Fence-Retired `DEVICE_LOCAL` VRAM Pool**: Eliminates redundant host slab zeroing and recycles both `HOST_VISIBLE` userptr slabs and fence-retired non-dedicated `DEVICE_LOCAL` VRAM slabs with automatic OOM eviction (`alloc_free_stress` jumps from `156.2 FPS` to **342.3 FPS = 2.08×**).
+- **Zero-Churn 256 MiB Pinned `USERPTR` Pool + 128 MiB Fence-Retired `DEVICE_LOCAL` VRAM Pool (Idle-TTL & Pressure-Trimmed)**: Eliminates redundant host slab zeroing and recycles both `HOST_VISIBLE` userptr slabs and fence-retired non-dedicated `DEVICE_LOCAL` VRAM slabs (`~2.0×` scaling in `alloc_free_stress`), while automatically expiring idle match slabs (`vkTrimCommandPool` + frame-TTL) and trimming under live sysfs VRAM (>78%) / Tahiti 1 GiB GART (>608 MiB) pressure alongside dual-GPU `VK_EXT_memory_budget` clamping.
 - **Exact Dual-GPU Synchronization & Tahiti-Hardened Sequential Submission**: Sequential dual-GPU `vkQueueSubmit` by default on GCN 1.0 Tahiti (hardware-guarded against concurrent dual-GPU `DRM_IOCTL_AMDGPU_CS` on shared `current->mm` `USERPTR` pages), `SYNC_FD` bridge pools, virtual-fence `waitAny`, dual-GPU `vkGetEventStatus`, parallel dual-GPU PSO compilation, and `CfQueryPool` per-query writer tracking.
 
 ---
@@ -201,7 +201,9 @@ All numbers below are measured on the **100% stable shipping Tahiti configuratio
 - **FD & Resize Stability**: 25 consecutive live swapchain recreations + 600 SDMA-presented frames leak **0 file descriptors** (`fdStart=28, fdEnd=28`) and pass 900-frame multi-threaded `cf-unity-stress` torture runs (`9,600` unloaded handles + `1.36M` PSO stress ops) across both AFR and SFR with zero `amdgpu` kernel warnings.
 
 ### 3. Commercial Steam Game — *Combat Master* (Unity 6 Vulkan)
-- **Unlocked GPU-bound scenes (`IMMEDIATE`)**: Validated inside `SteamLinuxRuntime_soldier` with v1.0 baseline scaling from **61–87 FPS → 101–149 FPS (+64% to +79%)** at 2560×1440 and **96–134 FPS → 147–183 FPS (+37% to +64%)** at 1920×1080; v2.3 further offloads cross-GPU PCIe frame transfers onto dedicated `si_dma` hardware (~9.94 GB/s, 0 GFX CU stalls), cuts draw-call recording CPU overhead by ~2.7×–4.5×, and pools both `USERPTR` and fence-retired `DEVICE_LOCAL` VRAM slabs.
+- **Unlocked GPU-bound gameplay (`IMMEDIATE`, 1920×1080 & 2560×1440)**: Validated inside `SteamLinuxRuntime` across sustained 45+ minute multi-match sessions:
+  - **1920×1080**: **96–134 FPS** (`1× D500` baseline) → **147–183 FPS** (`v1.0` AFR) → **200–248.6 FPS sustained in-match (`4.02–4.89 ms/frame`, up to `263.2 FPS` / `3.80 ms/frame` in lobby)** on **`v2.3.1` AFR** (dedicated `si_dma` ~9.94 GB/s async transfers, per-`VkDescriptorSet` reuse tracking, single-GPU offscreen pass recording, and pressure/TTL-trimmed `USERPTR` + `VRAM` slab pools).
+  - **2560×1440**: **61–87 FPS** (`1× D500` baseline) → **101–149 FPS** (`v1.0` AFR, +64% to +79%).
 - **Self-capped scenes / builds**: When an in-game frame limiter or main-thread cap is active (measured in a capped *Combat Master* session at ~45% per GPU and ~60–68% of one CPU core), frame rate sits at the title's own cap (~1.0×) while per-GPU thermal/power load drops — see [Limits & compatibility](#limits--compatibility).
 
 ---
@@ -317,7 +319,7 @@ export D500_CF_STATS=0
 | `D500_CF_DIRECT_PEER` | `0` | `0` renders peer frames in local VRAM. Direct host-backed rendering is disabled by default on Tahiti. |
 | `D500_CF_OVERLAP_COPY` | `1` | `1` pipelines the odd-frame GPU0 retile and WSI flip with GPU0's next frame while `si_dma` streams across PCIe in parallel. |
 | `D500_CF_ASYNC_SUBMIT` | `0` | `0` submits paired RADV batches sequentially (hardware-guarded on GCN 1.0 Tahiti to avoid concurrent dual-GPU `DRM_IOCTL_AMDGPU_CS` on shared `USERPTR` pages); `1` enables parallel worker submission on non-Tahiti GPUs. |
-| `D500_CF_USERPTR_HOST` | `1` | `1` shares `HOST_VISIBLE` allocations via the 384 MiB pinned `MADV_DONTFORK` `USERPTR` pool; `0` forces the GTT shadow-sync fallback path. |
+| `D500_CF_USERPTR_HOST` | `1` | `1` shares `HOST_VISIBLE` allocations via the 256 MiB pinned `MADV_DONTFORK` `USERPTR` pool (with idle-TTL and 1 GiB GART pressure trimming); `0` forces the GTT shadow-sync fallback path. |
 | `D500_CF_THP` | `0` | `0` uses 4KB-page `MADV_DONTFORK` userptr VMAs (prevents `khugepaged` PTE collapse on GCN 1.0); `1` enables 2MB THP |
 | `D500_CF_SINGLE_RECORD` | `1` | `1` enables single-GPU AFR command recording on `ONE_TIME_SUBMIT` primary CBs; `0` forces dual recording |
 | `D500_CF_SFR_DYNAMIC` | `1` | `1` auto-balances SFR horizontal split using GPU0/GPU1 hardware timestamps (binary-search band subdivision); `0` uses static `D500_CF_SPLIT` |
@@ -327,7 +329,7 @@ export D500_CF_STATS=0
 | `D500_CF_PACE` | `1` | `1` paces AFR odd frames to half-period spacing using a CPU-budget-aware deadline (tightens `p50`/`p95`/`p99` without throttling CPU-heavy frames). |
 | `D500_CF_PACE_FACTOR` | `0.49` | Pacer target spacing as a fraction of the even-frame period (`0.20`–`1.00`). |
 | `D500_CF_AFR_WEIGHT` | `0.5` | Share of AFR frames rendered by GPU0 (`0.05`–`1.0`). `0.5` is exact alternation; breaking 1:1 alternation lowers throughput because each GPU1 odd-frame handoff pairs directly with the following GPU0 present. Diagnostic only. |
-| `D500_CF_DESC_REUSE_WAIT` | `1` | Waits for in-flight descriptor-pool completion before `vkUpdateDescriptorSets` rewrites descriptor memory (preventing streaming titles from overwriting sets a peer GPU is still fetching; `<0.1%` overhead). |
+| `D500_CF_DESC_REUSE_WAIT` | `1` | Waits for in-flight completion of the specific `VkDescriptorSet` being overwritten before `vkUpdateDescriptorSets` / `vkUpdateDescriptorSetWithTemplate` mutates descriptor memory (zero false stalls on unrelated sets sharing the same `VkDescriptorPool`). |
 | `D500_CF_XFER_UNCACHED` | `1` | Pure-Vulkan fallback only (`D500_CF_SDMA=0`): prefers an uncached host memory type for `xferBuf`, falling back to `HOST_CACHED` when RADV offers no uncached `USERPTR` type. Ignored when `D500_CF_SDMA=1`. |
 | `D500_CF_XFER_DMABUF` | `0` | Pure-Vulkan fallback only (`D500_CF_SDMA=0`): uses a `VK_EXT_external_memory_dma_buf` staging buffer instead of imported host pages. Kept `0` to avoid cross-GPU TTM ping-pong migration; ignored when `D500_CF_SDMA=1`. |
 | `D500_CF_PRESENT_MODE` | *(app default)* | Override swapchain present mode: `immediate` (`0`), `mailbox` (`1`), or `fifo` (`2`). |
@@ -379,7 +381,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 │   ├── cf_internal.h         # Virtual handles, arena allocator, config & telemetry
 │   ├── icd_entry.cpp         # ICD v5 loader entry points & RADV loader
 │   ├── instance.cpp          # Dual-GPU fusion, PCI display selection, SDMA init & PSO worker
-│   ├── memory.cpp            # 384 MiB USERPTR + 192 MiB VRAM slab pools & fence-tracked deferred free
+│   ├── memory.cpp            # 256 MiB USERPTR + 128 MiB VRAM slab pools, pressure/TTL trim & deferred free
 │   ├── resources.cpp         # Mirrored resources, parallel PSO compile, CfQueryPool ownership
 │   ├── cmdbuf.cpp            # Single-GPU AFR recorder, state dedup, SFR scissor cull & timestamps
 │   ├── sync.cpp              # AFR/SFR routing, fences and semaphore handoff

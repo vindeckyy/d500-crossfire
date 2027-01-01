@@ -806,10 +806,22 @@ static VkResult submit_locked(CfQueue* q, const VkSubmitInfo& si, CfFence* fence
             sec->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
             sec->pool->lastQueue.store(q, std::memory_order_release);
             sec->pool->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
+            if (fullBuffer) {
+                for (auto* ds : sec->usedDescSets) {
+                    ds->lastQueue.store(q, std::memory_order_release);
+                    ds->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
+                }
+            }
         }
         for (auto* dp : cb->usedDescPools) {
             dp->lastQueue.store(q, std::memory_order_release);
             dp->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
+        }
+        if (fullBuffer) {
+            for (auto* ds : cb->usedDescSets) {
+                ds->lastQueue.store(q, std::memory_order_release);
+                ds->lastSubmitSerial[g].store(nextSer[g], std::memory_order_release);
+            }
         }
     };
 

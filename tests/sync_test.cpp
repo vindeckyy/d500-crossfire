@@ -788,6 +788,154 @@ void vramPoolRecycle() {
     cf_trim_vram_pool(&x.dev, 0);
     CHECK(nativeFrees[0] == 2);
 }
+
+// Regression test for Combat Master progressive FPS decay (181 -> 96 FPS):
+// When two descriptor sets DS_0 (used on GPU0 in Frame 0) and DS_1 (used on GPU1 in Frame 1)
+// share the same VkDescriptorPool, updating DS_0 after Frame 0's fence completes while Frame 1
+// is STILL running on GPU1 must NOT call vkQueueWaitIdle on GPU1 — whereas updating the still
+// in-flight DS_1 MUST wait on GPU1 before rewriting its descriptor memory!
+void sharedDescriptorPoolNoFalseStall() {
+    Fixture x;
+    x.dev.mode = CfMode::AFR;
+
+    static Gpu* gpu0Ptr = nullptr;
+    gpu0Ptr = &x.gpus[0];
+    static int waitIdles[2]{}, updates[2]{};
+    waitIdles[0] = waitIdles[1] = updates[0] = updates[1] = 0;
+    for (int g = 0; g < 2; ++g) {
+        x.dev.radv[g].vkQueueWaitIdle = [](VkQueue q) {
+            int gIdx = (&Gpu::from(q) == gpu0Ptr) ? 0 : 1;
+            ++waitIdles[gIdx];
+            return VK_SUCCESS;
+        };
+        x.dev.radv[g].vkCmdBindDescriptorSets = [](VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
+                                                   uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) {};
+        x.dev.radv[g].vkUpdateDescriptorSets = [](VkDevice, uint32_t, const VkWriteDescriptorSet*,
+                                                  uint32_t, const VkCopyDescriptorSet*) {
+            ++updates[0];
+        };
+    }
+
+    CfDescriptorPool pool{};
+    pool.real[0] = reinterpret_cast<VkDescriptorPool>(uintptr_t(10));
+    pool.real[1] = reinterpret_cast<VkDescriptorPool>(uintptr_t(20));
+    CfDescriptorSet ds0{}, ds1{};
+    ds0.real[0] = reinterpret_cast<VkDescriptorSet>(uintptr_t(101));
+    ds0.real[1] = reinterpret_cast<VkDescriptorSet>(uintptr_t(201));
+    ds0.pool = &pool;
+    ds1.real[0] = reinterpret_cast<VkDescriptorSet>(uintptr_t(102));
+    ds1.real[1] = reinterpret_cast<VkDescriptorSet>(uintptr_t(202));
+    ds1.pool = &pool;
+    CfPipelineLayout pl{};
+    pl.real[0] = reinterpret_cast<VkPipelineLayout>(uintptr_t(301));
+    pl.real[1] = reinterpret_cast<VkPipelineLayout>(uintptr_t(302));
+    CfBuffer buf{};
+    buf.real[0] = reinterpret_cast<VkBuffer>(uintptr_t(401));
+    buf.real[1] = reinterpret_cast<VkBuffer>(uintptr_t(402));
+
+    // Frame 0 (Even -> GPU0): binds ds0, submits with fence0
+    CfCommandBuffer cb0{};
+    cb0.dev = &x.dev;
+    cb0.real[0] = x.draw.real[0];
+    cb0.real[1] = x.draw.real[1];
+    cb0.hasDrawOrDispatch = true;
+    cb0.recordedForGpu = 0;
+    cb0.activeRecordGpu = 0;
+    cb0.recordEpoch = 1;
+    VkDescriptorSet hDs0 = reinterpret_cast<VkDescriptorSet>(&ds0);
+    ICD(vkCmdBindDescriptorSets)(reinterpret_cast<VkCommandBuffer>(&cb0), VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 reinterpret_cast<VkPipelineLayout>(&pl), 0, 1, &hDs0, 0, nullptr);
+    Fence fence0;
+    VkCommandBuffer hCb0 = reinterpret_cast<VkCommandBuffer>(&cb0);
+    VkSubmitInfo si0{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si0.commandBufferCount = 1;
+    si0.pCommandBuffers = &hCb0;
+    CHECK(ICD(vkQueueSubmit)(x.queue, 1, &si0, fence0.handle()) == VK_SUCCESS);
+
+    // Frame 1 (Odd -> GPU1): binds ds1 from the SAME pool, submits with fence1 (left in-flight!)
+    CfCommandBuffer cb1{};
+    cb1.dev = &x.dev;
+    cb1.real[0] = x.draw.real[0];
+    cb1.real[1] = x.draw.real[1];
+    cb1.hasDrawOrDispatch = true;
+    cb1.recordedForGpu = 1;
+    cb1.activeRecordGpu = 1;
+    cb1.recordEpoch = 1;
+    VkDescriptorSet hDs1 = reinterpret_cast<VkDescriptorSet>(&ds1);
+    ICD(vkCmdBindDescriptorSets)(reinterpret_cast<VkCommandBuffer>(&cb1), VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 reinterpret_cast<VkPipelineLayout>(&pl), 0, 1, &hDs1, 0, nullptr);
+    Fence fence1;
+    VkCommandBuffer hCb1 = reinterpret_cast<VkCommandBuffer>(&cb1);
+    VkSubmitInfo si1{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si1.commandBufferCount = 1;
+    si1.pCommandBuffers = &hCb1;
+    CHECK(ICD(vkQueueSubmit)(x.queue, 1, &si1, fence1.handle()) == VK_SUCCESS);
+
+    // Frame 0 finishes on GPU0; Frame 1 is STILL in-flight on GPU1!
+    VkFence hf0 = fence0.handle();
+    CHECK(ICD(vkWaitForFences)(x.device, 1, &hf0, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+
+    VkDescriptorBufferInfo dbi{reinterpret_cast<VkBuffer>(&buf), 0, 64};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = hDs0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    write.pBufferInfo = &dbi;
+
+    // Updating ds0 MUST NOT stall GPU1 (0 vkQueueWaitIdle calls)!
+    ICD(vkUpdateDescriptorSets)(x.device, 1, &write, 0, nullptr);
+    CHECK(waitIdles[0] == 0 && waitIdles[1] == 0);
+    CHECK(updates[0] == 2);
+
+    // Updating ds1 (genuinely still in flight on GPU1!) MUST wait on GPU1 (and ONLY GPU1)!
+    write.dstSet = hDs1;
+    ICD(vkUpdateDescriptorSets)(x.device, 1, &write, 0, nullptr);
+    CHECK(waitIdles[0] == 0 && waitIdles[1] == 1);
+    CHECK(updates[0] == 4);
+}
+
+void poolIdleExpiryTrim() {
+    Fixture x;
+    CfPhysicalDevice pd{};
+    pd.memProps[0].memoryTypeCount = 1;
+    pd.memProps[0].memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    pd.memProps[1] = pd.memProps[0];
+    x.dev.physDev = &pd;
+    x.dev.mode = CfMode::AFR;
+
+    static int frees = 0;
+    frees = 0;
+    for (int g = 0; g < 2; ++g) {
+        x.dev.radv[g].vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+            static uintptr_t nextId = 0x5000;
+            *out = reinterpret_cast<VkDeviceMemory>(nextId++);
+            return VK_SUCCESS;
+        };
+        x.dev.radv[g].vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+            ++frees;
+        };
+    }
+
+    x.dev.frameCounter.store(100);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = 2 * 1024 * 1024;
+    mai.memoryTypeIndex = 0;
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    CHECK(ICD(vkAllocateMemory)(x.device, &mai, nullptr, &m) == VK_SUCCESS);
+    ICD(vkFreeMemory)(x.device, m, nullptr);
+    cf_flush_deferred_destroys(&x.dev, true);
+    CHECK(x.dev.vramPool.size() == 1);
+
+    // 50 frames later: active streaming slab stays warm in vramPool
+    x.dev.frameCounter.store(150);
+    cf_maintenance_trim_pools(&x.dev, false);
+    CHECK(x.dev.vramPool.size() == 1 && frees == 0);
+
+    // 400 frames later (>240 idle frame TTL): dead match slab automatically expires back to RADV!
+    x.dev.frameCounter.store(500);
+    cf_maintenance_trim_pools(&x.dev, false);
+    CHECK(x.dev.vramPool.empty() && frees == 2);
+}
 }
 
 int main() {
@@ -818,6 +966,8 @@ int main() {
     eventHostStatus();
     sfrScissorCulling();
     vramPoolRecycle();
+    sharedDescriptorPoolNoFalseStall();
+    poolIdleExpiryTrim();
     printf("Queue synchronization: %d failed checks\n", failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

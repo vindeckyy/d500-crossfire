@@ -35,14 +35,26 @@ static inline void maybe_lock_afr_gpu(CfCommandBuffer* cb, int preferredGpu) {
     if (cb->recordedForGpu >= 0) return;
     if (!cb->oneTimeSubmit || cb->dev->mode != CfMode::AFR || !cb->dev->hasPeer || !cb->dev->singleGpuRecord)
         return;
-    // Only lock single-GPU recording when target GPU is unambiguously known from swapchain slot ownership!
-    // Offscreen passes can be recorded concurrently on worker threads (e.g. Unity Native Graphics Jobs)
-    // before Vulkan Submission flips currentAfrGpu at vkQueuePresentKHR; keeping offscreen CBs dual-recorded
-    // guarantees zero cross-GPU pass splits while still accelerating swapchain render passes!
-    if (preferredGpu != 0 && preferredGpu != 1)
+    // Never switch a CB to single-GPU mid-stream if an earlier transfer/non-RT image
+    // barrier was already recorded into real[peer] instead of uploadCb[peer]!
+    if (cb->hasUnmirroredTransfer)
         return;
-    cb->activeRecordGpu = preferredGpu;
-    cb->recordedForGpu = preferredGpu;
+    int target = preferredGpu;
+    if (target != 0 && target != 1) {
+        // Offscreen passes recorded on the presentation thread (after at least one swapchain
+        // exists) cannot race ahead of vkQueuePresentKHR's frame flip, so locking them to
+        // currentAfrGpu safely halves CPU recording work on shadow/HDR/compute passes too!
+        // Worker threads (e.g. background bake jobs) keep dual-recording so they can never split.
+        const uint64_t ptid = cb->dev->presentThreadTid.load(std::memory_order_relaxed);
+        if (ptid != 0 && cb->dev->swapchainCount.load(std::memory_order_relaxed) > 0 &&
+            cf_current_tid() == ptid) {
+            target = cb->dev->currentAfrGpu.load(std::memory_order_relaxed);
+        }
+    }
+    if (target != 0 && target != 1)
+        return;
+    cb->activeRecordGpu = target;
+    cb->recordedForGpu = target;
 }
 
 static inline bool is_render_pass_secondary(const CfCommandBuffer* cb) {
@@ -277,13 +289,20 @@ VKAPI_ATTR void VKAPI_CALL cf_vkTrimCommandPool(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* cp = reinterpret_cast<CfCommandPool*>(commandPool);
     // CRITICAL AFR SAFETY: Unity calls vkTrimCommandPool after mass asset unloads!
-    // Must guarantee BOTH GPUs finished all submitted CBs from this pool before RADV trims IB BOs!
+    // Must guarantee BOTH GPUs finished all submitted CBs from this pool before RADV trims IB BOs,
+    // and reclaim retired deferred batches + stale VRAM/GART pool slabs immediately!
     if (!cf_wait_for_reuse(dev, cp)) return;
-    std::lock_guard<std::mutex> lock(cp->mutex);
-    int gEnd = (dev->mode == CfMode::SINGLE) ? 1 : 2;
-    for (int g = 0; g < gEnd; ++g) {
-        if (dev->radv[g].vkTrimCommandPool && cp->real[g])
-            dev->radv[g].vkTrimCommandPool(dev->real[g], cp->real[g], flags);
+    {
+        std::lock_guard<std::mutex> lock(cp->mutex);
+        int gEnd = (dev->mode == CfMode::SINGLE) ? 1 : 2;
+        for (int g = 0; g < gEnd; ++g) {
+            if (dev->radv[g].vkTrimCommandPool && cp->real[g])
+                dev->radv[g].vkTrimCommandPool(dev->real[g], cp->real[g], flags);
+        }
+    }
+    if (dev->mode != CfMode::SINGLE && dev->hasPeer) {
+        cf_flush_deferred_destroys(dev, false);
+        cf_maintenance_trim_pools(dev, true);
     }
 }
 
@@ -342,6 +361,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateCommandBuffers(
         cb->real[1] = raw1[i];
         cb->uploadCb[0] = up0[i];
         cb->uploadCb[1] = up1[i];
+        cb->poolIndex = (uint32_t)cp->allocated.size();
         cp->allocated.push_back(cb);
         pCommandBuffers[i] = reinterpret_cast<VkCommandBuffer>(cb);
     }
@@ -366,7 +386,15 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeCommandBuffers(
             if (cb->uploadCb[0]) r0.push_back(cb->uploadCb[0]);
             if (cb->real[1]) r1.push_back(cb->real[1]);
             if (cb->uploadCb[1]) r1.push_back(cb->uploadCb[1]);
-            cp->allocated.erase(std::remove(cp->allocated.begin(), cp->allocated.end(), cb), cp->allocated.end());
+            uint32_t idx = cb->poolIndex;
+            if (idx < cp->allocated.size() && cp->allocated[idx] == cb) {
+                CfCommandBuffer* back = cp->allocated.back();
+                cp->allocated[idx] = back;
+                if (back) back->poolIndex = idx;
+                cp->allocated.pop_back();
+            } else {
+                cp->allocated.erase(std::remove(cp->allocated.begin(), cp->allocated.end(), cb), cp->allocated.end());
+            }
             delete cb;
         }
     }
@@ -406,6 +434,7 @@ static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->hasUploadCommands = false;
     cb->hasSharedHostWrite = false;
     cb->hasDeviceLocalTransfer = false;
+    cb->hasUnmirroredTransfer = false;
     cb->hasQueryResolve = false;
     cb->lastResolvePool = nullptr;
     cb->lastResolveQuery = 0;
@@ -415,8 +444,13 @@ static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->lastDescPool = nullptr;
     cb->xfbActive = false;
     invalidate_cb_draw_state_cache(cb);
+    if (++cb->recordEpoch == 0) {
+        std::memset(cb->seenDescSetEpoch, 0, sizeof(cb->seenDescSetEpoch));
+        cb->recordEpoch = 1;
+    }
     cb->secondaries.clear();
     if (!cb->usedDescPools.empty()) cb->usedDescPools.clear();
+    if (!cb->usedDescSets.empty()) cb->usedDescSets.clear();
     if (!cb->writtenQueries.empty()) cb->writtenQueries.clear();
     if (!cb->secCompanionOps.empty()) cb->secCompanionOps.clear();
     if (!cb->uploadedImages.empty()) cb->uploadedImages.clear();
@@ -1207,6 +1241,20 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndTransformFeedbackEXT(
 // Descriptor Binding (Fast Stack Unwrap + Optional Hazard Tracking)
 // =============================================================================
 
+static inline void record_cb_desc_set(CfCommandBuffer* cb, CfDescriptorSet* ds) {
+    if (!ds) return;
+    if (ds->pool && ds->pool != cb->lastDescPool) {
+        cb->lastDescPool = ds->pool;
+        record_unique_ptr(cb->usedDescPools, ds->pool);
+    }
+    uint32_t h = (uint32_t)(((uintptr_t)ds >> 5) ^ ((uintptr_t)ds >> 13)) & (CfCommandBuffer::kDescSetSeenBuckets - 1u);
+    if (cb->seenDescSetEpoch[h] == cb->recordEpoch && cb->seenDescSetPtr[h] == ds)
+        return;
+    cb->seenDescSetEpoch[h] = cb->recordEpoch;
+    cb->seenDescSetPtr[h] = ds;
+    cb->usedDescSets.push_back(ds);
+}
+
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
     uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets,
@@ -1228,11 +1276,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
 
     if (cb->dev->mode != CfMode::SINGLE && cb->dev->hasPeer) {
         for (uint32_t i = 0; i < descriptorSetCount; ++i) {
-            auto* ds = reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]);
-            if (ds && ds->pool && ds->pool != cb->lastDescPool) {
-                cb->lastDescPool = ds->pool;
-                record_unique_ptr(cb->usedDescPools, ds->pool);
-            }
+            record_cb_desc_set(cb, reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]));
         }
     }
     if (cb->dev->trackHazards) {
@@ -1304,11 +1348,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets2(
     cb->lastGfxDescSet0 = VK_NULL_HANDLE;
     if (cb->dev->mode != CfMode::SINGLE && cb->dev->hasPeer && pInfo->pDescriptorSets) {
         for (uint32_t i = 0; i < pInfo->descriptorSetCount; ++i) {
-            auto* ds = reinterpret_cast<CfDescriptorSet*>(pInfo->pDescriptorSets[i]);
-            if (ds && ds->pool && ds->pool != cb->lastDescPool) {
-                cb->lastDescPool = ds->pool;
-                record_unique_ptr(cb->usedDescPools, ds->pool);
-            }
+            record_cb_desc_set(cb, reinterpret_cast<CfDescriptorSet*>(pInfo->pDescriptorSets[i]));
         }
     }
     int gStart, gEnd;
@@ -1588,7 +1628,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBuffer(
     auto* dst = reinterpret_cast<CfBuffer*>(dstBuffer);
     bool dstShared = (dst && dst->boundMem && dst->boundMem->isUserptrShared);
     if (dstShared) cb->hasSharedHostWrite = true;
-    else           cb->hasDeviceLocalTransfer = true;
+    else {
+        cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0) cb->hasUnmirroredTransfer = true;
+    }
 
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -1611,7 +1654,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBuffer2(VkCommandBuffer commandBuffer, co
     auto* dst = reinterpret_cast<CfBuffer*>(pCopyBufferInfo->dstBuffer);
     bool dstShared = (dst && dst->boundMem && dst->boundMem->isUserptrShared);
     if (dstShared) cb->hasSharedHostWrite = true;
-    else           cb->hasDeviceLocalTransfer = true;
+    else {
+        cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0) cb->hasUnmirroredTransfer = true;
+    }
 
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -1648,6 +1694,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBufferToImage(
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     } else if (dst) {
         cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0) cb->hasUnmirroredTransfer = true;
         cf_ensure_peer_image_initialized(cb, dst, dstImageLayout);
     }
     int gStart, gEnd;
@@ -1679,6 +1726,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyBufferToImage2(
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     } else if (dst) {
         cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0) cb->hasUnmirroredTransfer = true;
         cf_ensure_peer_image_initialized(cb, dst, pInfo->dstImageLayout);
     }
     int gStart, gEnd;
@@ -1753,6 +1801,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImage(
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     } else {
         cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0 && src && dst && !src->isSwapchain &&
+            !src->isRenderTarget && !dst->isRenderTarget)
+            cb->hasUnmirroredTransfer = true;
     }
     if (src && !src->isSwapchain) cf_ensure_peer_image_initialized(cb, src, srcImageLayout);
     if (dst && !dst->isSwapchain) cf_ensure_peer_image_initialized(cb, dst, dstImageLayout);
@@ -1792,6 +1843,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyImage2(VkCommandBuffer commandBuffer, con
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     } else {
         cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0 && src && dst && !src->isSwapchain &&
+            !src->isRenderTarget && !dst->isRenderTarget)
+            cb->hasUnmirroredTransfer = true;
     }
     if (src && !src->isSwapchain) cf_ensure_peer_image_initialized(cb, src, pInfo->srcImageLayout);
     if (dst && !dst->isSwapchain) cf_ensure_peer_image_initialized(cb, dst, pInfo->dstImageLayout);
@@ -1831,6 +1885,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBlitImage(
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     } else {
         cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0 && src && dst && !src->isSwapchain &&
+            !src->isRenderTarget && !dst->isRenderTarget)
+            cb->hasUnmirroredTransfer = true;
     }
     if (src && !src->isSwapchain) cf_ensure_peer_image_initialized(cb, src, srcImageLayout);
     if (dst && !dst->isSwapchain) cf_ensure_peer_image_initialized(cb, dst, dstImageLayout);
@@ -1872,6 +1929,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBlitImage2(VkCommandBuffer commandBuffer, con
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     } else {
         cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0 && src && dst && !src->isSwapchain &&
+            !src->isRenderTarget && !dst->isRenderTarget)
+            cb->hasUnmirroredTransfer = true;
     }
     if (src && !src->isSwapchain) cf_ensure_peer_image_initialized(cb, src, pInfo->srcImageLayout);
     if (dst && !dst->isSwapchain) cf_ensure_peer_image_initialized(cb, dst, pInfo->dstImageLayout);
@@ -1911,6 +1971,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResolveImage(
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     } else {
         cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0 && src && dst && !src->isSwapchain &&
+            !src->isRenderTarget && !dst->isRenderTarget)
+            cb->hasUnmirroredTransfer = true;
     }
     if (src && !src->isSwapchain) cf_ensure_peer_image_initialized(cb, src, srcImageLayout);
     if (dst && !dst->isSwapchain) cf_ensure_peer_image_initialized(cb, dst, dstImageLayout);
@@ -1933,6 +1996,9 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResolveImage2(VkCommandBuffer commandBuffer, 
             maybe_lock_afr_gpu(cb, dst->swapchain->slots[dst->swapchainIndex].ownerGpu);
     } else {
         cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0 && src && dst && !src->isSwapchain &&
+            !src->isRenderTarget && !dst->isRenderTarget)
+            cb->hasUnmirroredTransfer = true;
     }
     if (src && !src->isSwapchain) cf_ensure_peer_image_initialized(cb, src, pInfo->srcImageLayout);
     if (dst && !dst->isSwapchain) cf_ensure_peer_image_initialized(cb, dst, pInfo->dstImageLayout);
@@ -1954,7 +2020,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdUpdateBuffer(
     auto* dst = reinterpret_cast<CfBuffer*>(dstBuffer);
     bool dstShared = (dst && dst->boundMem && dst->boundMem->isUserptrShared);
     if (dstShared) cb->hasSharedHostWrite = true;
-    else           cb->hasDeviceLocalTransfer = true;
+    else {
+        cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0) cb->hasUnmirroredTransfer = true;
+    }
 
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -1978,7 +2047,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdFillBuffer(
     auto* dst = reinterpret_cast<CfBuffer*>(dstBuffer);
     bool dstShared = (dst && dst->boundMem && dst->boundMem->isUserptrShared);
     if (dstShared) cb->hasSharedHostWrite = true;
-    else           cb->hasDeviceLocalTransfer = true;
+    else {
+        cb->hasDeviceLocalTransfer = true;
+        if (cb->activeRecordGpu < 0) cb->hasUnmirroredTransfer = true;
+    }
 
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -2046,6 +2118,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
             auto* img = reinterpret_cast<CfImage*>(pImageMemoryBarriers[i].image);
             if (img && !img->isSwapchain) {
                 cb->hasDeviceLocalTransfer = true;
+                if (cb->activeRecordGpu < 0 && !img->isRenderTarget)
+                    cb->hasUnmirroredTransfer = true;
                 cf_ensure_peer_image_initialized(cb, img, pImageMemoryBarriers[i].newLayout);
             }
         }
@@ -2150,6 +2224,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier2(
             auto* img = reinterpret_cast<CfImage*>(pDependencyInfo->pImageMemoryBarriers[i].image);
             if (img && !img->isSwapchain) {
                 cb->hasDeviceLocalTransfer = true;
+                if (cb->activeRecordGpu < 0 && !img->isRenderTarget)
+                    cb->hasUnmirroredTransfer = true;
                 cf_ensure_peer_image_initialized(cb, img, pDependencyInfo->pImageMemoryBarriers[i].newLayout);
             }
         }

@@ -197,6 +197,10 @@ struct CfPhysicalDevice {
     uint32_t pciBus[2] = {0, 0};
     uint32_t pciDevice[2] = {0, 0};
     uint32_t pciFunc[2] = {0, 0};
+    uint64_t vramTotalBytes[2] = {0, 0};
+    char sysfsVramUsedPath[2][128]{};
+    char sysfsGttUsedPath[2][128]{};
+    bool isTahiti = false;
     bool hasPeer = false;
 };
 
@@ -321,27 +325,35 @@ struct CfDevice {
         size_t hostSize = 0;
         VkDeviceMemory real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
         uint32_t realMemTypeIndex[2] = {0, 0};
+        uint64_t retiredFrame = 0;
     };
     std::mutex userptrPoolMutex;
     std::deque<UserptrPoolEntry> userptrPool;
     size_t userptrPoolBytes = 0;
 
     // Fence-guarded recycled DEVICE_LOCAL VRAM slab pool (eliminates per-frame DRM_AMDGPU_GEM_CREATE +
-    // GEM_VA + zerovram SDMA churn during asset streaming while evicting immediately on OOM!)
+    // GEM_VA + zerovram SDMA churn during asset streaming while trimming idle slabs & VRAM pressure!)
     struct VramPoolEntry {
         VkDeviceMemory real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
         size_t allocSize = 0;
         uint32_t appMemTypeIndex = 0;
         uint32_t realMemTypeIndex[2] = {0, 0};
+        uint64_t retiredFrame = 0;
     };
     std::mutex vramPoolMutex;
     std::deque<VramPoolEntry> vramPool;
     size_t vramPoolBytes = 0;
 
+    // Cached sysfs VRAM/GART pressure sampler (polled at most every 250 ms off the hot path)
+    std::atomic<uint64_t> lastMemPressureCheckNs{0};
+    std::atomic<bool> vramPressureHigh{false};
+    std::atomic<bool> gartPressureHigh{false};
+
     // Current AFR scheduling state
     std::atomic<uint64_t> frameCounter{0};
     std::atomic<int> currentAfrGpu{0};
     std::atomic<uint32_t> swapchainCount{0};
+    std::atomic<uint64_t> presentThreadTid{0};
     CfTelemetry telemetry{};
 
     // Shared peer worker for pipeline compilation and paired queue submissions.
@@ -370,6 +382,7 @@ struct CfCommandBuffer {
     VkCommandBuffer uploadCb[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     CfDevice* dev = nullptr;
     CfCommandPool* pool = nullptr;
+    uint32_t poolIndex = UINT32_MAX;
     VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 
     // Classification & single-GPU AFR recording state reset on vkBeginCommandBuffer
@@ -394,6 +407,7 @@ struct CfCommandBuffer {
     bool hasUploadCommands = false;
     bool hasSharedHostWrite = false;
     bool hasDeviceLocalTransfer = false;
+    bool hasUnmirroredTransfer = false;
     bool hasQueryResolve = false;
     CfQueryPool* lastResolvePool = nullptr;
     uint32_t lastResolveQuery = 0;
@@ -438,8 +452,13 @@ struct CfCommandBuffer {
     };
     std::atomic<CfQueue*> lastQueue{nullptr};
     std::atomic<uint64_t> lastSubmitSerial[2]{0, 0};
+    static constexpr uint32_t kDescSetSeenBuckets = 64;
+    uint32_t recordEpoch = 0;
+    CfDescriptorSet* seenDescSetPtr[kDescSetSeenBuckets]{};
+    uint32_t seenDescSetEpoch[kDescSetSeenBuckets]{};
     std::vector<CfCommandBuffer*> secondaries;
     std::vector<CfDescriptorPool*> usedDescPools;
+    std::vector<CfDescriptorSet*> usedDescSets;
     std::vector<WrittenQueryRange> writtenQueries;
     std::vector<SecCompanionOp> secCompanionOps;
     std::vector<CfImage*> uploadedImages; // non-owning per-CB set of images written via uploadCb
@@ -580,6 +599,9 @@ struct CfDescriptorPool {
 struct CfDescriptorSet {
     VkDescriptorSet real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     CfDescriptorPool* pool = nullptr;
+    uint32_t poolIndex = UINT32_MAX;
+    std::atomic<CfQueue*> lastQueue{nullptr};
+    std::atomic<uint64_t> lastSubmitSerial[2]{0, 0};
     std::vector<CfImage*> sampledImages;
     std::vector<CfImage*> storageImages;
 
@@ -746,6 +768,8 @@ inline CfDescriptorSet::~CfDescriptorSet() {
 void cf_sync_all_shadow_memories(CfDevice* dev);
 void cf_trim_userptr_pool(CfDevice* dev, size_t targetMaxBytes);
 void cf_trim_vram_pool(CfDevice* dev, size_t targetMaxBytes);
+void cf_maintenance_trim_pools(CfDevice* dev, bool aggressiveUnload = false);
+uint64_t cf_current_tid();
 void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld = 0);
 void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll);
 void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll);

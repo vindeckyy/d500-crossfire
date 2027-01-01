@@ -194,6 +194,23 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateInstance(
         }
         inst->radv.vkGetPhysicalDeviceMemoryProperties(cpd->real[0], &cpd->memProps[0]);
         inst->radv.vkGetPhysicalDeviceMemoryProperties(cpd->real[1], &cpd->memProps[1]);
+        cpd->isTahiti = (cpd->props[0].vendorID == 0x1002 &&
+                         cpd->props[0].deviceID >= 0x6780 &&
+                         cpd->props[0].deviceID <= 0x679f);
+        for (int g = 0; g < 2; ++g) {
+            uint64_t devLocalSum = 0;
+            for (uint32_t h = 0; h < cpd->memProps[g].memoryHeapCount; ++h) {
+                if (cpd->memProps[g].memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                    devLocalSum += cpd->memProps[g].memoryHeaps[h].size;
+            }
+            cpd->vramTotalBytes[g] = devLocalSum;
+            std::snprintf(cpd->sysfsVramUsedPath[g], sizeof(cpd->sysfsVramUsedPath[g]),
+                          "/sys/bus/pci/devices/%04x:%02x:%02x.%u/mem_info_vram_used",
+                          cpd->pciDomain[g], cpd->pciBus[g], cpd->pciDevice[g], cpd->pciFunc[g]);
+            std::snprintf(cpd->sysfsGttUsedPath[g], sizeof(cpd->sysfsGttUsedPath[g]),
+                          "/sys/bus/pci/devices/%04x:%02x:%02x.%u/mem_info_gtt_used",
+                          cpd->pciDomain[g], cpd->pciBus[g], cpd->pciDevice[g], cpd->pciFunc[g]);
+        }
         inst->physDev = cpd;
 
         CF_INFO("Initialized Virtual Dual-GPU ICD | Mode: %s | GPU0=PCI:%02x (Display) + GPU1=PCI:%02x (%s)",
@@ -356,6 +373,39 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetPhysicalDeviceMemoryProperties2(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties2* pMemoryProperties) {
     auto* pd = reinterpret_cast<CfPhysicalDevice*>(physicalDevice);
     pd->inst->radv.vkGetPhysicalDeviceMemoryProperties2(pd->real[0], pMemoryProperties);
+    if (!pMemoryProperties || !pMemoryProperties->pNext || !pd->hasPeer || cf_get_config().mode == CfMode::SINGLE)
+        return;
+
+    // Reconcile VK_EXT_memory_budget across BOTH GPUs and Tahiti's 1 GiB hardware PCIe GART!
+    // Stock RADV reports ~15.5 GiB of GTT budget even on GCN 1.0 Tahiti whose hardware GART
+    // aperture is 1,024 MiB, causing VK_EXT_memory_budget engines (Unity 6) to cache assets
+    // until GART / GPU0 VRAM (shared with ~700 MiB desktop compositors) thrashes in TTM.
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT* budget0 = nullptr;
+    for (auto* cur = reinterpret_cast<VkBaseOutStructure*>(pMemoryProperties->pNext); cur; cur = cur->pNext) {
+        if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
+            budget0 = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(cur);
+            break;
+        }
+    }
+    if (!budget0) return;
+
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget1};
+    pd->inst->radv.vkGetPhysicalDeviceMemoryProperties2(pd->real[1], &mp1);
+
+    const uint32_t heapCnt = pMemoryProperties->memoryProperties.memoryHeapCount;
+    constexpr VkDeviceSize kTahitiGartSafeBudget = 768ull * 1024ull * 1024ull; // 768 MiB of 1,024 MiB GART
+    for (uint32_t h = 0; h < heapCnt; ++h) {
+        if (h < mp1.memoryProperties.memoryHeapCount) {
+            budget0->heapBudget[h] = std::min(budget0->heapBudget[h], budget1.heapBudget[h]);
+            budget0->heapUsage[h]  = std::max(budget0->heapUsage[h],  budget1.heapUsage[h]);
+        }
+        const bool isDevLocal = (pMemoryProperties->memoryProperties.memoryHeaps[h].flags &
+                                 VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+        if (!isDevLocal && pd->isTahiti && budget0->heapBudget[h] > kTahitiGartSafeBudget) {
+            budget0->heapBudget[h] = kTahitiGartSafeBudget;
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkGetPhysicalDeviceMemoryProperties2KHR(

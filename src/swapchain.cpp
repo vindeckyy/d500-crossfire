@@ -1073,6 +1073,7 @@ void cf_report_telemetry_if_due(CfDevice* dev) {
     // rate on record at all, which is why "FPS is low" stayed unquantified for so
     // long. STATS=1 keeps the detailed 1 Hz breakdown instead of this one line.
     if (dt < (cfg.stats ? 1.0 : 10.0)) return;
+    cf_maintenance_trim_pools(dev, false);
 
     uint64_t tot = t.totalFrames.load(std::memory_order_relaxed);
     uint64_t g0  = t.gpu0Frames.load(std::memory_order_relaxed);
@@ -1313,6 +1314,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
 
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     if (pPresentInfo->swapchainCount == 0) return VK_SUCCESS;
+    dev->presentThreadTid.store(cf_current_tid(), std::memory_order_relaxed);
 
     auto* sc = reinterpret_cast<CfSwapchain*>(pPresentInfo->pSwapchains[0]);
     uint32_t imgIdx = pPresentInfo->pImageIndices[0];
