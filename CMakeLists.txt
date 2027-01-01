@@ -26,12 +26,20 @@ if(NOT VK_HEADERS_DIR OR NOT VK_XML_PATH)
     find_file(CF_SYS_VK_XML NAMES vk.xml
         HINTS ENV VULKAN_SDK /usr/share/vulkan/registry /usr/local/share/vulkan/registry
         PATH_SUFFIXES share/vulkan/registry vulkan/registry)
-    if(CF_SYS_VK_HEADERS AND CF_SYS_VK_XML)
+    set(CF_SYS_VK_14 FALSE)
+    if(CF_SYS_VK_HEADERS AND EXISTS "${CF_SYS_VK_HEADERS}/vulkan/vulkan_core.h")
+        file(STRINGS "${CF_SYS_VK_HEADERS}/vulkan/vulkan_core.h" _cf_vk14_hit
+            REGEX "define[ \t]+VK_VERSION_1_4" LIMIT_COUNT 1)
+        if(_cf_vk14_hit)
+            set(CF_SYS_VK_14 TRUE)
+        endif()
+    endif()
+    if(CF_SYS_VK_HEADERS AND CF_SYS_VK_XML AND CF_SYS_VK_14)
         set(VK_HEADERS_DIR "${CF_SYS_VK_HEADERS}")
         set(VK_XML_PATH "${CF_SYS_VK_XML}")
     else()
         include(FetchContent)
-        message(STATUS "System Vulkan-Headers + vk.xml not found; fetching Khronos Vulkan-Headers...")
+        message(STATUS "System Vulkan 1.4+ headers + vk.xml not found; fetching Khronos Vulkan-Headers v1.4.304...")
         FetchContent_Declare(
             vulkan_headers
             GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
@@ -92,8 +100,8 @@ add_library(vulkan_d500_crossfire SHARED
     "${GEN_DIR}/cf_mirror_gen.cpp"
 )
 
+target_include_directories(vulkan_d500_crossfire BEFORE PRIVATE "${VK_HEADERS_DIR}")
 target_include_directories(vulkan_d500_crossfire PRIVATE
-    "${VK_HEADERS_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${GEN_DIR}"
     ${LIBDRM_AMDGPU_INCLUDE_DIRS}
@@ -266,7 +274,8 @@ if(BUILD_BENCH)
         )
         add_executable(cf-bench bench/cf_bench.cpp ${CF_PORTABLE_SRCS})
         add_dependencies(cf-bench cf_bench_shaders)
-        target_include_directories(cf-bench PRIVATE "${VK_HEADERS_DIR}" ${XCB_INCLUDE_DIRS})
+        target_include_directories(cf-bench BEFORE PRIVATE "${VK_HEADERS_DIR}")
+        target_include_directories(cf-bench PRIVATE ${XCB_INCLUDE_DIRS})
         target_compile_definitions(cf-bench PRIVATE CF_BENCH_SPV_DIR="${CMAKE_CURRENT_BINARY_DIR}")
         if(CF_PORTABLE_BINARY)
             target_link_options(cf-bench PRIVATE -Wl,--wrap=arc4random -Wl,--wrap=__isoc23_strtoul)
@@ -309,7 +318,8 @@ if(BUILD_TESTING)
     if(CF_TEST_LINK_FLAGS)
         set_target_properties(cf-sync-test PROPERTIES LINK_FLAGS "${CF_TEST_LINK_FLAGS}")
     endif()
-    target_include_directories(cf-sync-test PRIVATE "${VK_HEADERS_DIR}" src "${GEN_DIR}" ${LIBDRM_AMDGPU_INCLUDE_DIRS} ${LIBDRM_INCLUDE_DIRS})
+    target_include_directories(cf-sync-test BEFORE PRIVATE "${VK_HEADERS_DIR}")
+    target_include_directories(cf-sync-test PRIVATE src "${GEN_DIR}" ${LIBDRM_AMDGPU_INCLUDE_DIRS} ${LIBDRM_INCLUDE_DIRS})
     target_link_libraries(cf-sync-test PRIVATE ${CF_SDMA_LIBS} dl pthread)
     add_test(NAME cf-sync COMMAND cf-sync-test)
     set_tests_properties(cf-sync PROPERTIES TIMEOUT 10)
