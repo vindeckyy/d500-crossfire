@@ -17,30 +17,17 @@ It performs **real hardware dual-GPU rendering** — **Alternate Frame Rendering
 
 Same two GPUs, same settings, **~1.9×–2.0× real frames** — measured on this machine at 1920×1080 (`cf-bench --fullscreen`, pure GDDR5 VRAM + hardware async `si_dma`):
 
-| GPU-bound (`--iters 128`) | Mid (`--iters 64`) | High-FPS (`--iters 24`) |
+<p align="center">
+  <img src="assets/payoff-chart.svg" alt="1080p Raymarcher Throughput — Single vs. Both FirePro D500s" width="100%">
+</p>
+
+| GPU-bound (`--iters 128`, AFR) | Mid (`--iters 64`, AFR) | High-FPS (`--iters 24`, SFR) |
 | :---: | :---: | :---: |
-| **1.97×** FPS &nbsp;·&nbsp; **+97%** | **1.94×** FPS &nbsp;·&nbsp; **+94%** | **1.88×** FPS &nbsp;·&nbsp; **+88%** |
+| **▲ 1.97×** FPS &nbsp;·&nbsp; **+97%** | **▲ 1.94×** FPS &nbsp;·&nbsp; **+94%** | **▲ 1.88×** FPS &nbsp;·&nbsp; **+88%** |
 | 32.8 → **64.6 FPS** | 64.9 → **125.9 FPS** | 168.9 → **318.1 FPS** |
 | 30.5 ms → **15.4 ms** p50 *(−49.5%)* | 15.4 ms → **7.9 ms** p50 *(−48.7%)* | 5.92 ms → **3.10 ms** p50 *(−47.6%)* |
 
-| Workload (`cf-bench`, 1080p) | Mode | Single D500 | Both D500s | Avg Frame Time | Median (`p50`) | Speedup |
-| :--- | :---: | ---: | ---: | :---: | :---: | :---: |
-| **GPU-bound** (`--iters 128`) | `AFR` | 32.8 FPS | **64.6 FPS** | 30.5 → **15.5 ms** | **15.4 ms** | **▲ 1.97×** |
-| **Mid** (`--iters 64`) | `AFR` | 64.9 FPS | **125.9 FPS** | 15.4 → **7.9 ms** | **7.9 ms** | **▲ 1.94×** |
-| **High-FPS** (`--iters 24`) | `SFR` | 168.9 FPS | **318.1 FPS** | 5.92 → **3.14 ms** | **3.10 ms** | **▲ 1.88×** |
-
-```mermaid
-xychart-beta
-    title "1080p Raymarcher Throughput (FPS) — Single vs Both FirePro D500s"
-    x-axis ["GPU-bound (iters 128)", "Mid (iters 64)", "High-FPS (iters 24)"]
-    y-axis "Frames per Second (FPS)" 0 --> 350
-    bar [32.8, 64.9, 168.9]
-    bar [64.6, 125.9, 318.1]
-```
-
-> *Bar legend: first bar = single D500 · second bar = both D500s (`CrossFire-VK`). Full `AFR`/`SFR`, `--iters 12`, CPU draw-call, and VRAM streaming numbers are in [Measured Benchmarks](#measured-benchmarks-apple-mac-pro-61--dual-firepro-d500-linux-73--mesa-263-radv).*
-
-> **30.5 ms → 15.4 ms** per frame is the difference between a title that stutters around 33 FPS and one that holds ~65 FPS — delivered strictly by *using the second GPU you already own*, with no upscaling, no frame generation, and no lowered settings.
+> **30.5 ms → 15.4 ms** per frame is the difference between a title that stutters around 33 FPS and one that holds ~65 FPS — delivered strictly by *using the second GPU you already own*, with no upscaling, no frame generation, and no lowered settings. Full `AFR`/`SFR`, `--iters 12`, CPU draw-call, and VRAM streaming numbers are in [Measured Benchmarks](#measured-benchmarks-apple-mac-pro-61--dual-firepro-d500-linux-73--mesa-263-radv).
 
 A title that is CPU-limited or frame-capped will still sit at ~1.0× no matter what the driver does. Every caveat lives in one place: **[Limits & compatibility](#limits--compatibility)**.
 
@@ -504,6 +491,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 
 ```
 ├── .github/workflows/        # Automated CI & prebuilt GitHub Release workflows (ci.yml, release.yml)
+├── assets/                   # Responsive SVG benchmark chart for README (payoff-chart.svg)
 ├── ARCHITECTURE.md           # Full v2.3.1 architecture, hardware SDMA findings & safety model
 ├── CMakeLists.txt            # Cross-distro CMake build (portable static-stdlib mode, LTO, auto Vulkan-Headers)
 ├── shell.nix                 # Ready-to-use NixOS build & runtime development shell
