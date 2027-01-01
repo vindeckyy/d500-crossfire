@@ -1,7 +1,50 @@
 #include "cf_internal.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <algorithm>
 #include <set>
 #include <string>
+
+// Detect whether a PCI GPU drives an active connected display connector via Linux DRM sysfs.
+// Works on any dual-AMD workstation/desktop across all distros (with Mac Pro 6,1 bus 06 fallback
+// when DRM sysfs connectors are hidden inside a container or running headless).
+static bool pci_gpu_has_connected_display(uint32_t domain, uint32_t bus, uint32_t dev, uint32_t func,
+                                          bool& anyConnectorChecked) {
+    char drmDir[160]{};
+    std::snprintf(drmDir, sizeof(drmDir), "/sys/bus/pci/devices/%04x:%02x:%02x.%u/drm",
+                  domain, bus, dev, func);
+    DIR* d1 = opendir(drmDir);
+    if (!d1) return false;
+    bool connected = false;
+    while (struct dirent* e1 = readdir(d1)) {
+        if (std::strncmp(e1->d_name, "card", 4) != 0) continue;
+        char cardDir[256]{};
+        std::snprintf(cardDir, sizeof(cardDir), "%s/%s", drmDir, e1->d_name);
+        DIR* d2 = opendir(cardDir);
+        if (!d2) continue;
+        while (struct dirent* e2 = readdir(d2)) {
+            if (std::strncmp(e2->d_name, "card", 4) != 0 || !std::strchr(e2->d_name, '-'))
+                continue;
+            char stPath[384]{};
+            std::snprintf(stPath, sizeof(stPath), "%s/%s/status", cardDir, e2->d_name);
+            int fd = open(stPath, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            anyConnectorChecked = true;
+            char buf[32]{};
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n >= 9 && std::strncmp(buf, "connected", 9) == 0) {
+                connected = true;
+                break;
+            }
+        }
+        closedir(d2);
+        if (connected) break;
+    }
+    closedir(d1);
+    return connected;
+}
 
 static bool is_blocked_device_ext(const char* name) {
     static const char* const blocked[] = {
@@ -138,6 +181,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateInstance(
             bool isDisplay;
         };
         std::vector<Cand> cands;
+        bool anySysfsConnector = false;
+        bool anySysfsConnected = false;
         for (auto pd : pds) {
             Cand c{};
             c.pd = pd;
@@ -153,9 +198,15 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateInstance(
             } else if (inst->radv.vkGetPhysicalDeviceProperties) {
                 inst->radv.vkGetPhysicalDeviceProperties(pd, &c.props);
             }
-            // Check DRM sysfs for a connected display on this PCI bus!
-            c.isDisplay = (c.pciBus == 6); // Mac Pro 6,1 GPU B (06:00.0) drives the display ports
+            c.isDisplay = pci_gpu_has_connected_display(c.pciDomain, c.pciBus, c.pciDevice, c.pciFunc, anySysfsConnector);
+            if (c.isDisplay) anySysfsConnected = true;
             cands.push_back(c);
+        }
+        if (!anySysfsConnected) {
+            // Container / headless fallback: Mac Pro 6,1 GPU B (PCI bus 06) owns the Thunderbolt/HDMI display routing
+            for (auto& c : cands) {
+                if (c.pciBus == 6) c.isDisplay = true;
+            }
         }
 
         // Sort: display-connected first, then discrete GPUs
@@ -280,11 +331,29 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkEnumeratePhysicalDeviceGroupsKHR(
 }
 
 static void patch_virtual_device_name(VkPhysicalDeviceProperties& p, bool hasPeer) {
-    std::snprintf(p.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE,
-                  hasPeer ? "AMD FirePro D500 x2 (CrossFire-VK %s)" : "AMD FirePro D500 (CrossFire-VK)",
-                  cf_get_config().mode == CfMode::AFR ? "AFR" :
-                  (cf_get_config().mode == CfMode::SFR ? "SFR" : "SINGLE"));
-    // Cap advertised API version to 1.3 (RADV Tahiti)
+    const char* modeStr = cf_get_config().mode == CfMode::AFR ? "AFR" :
+                         (cf_get_config().mode == CfMode::SFR ? "SFR" : "SINGLE");
+    const char* appleFirePro = nullptr;
+    if (p.vendorID == 0x1002) {
+        if (p.deviceID == 0x679e)      appleFirePro = "AMD FirePro D500";
+        else if (p.deviceID == 0x6798) appleFirePro = "AMD FirePro D700";
+        else if (p.deviceID == 0x6810) appleFirePro = "AMD FirePro D300";
+    }
+    if (appleFirePro) {
+        if (hasPeer)
+            std::snprintf(p.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE, "%s x2 (CrossFire-VK %s)", appleFirePro, modeStr);
+        else
+            std::snprintf(p.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE, "%s (CrossFire-VK)", appleFirePro);
+    } else {
+        std::string base(p.deviceName);
+        auto paren = base.find(" (RADV");
+        if (paren != std::string::npos) base.erase(paren);
+        if (hasPeer)
+            std::snprintf(p.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE, "%s x2 (CrossFire-VK %s)", base.c_str(), modeStr);
+        else
+            std::snprintf(p.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE, "%s (CrossFire-VK)", base.c_str());
+    }
+    // Cap advertised API version to 1.3
     if (p.apiVersion > VK_API_VERSION_1_3) {
         p.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, VK_API_VERSION_PATCH(p.apiVersion));
     }

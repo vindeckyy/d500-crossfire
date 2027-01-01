@@ -4,10 +4,10 @@
 #   ./scripts/d500-cf-doctor          human-readable report
 #   ./scripts/d500-cf-doctor --quiet  exit code only (0 healthy, 1 problems)
 #
-# Read-only: never changes configuration.
+# Read-only: never changes configuration. Works across all Linux distros & desktops.
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 QUIET=0
 [ "${1:-}" = "--quiet" ] && QUIET=1
 
@@ -20,14 +20,15 @@ warn()  { WARNINGS=$((WARNINGS+1)); [ "$QUIET" = 1 ] || printf '  \033[33mwarn\0
 bad()   { PROBLEMS=$((PROBLEMS+1)); [ "$QUIET" = 1 ] || printf '  \033[31mfail\033[0m %s\n' "$*"; }
 head_() { [ "$QUIET" = 1 ] || printf '\n\033[1m%s\033[0m\n' "$*"; }
 
-# Later env files win, exactly like uwsm. Use the last match, not the first.
-envdir_value() {
-    local dir="$1" key="$2"
-    [ -d "$dir" ] || return 0
-    # Last assignment wins, matching uwsm's filename-order sourcing. Quote
-    # stripping is done in awk so no shell nesting is needed. Keys contain
-    # digits (D500_CF_...), hence the plain string match rather than a regex.
-    cat "$dir"/* 2>/dev/null | awk -v k="$key" '
+envfile_value() {
+    local target="$1" key="$2"
+    if [ -d "$target" ]; then
+        cat "$target"/* 2>/dev/null
+    elif [ -f "$target" ]; then
+        cat "$target" 2>/dev/null
+    else
+        return 0
+    fi | awk -v k="$key" '
         { gsub(/\r/, ""); l = $0
           sub(/^[ \t]+/, "", l); sub(/^export[ \t]+/, "", l)
           if (index(l, k "=") == 1) {
@@ -40,15 +41,17 @@ envdir_value() {
 
 head_ "Install"
 MANIFEST="$ROOT/d500_crossfire_icd.json"
-SO="$ROOT/build/libvulkan_d500_crossfire.so"
+MANIFEST_32="$ROOT/build/radeon_icd_i386.json"
+[ -f "$MANIFEST_32" ] || MANIFEST_32="$ROOT/radeon_icd_i386.json"
 
 if [ ! -f "$MANIFEST" ]; then
     bad "no ICD manifest at $MANIFEST (run ./scripts/install.sh)"
 else
     ok "manifest: $MANIFEST"
-    lib="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$MANIFEST" 2>/dev/null)"
+    lib="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["ICD"]["library_path"])' "$MANIFEST" 2>/dev/null)"
     if [ -f "$lib" ]; then
-        ok "library: $lib ($(stat -c %s "$lib") bytes)"
+        lib_bytes="$(wc -c < "$lib" | tr -d '[:space:]')"
+        ok "library: $lib (${lib_bytes} bytes)"
         newest_src="$(find "$ROOT/src" "$ROOT/gen" -newer "$lib" -type f 2>/dev/null | head -1)"
         [ -n "$newest_src" ] && warn "source is newer than the binary; rebuild (cmake --build build)"
     else
@@ -56,22 +59,39 @@ else
     fi
 fi
 
+if [ -f "$MANIFEST_32" ]; then
+    lib32="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["ICD"]["library_path"])' "$MANIFEST_32" 2>/dev/null)"
+    if [ -n "$lib32" ] && [ -f "$lib32" ]; then
+        ok "32-bit fallback RADV: $lib32"
+    else
+        say "32-bit fallback RADV: not installed (optional; ./scripts/install.sh --print-deps for package name)"
+    fi
+fi
+
 head_ "Environment"
 ENVDIR_UWSM="$HOME/.config/uwsm/env.d"
 ENVDIR_SD="$HOME/.config/environment.d"
-FILE_PACE="$(envdir_value "$ENVDIR_UWSM" D500_CF_PACE)"
-[ -z "$FILE_PACE" ] && FILE_PACE="$(envdir_value "$ENVDIR_SD" D500_CF_PACE)"
-FILE_MODE="$(envdir_value "$ENVDIR_UWSM" D500_CF_MODE)"
-[ -z "$FILE_MODE" ] && FILE_MODE="$(envdir_value "$ENVDIR_SD" D500_CF_MODE)"
+ENVFILE_SNIP="$HOME/.config/d500-crossfire/env.sh"
+
+FILE_PACE=""
+FILE_MODE=""
+ENV_SOURCE=""
+for src in "$ENVDIR_UWSM" "$ENVDIR_SD" "$ENVFILE_SNIP"; do
+    p="$(envfile_value "$src" D500_CF_PACE)"
+    if [ -n "$p" ]; then
+        FILE_PACE="$p"
+        FILE_MODE="$(envfile_value "$src" D500_CF_MODE)"
+        ENV_SOURCE="$src"
+        break
+    fi
+done
 
 if [ -n "$FILE_PACE" ]; then
-    ok "config file: MODE=${FILE_MODE:-<unset>} PACE=$FILE_PACE"
+    ok "config ($ENV_SOURCE): MODE=${FILE_MODE:-<unset>} PACE=$FILE_PACE"
 else
-    warn "no D500_CF_PACE found in $ENVDIR_UWSM or $ENVDIR_SD (run ./scripts/install.sh)"
+    warn "no session config found in uwsm/environment.d/d500-crossfire (run ./scripts/install.sh or use ./scripts/d500-cf-run)"
 fi
 
-# The trap that wastes the most time: uwsm sources *every* file in env.d, so a
-# leftover backup silently wins. Report it loudly.
 for d in "$ENVDIR_UWSM" "$ENVDIR_SD"; do
     [ -d "$d" ] || continue
     strays="$(find "$d" -maxdepth 1 -type f \( -name '*.bak*' -o -name '*~' -o -name '*.orig' -o -name '*.save' \) 2>/dev/null)"
@@ -82,18 +102,22 @@ for d in "$ENVDIR_UWSM" "$ENVDIR_SD"; do
     fi
 done
 
-# Active session vs file: a compositor keeps its environment for its lifetime,
-# so editing the file changes nothing until the next login.
+# Check running Wayland compositor or X11 window manager across major Linux desktops
 COMPOSITOR=""
-for name in Hyprland sway niri river wayfire; do
-    pid="$(pgrep -x "$name" 2>/dev/null | head -1)"
-    [ -n "$pid" ] && { COMPOSITOR="$name"; break; }
-done
+if command -v pgrep >/dev/null 2>&1; then
+    for name in Hyprland sway niri river wayfire labwc cosmic-comp kwin_wayland gnome-shell kwin_x11 xfwm4 cinnamon marco mutter i3 bspwm openbox; do
+        pid="$(pgrep -u "$(id -u)" -x "$name" 2>/dev/null | head -1)"
+        [ -n "$pid" ] && { COMPOSITOR="$name"; break; }
+    done
+fi
 
-if [ -n "$COMPOSITOR" ]; then
+if [ -n "$COMPOSITOR" ] && [ -r "/proc/$pid/environ" ]; then
     LIVE="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep '^D500_CF_PACE=' | head -1 | cut -d= -f2)"
-    if [ -z "$LIVE" ]; then
-        ok "$COMPOSITOR session does not set D500_CF_PACE (compiled default is 1)"
+    LIVE_DRV="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep '^VK_DRIVER_FILES=' | head -1 | cut -d= -f2-)"
+    if [ -n "$ENV_SOURCE" ] && [ -z "$LIVE_DRV" ]; then
+        warn "$COMPOSITOR session does not have VK_DRIVER_FILES yet (log out and back in to activate)"
+    elif [ -z "$LIVE" ]; then
+        ok "$COMPOSITOR session does not override D500_CF_PACE (compiled default is 1)"
     elif [ "$LIVE" = "${FILE_PACE:-1}" ]; then
         ok "$COMPOSITOR session PACE=$LIVE matches the config file"
     else
@@ -101,31 +125,72 @@ if [ -n "$COMPOSITOR" ]; then
         say  "         a running compositor keeps its environment: log out and back in"
         say  "         meanwhile override per game: D500_CF_PACE=$FILE_PACE %command%"
     fi
-    SYS="$(systemctl --user show-environment 2>/dev/null | grep '^D500_CF_PACE=' | cut -d= -f2)"
-    [ -n "$SYS" ] && [ "$SYS" != "${FILE_PACE:-1}" ] && \
-        warn "systemd user session PACE=$SYS disagrees with the file (${FILE_PACE:-1})"
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        SYS="$(systemctl --user show-environment 2>/dev/null | grep '^D500_CF_PACE=' | cut -d= -f2)"
+        [ -n "$SYS" ] && [ "$SYS" != "${FILE_PACE:-1}" ] && \
+            warn "systemd user session PACE=$SYS disagrees with the file (${FILE_PACE:-1})"
+    fi
+fi
+
+if command -v flatpak >/dev/null 2>&1 && flatpak info com.valvesoftware.Steam >/dev/null 2>&1; then
+    fp_ov="$(flatpak override --user --show com.valvesoftware.Steam 2>/dev/null || true)"
+    case "$fp_ov" in
+        *"$ROOT"*|*"VK_DRIVER_FILES"*) ok "Flatpak Steam override configured for $ROOT" ;;
+        *) say "Flatpak Steam detected: run ./scripts/install.sh to see the flatpak override one-liner if using Flatpak Steam" ;;
+    esac
 fi
 
 head_ "Hardware"
-if command -v lspci >/dev/null 2>&1; then
-    mapfile -t ids < <(lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' | grep -iE 'amd|ati' | grep -oE '\[1002:[0-9a-f]{4}\]' | sort -u)
-    n="$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' | grep -ciE 'amd|ati')"
-    if [ "${n:-0}" -ge 2 ]; then
-        ok "$n AMD display devices"
-        [ "${#ids[@]}" -gt 1 ] && warn "devices are not identical (${ids[*]}); fusing wants identical GPUs"
-    else
-        warn "only ${n:-0} AMD display device(s); dual-GPU fusing will not help"
+amd_n=0
+amd_ids=()
+for vfile in /sys/class/drm/card[0-9]*/device/vendor; do
+    [ -r "$vfile" ] || continue
+    ven="$(tr -d '[:space:]' < "$vfile" 2>/dev/null || true)"
+    if [ "$ven" = "0x1002" ]; then
+        amd_n=$((amd_n + 1))
+        dfile="$(dirname "$vfile")/device"
+        if [ -r "$dfile" ]; then
+            did="$(tr -d '[:space:]' < "$dfile" 2>/dev/null || true)"
+            seen=0
+            for e in "${amd_ids[@]:-}"; do [ "$e" = "$did" ] && seen=1; done
+            [ "$seen" -eq 0 ] && amd_ids+=("$did")
+        fi
     fi
-fi
-for node in /dev/dri/renderD128 /dev/dri/renderD129; do
-    [ -e "$node" ] || warn "missing $node (expected two render nodes)"
 done
+if [ "$amd_n" -eq 0 ] && command -v lspci >/dev/null 2>&1; then
+    mapfile -t amd_ids < <(lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' | grep -iE 'amd|ati' | grep -oE '\[1002:[0-9a-f]{4}\]' | sort -u)
+    amd_n="$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' | grep -ciE 'amd|ati')"
+fi
+
+if [ "${amd_n:-0}" -ge 2 ]; then
+    ok "$amd_n AMD display devices"
+    [ "${#amd_ids[@]}" -gt 1 ] && warn "devices are not identical (${amd_ids[*]}); fusing wants identical GPUs"
+else
+    warn "only ${amd_n:-0} AMD display device(s); dual-GPU fusing will not help"
+fi
+
+rnodes=(/dev/dri/renderD*)
+if [ ! -e "${rnodes[0]:-}" ]; then
+    warn "no /dev/dri/renderD* nodes found"
+else
+    [ "${#rnodes[@]}" -lt 2 ] && warn "only ${#rnodes[@]} render node(s) in /dev/dri (expected at least 2)"
+    for rn in "${rnodes[@]}"; do
+        if [ ! -r "$rn" ] || [ ! -w "$rn" ]; then
+            bad "no read/write access to $rn (add user to render/video group: sudo usermod -aG render,video \"$USER\" && re-login)"
+            break
+        fi
+    done
+fi
 
 head_ "Runtime"
-if command -v vulkaninfo >/dev/null 2>&1 && [ -f "$MANIFEST" ]; then
-    dev="$(timeout 30 env VK_DRIVER_FILES="$MANIFEST:$ROOT/radeon_icd_i386.json" \
-              VK_ICD_FILENAMES="$MANIFEST:$ROOT/radeon_icd_i386.json" \
-              vulkaninfo --summary 2>/dev/null | grep 'deviceName' | head -1 | sed 's/.*= *//' || true)"
+VKINFO_BIN="$(PATH="$PATH:/usr/sbin:/sbin" command -v vulkaninfo 2>/dev/null || true)"
+if [ -n "$VKINFO_BIN" ] && [ -f "$MANIFEST" ]; then
+    ICDS_TEST="$MANIFEST"
+    if [ -f "$MANIFEST_32" ]; then
+        ICDS_TEST="$MANIFEST:$MANIFEST_32"
+    fi
+    dev="$(timeout 30 env VK_DRIVER_FILES="$ICDS_TEST" VK_ICD_FILENAMES="$ICDS_TEST" \
+              "$VKINFO_BIN" --summary 2>/dev/null | grep 'deviceName' | head -1 | sed 's/.*= *//' || true)"
     case "$dev" in
         *CrossFire-VK*SINGLE*)
             if [ "${FILE_MODE:-afr}" != "single" ]; then
@@ -135,19 +200,23 @@ if command -v vulkaninfo >/dev/null 2>&1 && [ -f "$MANIFEST" ]; then
             fi
             ;;
         *CrossFire-VK*) ok "Vulkan reports the fused device: $dev" ;;
-        "")             warn "could not query vulkaninfo (is it installed?)" ;;
+        "")             warn "could not query vulkaninfo (is vulkan-tools installed?)" ;;
         *)              bad "Vulkan sees '$dev' - the fused ICD is not being used" ;;
     esac
+else
+    say "vulkaninfo: not installed (optional; install vulkan-tools to verify loader output)"
 fi
 
-unit_hits="$(systemctl list-unit-files gpu-crash-log.service 2>/dev/null | grep -c gpu-crash-log || true)"
-if [ "${unit_hits:-0}" -gt 0 ]; then
-    st="$(systemctl is-active gpu-crash-log 2>/dev/null)"
-    last="$(sudo -n tail -1 /var/log/gpu-crash-tail.log 2>/dev/null | cut -c1-19)"
-    [ "$st" = active ] && ok "crash breadcrumb logger: active${last:+ (last sample $last)}" \
-                       || warn "crash breadcrumb logger: $st"
-else
-    say "crash breadcrumb logger: not installed (optional, see README)"
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    unit_hits="$(systemctl list-unit-files gpu-crash-log.service 2>/dev/null | grep -c gpu-crash-log || true)"
+    if [ "${unit_hits:-0}" -gt 0 ]; then
+        st="$(systemctl is-active gpu-crash-log 2>/dev/null)"
+        last="$(sudo -n tail -1 /var/log/gpu-crash-tail.log 2>/dev/null | cut -c1-19)"
+        [ "$st" = active ] && ok "crash breadcrumb logger: active${last:+ (last sample $last)}" \
+                           || warn "crash breadcrumb logger: $st"
+    else
+        say "crash breadcrumb logger: not installed (optional, see ARCHITECTURE.md)"
+    fi
 fi
 
 head_ "Summary"

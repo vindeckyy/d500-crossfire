@@ -185,13 +185,21 @@ RadvLibrary& cf_get_radv_lib() {
 
         const char* paths[] = {
             std::getenv("D500_CF_RADV_PATH"),
-            "/usr/lib/libvulkan_radeon.so",
             "/overrides/lib/x86_64-linux-gnu/libvulkan_radeon.so",
             "/usr/lib/pressure-vessel/overrides/lib/x86_64-linux-gnu/libvulkan_radeon.so",
-            "/run/host/usr/lib/libvulkan_radeon.so",
-            "/run/host/usr/lib64/libvulkan_radeon.so",
-            "/usr/lib64/libvulkan_radeon.so",
+            "/usr/lib/x86_64-linux-gnu/GL/default/lib/libvulkan_radeon.so",
             "/usr/lib/x86_64-linux-gnu/libvulkan_radeon.so",
+            "/usr/lib/aarch64-linux-gnu/libvulkan_radeon.so",
+            "/usr/lib/powerpc64le-linux-gnu/libvulkan_radeon.so",
+            "/usr/lib/riscv64-linux-gnu/libvulkan_radeon.so",
+            "/usr/lib64/libvulkan_radeon.so",
+            "/run/opengl-driver/lib/libvulkan_radeon.so",
+            "/run/host/usr/lib64/libvulkan_radeon.so",
+            "/run/host/usr/lib/x86_64-linux-gnu/libvulkan_radeon.so",
+            "/run/host/usr/lib/libvulkan_radeon.so",
+            "/usr/local/lib64/libvulkan_radeon.so",
+            "/usr/local/lib/libvulkan_radeon.so",
+            "/usr/lib/libvulkan_radeon.so",
             "libvulkan_radeon.so",
         };
         for (const char* p : paths) {

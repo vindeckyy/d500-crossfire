@@ -9,15 +9,25 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(BUILD_BENCH "Build the cf-bench multi-GPU raymarcher benchmark" ON)
+option(CF_PORTABLE_BINARY "Avoid host-specific -mtune=native scheduling flags" OFF)
 
-# Locate Vulkan headers + vk.xml (use user-supplied path, system install, or auto-fetch Khronos Vulkan-Headers)
+include(CheckCXXCompilerFlag)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+# Locate Vulkan headers + vk.xml across standard distro / SDK / NixOS prefixes, or auto-fetch Khronos Vulkan-Headers
 set(VK_HEADERS_DIR "" CACHE PATH "Path to Vulkan-Headers include directory")
 set(VK_XML_PATH "" CACHE FILEPATH "Path to Khronos vk.xml registry file")
 
 if(NOT VK_HEADERS_DIR OR NOT VK_XML_PATH)
-    if(EXISTS "/usr/include/vulkan/vk_icd.h" AND EXISTS "/usr/share/vulkan/registry/vk.xml")
-        set(VK_HEADERS_DIR "/usr/include")
-        set(VK_XML_PATH "/usr/share/vulkan/registry/vk.xml")
+    find_path(CF_SYS_VK_HEADERS NAMES vulkan/vk_icd.h
+        HINTS ENV VULKAN_SDK /usr/include /usr/local/include
+        PATH_SUFFIXES include)
+    find_file(CF_SYS_VK_XML NAMES vk.xml
+        HINTS ENV VULKAN_SDK /usr/share/vulkan/registry /usr/local/share/vulkan/registry
+        PATH_SUFFIXES share/vulkan/registry vulkan/registry)
+    if(CF_SYS_VK_HEADERS AND CF_SYS_VK_XML)
+        set(VK_HEADERS_DIR "${CF_SYS_VK_HEADERS}")
+        set(VK_XML_PATH "${CF_SYS_VK_XML}")
     else()
         include(FetchContent)
         message(STATUS "System Vulkan-Headers + vk.xml not found; fetching Khronos Vulkan-Headers...")
@@ -33,16 +43,19 @@ if(NOT VK_HEADERS_DIR OR NOT VK_XML_PATH)
     endif()
 endif()
 
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(LIBDRM_AMDGPU QUIET libdrm_amdgpu)
     pkg_check_modules(LIBDRM QUIET libdrm)
 endif()
 if(NOT LIBDRM_AMDGPU_FOUND)
-    find_library(DRM_AMDGPU_LIB NAMES drm_amdgpu)
-    find_library(DRM_LIB NAMES drm)
-    find_path(DRM_INCLUDE_DIR NAMES amdgpu.h PATH_SUFFIXES libdrm)
+    find_library(DRM_AMDGPU_LIB NAMES drm_amdgpu
+        HINTS /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/local/lib64 /usr/local/lib /usr/lib)
+    find_library(DRM_LIB NAMES drm
+        HINTS /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/local/lib64 /usr/local/lib /usr/lib)
+    find_path(DRM_INCLUDE_DIR NAMES amdgpu.h
+        HINTS /usr/include /usr/local/include
+        PATH_SUFFIXES libdrm drm)
     if(DRM_AMDGPU_LIB AND DRM_LIB AND DRM_INCLUDE_DIR)
         set(LIBDRM_AMDGPU_FOUND TRUE)
         set(LIBDRM_AMDGPU_LIBRARIES "${DRM_AMDGPU_LIB}" "${DRM_LIB}")
@@ -87,12 +100,35 @@ else()
     set(CF_SDMA_LIBS "")
 endif()
 
+set(CF_EXTRA_COMPILE_OPTS "")
+set(CF_LTO_FLAG "")
+check_cxx_compiler_flag("-fno-plt" CF_HAS_FNO_PLT)
+if(CF_HAS_FNO_PLT)
+    list(APPEND CF_EXTRA_COMPILE_OPTS "-fno-plt")
+endif()
+check_cxx_compiler_flag("-flto=auto" CF_HAS_FLTO_AUTO)
+if(CF_HAS_FLTO_AUTO)
+    set(CF_LTO_FLAG "-flto=auto")
+else()
+    check_cxx_compiler_flag("-flto" CF_HAS_FLTO)
+    if(CF_HAS_FLTO)
+        set(CF_LTO_FLAG "-flto")
+    endif()
+endif()
+if(CF_LTO_FLAG)
+    list(APPEND CF_EXTRA_COMPILE_OPTS "${CF_LTO_FLAG}")
+endif()
+if(NOT CF_PORTABLE_BINARY AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    check_cxx_compiler_flag("-mtune=native" CF_HAS_MTUNE_NATIVE)
+    if(CF_HAS_MTUNE_NATIVE)
+        list(APPEND CF_EXTRA_COMPILE_OPTS "-mtune=native")
+    endif()
+endif()
+
 target_compile_options(vulkan_d500_crossfire PRIVATE
     -O3
     -DNDEBUG
-    -fno-plt
-    -flto=auto
-    -mtune=ivybridge
+    ${CF_EXTRA_COMPILE_OPTS}
     -Wall
     -Wextra
     -Wno-unused-parameter
@@ -102,12 +138,24 @@ target_compile_options(vulkan_d500_crossfire PRIVATE
 
 # Export ONLY the standard Vulkan ICD loader entry points!
 set_target_properties(vulkan_d500_crossfire PROPERTIES
-    LINK_FLAGS "-flto=auto -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/icd.map"
+    LINK_FLAGS "${CF_LTO_FLAG} -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/icd.map"
 )
 
-# Find libvulkan_radeon.so and link with --no-as-needed so Steam Pressure Vessel
-# (capsule-capture-libs) automatically captures RADV + Mesa/LLVM deps into containers.
-find_library(RADV_ICD_LIB NAMES vulkan_radeon HINTS /usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu)
+# Locate 64-bit libvulkan_radeon.so across multiarch/lib64/NixOS/Arch layouts (verifying ELFCLASS64 so
+# multilib distros where /usr/lib/libvulkan_radeon.so is 32-bit never pick the wrong ABI!) and link
+# with --no-as-needed so Steam Pressure Vessel (capsule-capture-libs) captures RADV + Mesa deps.
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/detect_radv_icd.py" --bits 64
+    OUTPUT_VARIABLE CF_DETECTED_RADV64
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE CF_RADV64_RC
+)
+if(CF_RADV64_RC EQUAL 0 AND EXISTS "${CF_DETECTED_RADV64}")
+    set(RADV_ICD_LIB "${CF_DETECTED_RADV64}")
+else()
+    find_library(RADV_ICD_LIB NAMES vulkan_radeon
+        HINTS /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib64 /run/opengl-driver/lib /usr/local/lib64 /usr/local/lib /usr/lib)
+endif()
 if(RADV_ICD_LIB)
     target_link_libraries(vulkan_d500_crossfire PRIVATE
         -Wl,--no-as-needed "${RADV_ICD_LIB}" -Wl,--as-needed
@@ -119,13 +167,14 @@ else()
     target_link_libraries(vulkan_d500_crossfire PRIVATE ${CF_SDMA_LIBS} dl pthread)
 endif()
 
-# Generate local ICD manifest pointing to the built .so (in build dir; keep source-tree copy only for in-tree build/)
+# Generate local 64-bit & 32-bit fallback ICD manifests matching this distro's paths
 set(CF_ICD_LIBRARY_PATH "${CMAKE_CURRENT_BINARY_DIR}/libvulkan_d500_crossfire.so")
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/d500_crossfire_icd.json.in"
     "${CMAKE_CURRENT_BINARY_DIR}/d500_crossfire_icd.json"
     @ONLY
 )
+set(CF_32_MANIFEST_OUTS "${CMAKE_CURRENT_BINARY_DIR}/radeon_icd_i386.json")
 if("${CMAKE_CURRENT_BINARY_DIR}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build")
     configure_file(
         "${CMAKE_CURRENT_SOURCE_DIR}/d500_crossfire_icd.json.in"
@@ -133,24 +182,51 @@ if("${CMAKE_CURRENT_BINARY_DIR}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build")
         @ONLY
     )
 endif()
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/detect_radv_icd.py" --write-32 ${CF_32_MANIFEST_OUTS}
+)
 
-# Optional heavy GPU scaling benchmark (cf-bench)
+# Optional heavy GPU scaling benchmark (cf-bench) — supports either shaderc (glslc) or glslangValidator!
 if(BUILD_BENCH)
     find_program(GLSLC_EXE glslc)
+    find_program(GLSLANG_EXE glslangValidator)
     find_package(PkgConfig QUIET)
     if(PkgConfig_FOUND)
         pkg_check_modules(XCB QUIET xcb)
         pkg_check_modules(VULKAN_LOADER QUIET vulkan)
     endif()
-    if(GLSLC_EXE AND XCB_FOUND AND VULKAN_LOADER_FOUND)
+    if(NOT XCB_FOUND)
+        find_library(XCB_LIB_FALLBACK NAMES xcb)
+        find_path(XCB_INC_FALLBACK NAMES xcb/xcb.h)
+        if(XCB_LIB_FALLBACK AND XCB_INC_FALLBACK)
+            set(XCB_FOUND TRUE)
+            set(XCB_LIBRARIES "${XCB_LIB_FALLBACK}")
+            set(XCB_INCLUDE_DIRS "${XCB_INC_FALLBACK}")
+        endif()
+    endif()
+    if(NOT VULKAN_LOADER_FOUND)
+        find_library(VK_LOADER_FALLBACK NAMES vulkan)
+        if(VK_LOADER_FALLBACK)
+            set(VULKAN_LOADER_FOUND TRUE)
+            set(VULKAN_LOADER_LIBRARIES "${VK_LOADER_FALLBACK}")
+        endif()
+    endif()
+    if((GLSLC_EXE OR GLSLANG_EXE) AND XCB_FOUND AND VULKAN_LOADER_FOUND)
+        if(GLSLC_EXE)
+            set(CF_SPV_COMPILE_VERT "${GLSLC_EXE}" "${CMAKE_CURRENT_SOURCE_DIR}/bench/shader.vert" -o "${CMAKE_CURRENT_BINARY_DIR}/shader.vert.spv")
+            set(CF_SPV_COMPILE_FRAG "${GLSLC_EXE}" "${CMAKE_CURRENT_SOURCE_DIR}/bench/shader.frag" -o "${CMAKE_CURRENT_BINARY_DIR}/shader.frag.spv")
+        else()
+            set(CF_SPV_COMPILE_VERT "${GLSLANG_EXE}" -V "${CMAKE_CURRENT_SOURCE_DIR}/bench/shader.vert" -o "${CMAKE_CURRENT_BINARY_DIR}/shader.vert.spv")
+            set(CF_SPV_COMPILE_FRAG "${GLSLANG_EXE}" -V "${CMAKE_CURRENT_SOURCE_DIR}/bench/shader.frag" -o "${CMAKE_CURRENT_BINARY_DIR}/shader.frag.spv")
+        endif()
         add_custom_command(
             OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shader.vert.spv"
-            COMMAND "${GLSLC_EXE}" "${CMAKE_CURRENT_SOURCE_DIR}/bench/shader.vert" -o "${CMAKE_CURRENT_BINARY_DIR}/shader.vert.spv"
+            COMMAND ${CF_SPV_COMPILE_VERT}
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/bench/shader.vert"
         )
         add_custom_command(
             OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shader.frag.spv"
-            COMMAND "${GLSLC_EXE}" "${CMAKE_CURRENT_SOURCE_DIR}/bench/shader.frag" -o "${CMAKE_CURRENT_BINARY_DIR}/shader.frag.spv"
+            COMMAND ${CF_SPV_COMPILE_FRAG}
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/bench/shader.frag"
         )
         add_custom_target(cf_bench_shaders ALL DEPENDS
@@ -171,8 +247,10 @@ if(BUILD_TESTING)
     # The shared library only exports loader symbols, so link its objects directly.
     add_executable(cf-sync-test tests/sync_test.cpp $<TARGET_OBJECTS:vulkan_d500_crossfire>)
     add_dependencies(cf-sync-test vulkan_d500_crossfire)
-    target_compile_options(cf-sync-test PRIVATE -O3 -flto=auto)
-    set_target_properties(cf-sync-test PROPERTIES LINK_FLAGS "-flto=auto")
+    target_compile_options(cf-sync-test PRIVATE -O3 ${CF_LTO_FLAG})
+    if(CF_LTO_FLAG)
+        set_target_properties(cf-sync-test PROPERTIES LINK_FLAGS "${CF_LTO_FLAG}")
+    endif()
     target_include_directories(cf-sync-test PRIVATE "${VK_HEADERS_DIR}" src "${GEN_DIR}" ${LIBDRM_AMDGPU_INCLUDE_DIRS} ${LIBDRM_INCLUDE_DIRS})
     target_link_libraries(cf-sync-test PRIVATE ${CF_SDMA_LIBS} dl pthread)
     add_test(NAME cf-sync COMMAND cf-sync-test)

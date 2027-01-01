@@ -3,9 +3,20 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ICD_64="$ROOT/build/d500_crossfire_icd.json"
 [ -f "$ICD_64" ] || ICD_64="$ROOT/d500_crossfire_icd.json"
-export VK_DRIVER_FILES="$ICD_64:$ROOT/radeon_icd_i386.json"
-export VK_ICD_FILENAMES="$ICD_64:$ROOT/radeon_icd_i386.json"
-# Disable Mesa device select layer since our ICD already presents 1 fused virtual dual-D500 GPU
+ICD_32="$ROOT/build/radeon_icd_i386.json"
+[ -f "$ICD_32" ] || ICD_32="$ROOT/radeon_icd_i386.json"
+
+ICDS="$ICD_64"
+if [ -f "$ICD_32" ]; then
+    LIB32="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ICD_32" | head -1)"
+    if [ -n "$LIB32" ] && [ -f "$LIB32" ]; then
+        ICDS="$ICD_64:$ICD_32"
+    fi
+fi
+
+export VK_DRIVER_FILES="$ICDS"
+export VK_ICD_FILENAMES="$ICDS"
+# Disable Mesa device select layer since our ICD already presents 1 fused virtual dual-GPU device
 export NODEVICE_SELECT=1
 export MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1
 export D500_CF_MODE="${D500_CF_MODE:-afr}"

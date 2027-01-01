@@ -58,36 +58,91 @@ compatibility](#limits--compatibility)**.
 - **No root, no daemons, no permanent changes.** User-level install, one file to
   write and one file to delete. `--uninstall` reverts to stock RADV.
 
-## Quick start
+## Quick start (Any Linux Distro)
 
-**Requirements:** a 64-bit Linux with Mesa RADV, `libdrm` (`libdrm_amdgpu`), `cmake` + a C++20 compiler, and **two identical AMD GPUs**. On Arch:
+**Requirements:** a 64-bit Linux system with Mesa RADV, `libdrm` (`libdrm_amdgpu`), `cmake` + a C++20 compiler (`g++` or `clang++`), `python3`, and **two identical AMD GPUs**.
 
-```bash
-sudo pacman -S --needed base-devel cmake python libdrm vulkan-icd-loader vulkan-radeon
-# Optional (for cf-bench and vulkaninfo diagnostics):
-sudo pacman -S --needed shaderc libxcb vulkan-tools
-```
-
-Then, as your normal user (**no sudo**):
+`install.sh` **auto-detects your Linux distribution, package manager, 64-bit/32-bit RADV library layout, display-connected GPU, and desktop session environment** (`uwsm`, `systemd` `environment.d` for GNOME/Sway/Cosmic, KDE `plasma-workspace/env`, Debian/Ubuntu X11 `~/.xsessionrc`, and OpenRC/runit `~/.profile`):
 
 ```bash
 git clone https://github.com/vindeckyy/d500-crossfire.git
 cd d500-crossfire
-./scripts/install.sh          # build, verify, and enable for your user
+./scripts/install.sh --install-deps   # auto-installs packages for your distro, builds, verifies & enables
 ```
 
-That single command checks your machine, builds the driver, runs the unit tests,
-and writes the session environment file for your desktop (uwsm `env.d` or
-systemd `environment.d`, whichever you have). Then:
+Or install packages manually first (or inspect what `install.sh` detected with `./scripts/install.sh --print-deps`) and run `./scripts/install.sh` (**no sudo needed** once packages are present):
+
+<details>
+<summary><strong>Manual package commands by Linux distro (Arch, Ubuntu/Debian, Fedora, openSUSE, Void, Gentoo, Alpine, Solus, NixOS, Bazzite/SteamOS)</strong></summary>
+
+- **Arch / CachyOS / EndeavourOS / Manjaro / Garuda / Artix / Omarchy (`pacman`)**:
+  ```bash
+  sudo pacman -S --needed base-devel cmake python pkgconf libdrm vulkan-icd-loader vulkan-radeon shaderc libxcb vulkan-tools
+  # Optional 32-bit Steam/Proton fallback (with [multilib] enabled):
+  sudo pacman -S --needed lib32-vulkan-radeon
+  ```
+- **Ubuntu / Debian / Linux Mint / Pop!_OS / Zorin (`apt`)**:
+  ```bash
+  sudo apt-get update
+  sudo apt-get install -y build-essential cmake pkg-config python3 git libdrm-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers glslang-tools libxcb1-dev vulkan-tools
+  # Optional 32-bit Steam/Proton fallback:
+  sudo dpkg --add-architecture i386 && sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers:i386
+  ```
+- **Fedora / Nobara / Ultramarine / RHEL / AlmaLinux / Rocky (`dnf`)**:
+  ```bash
+  sudo dnf install -y gcc-c++ make cmake pkgconf-pkg-config python3 git libdrm-devel vulkan-loader vulkan-loader-devel vulkan-headers mesa-vulkan-drivers glslang libxcb-devel vulkan-tools
+  # Optional 32-bit Steam/Proton fallback:
+  sudo dnf install -y mesa-vulkan-drivers.i686
+  ```
+- **openSUSE Tumbleweed & Leap (`zypper`)**:
+  ```bash
+  sudo zypper install -y gcc-c++ make cmake pkg-config python3 git libdrm-devel libvulkan1 vulkan-devel libvulkan_radeon glslang-devel libxcb-devel vulkan-tools
+  # Optional 32-bit Steam/Proton fallback:
+  sudo zypper install -y libvulkan_radeon-32bit
+  ```
+- **Void Linux (`xbps-install`)**:
+  ```bash
+  sudo xbps-install -Sy base-devel cmake pkg-config python3 git libdrm-devel vulkan-loader vulkan-headers mesa-vulkan-radeon glslang libxcb-devel Vulkan-Tools
+  # Optional 32-bit Steam/Proton fallback:
+  sudo xbps-install -Sy void-repo-multilib && sudo xbps-install -Sy mesa-vulkan-radeon-32bit
+  ```
+- **Gentoo (`emerge`)**:
+  ```bash
+  # Ensure VIDEO_CARDS="amdgpu radeonsi" and USE="vulkan" (plus abi_x86_32 for 32-bit games)
+  sudo emerge --noreplace dev-build/cmake dev-util/pkgconf dev-lang/python x11-libs/libdrm media-libs/vulkan-loader dev-util/vulkan-headers media-libs/mesa dev-util/glslang x11-libs/libxcb dev-util/vulkan-tools
+  ```
+- **Alpine / Chimera Linux (`apk`)**:
+  ```bash
+  sudo apk add build-base linux-headers cmake pkgconf python3 git libdrm-dev vulkan-loader-dev vulkan-headers mesa-vulkan-ati glslang libxcb-dev vulkan-tools
+  ```
+- **Solus (`eopkg`)**:
+  ```bash
+  sudo eopkg install -c system.devel
+  sudo eopkg install -y cmake pkg-config python3 git libdrm-devel vulkan vulkan-devel vulkan-headers mesalib glslang libxcb-devel vulkan-tools
+  ```
+- **NixOS (`shell.nix`)**:
+  ```bash
+  # Ensure hardware.graphics.enable = true; (and enable32Bit = true;) in configuration.nix, then:
+  nix-shell --run "./scripts/install.sh"
+  ```
+- **Immutable Desktops — Bazzite / SteamOS / Fedora Silverblue & Kinoite (`distrobox`)**:
+  ```bash
+  # Build inside a container sharing your home directory, then wire the host user session:
+  distrobox create -n cf-build --image fedora:latest
+  distrobox enter cf-build -- ./scripts/install.sh --install-deps --check
+  ./scripts/install.sh
+  ```
+
+</details>
+
+After `./scripts/install.sh` finishes:
 
 ```bash
-# log out and back in  (a running compositor keeps its old environment)
+# log out and back in  (a running compositor or Steam keeps its old environment)
 ./scripts/d500-cf-doctor      # confirm everything is live
 ```
 
-`d500-cf-doctor` answers "is it actually working, and if not why", including the
-traps that otherwise look like the driver doing nothing. Exit code is `0` when
-healthy, so it is safe in scripts.
+`d500-cf-doctor` answers "is it actually working, and if not why", including `/dev/dri/renderD*` permissions, stray `env.d` backup files, and Flatpak Steam sandbox overrides. Exit code is `0` when healthy, so it is safe in scripts.
 
 It defaults to **AFR**, the faster of the two dual-GPU modes. If a game flickers
 or looks uneven, read [Choosing a mode](#choosing-a-mode-afr-vs-sfr) before
@@ -97,8 +152,10 @@ Useful flags:
 
 | command | effect |
 |---|---|
+| `./scripts/install.sh --install-deps` | auto-detect distro, install packages, build, verify, and enable |
+| `./scripts/install.sh --print-deps` | print detected distro package command without running `sudo` |
 | `./scripts/install.sh --check` | build and verify only, change nothing |
-| `./scripts/install.sh --uninstall` | remove the session wiring, keep the build |
+| `./scripts/install.sh --uninstall` | remove all user session wiring cleanly, keep the build |
 | `./scripts/d500-cf-doctor --quiet` | exit code only |
 
 To try it on one game without enabling it globally, use the launch wrapper or a
@@ -212,9 +269,9 @@ All numbers below are measured on the **100% stable shipping Tahiti configuratio
 
 ### Dependencies
 - C++20 compiler (`g++` or `clang++`), `cmake` (≥ 3.16), `python3`
-- Mesa RADV (`vulkan-radeon`, plus optional `lib32-vulkan-radeon` for 32-bit fallback) and `libdrm` (`libdrm_amdgpu`)
-- `vulkan-headers` (optional — CMake automatically fetches Khronos `Vulkan-Headers` if not installed system-wide)
-- Optional (for `cf-bench`): `shaderc` (`glslc`), `libxcb`, `vulkan-icd-loader`
+- Mesa RADV (`vulkan-radeon` / `mesa-vulkan-drivers` / `libvulkan_radeon` / `mesa-vulkan-ati`, plus optional 32-bit RADV for 32-bit games) and `libdrm` (`libdrm_amdgpu`)
+- `vulkan-headers` (optional — CMake finds system/SDK/NixOS headers or automatically fetches Khronos `Vulkan-Headers` if not installed)
+- Optional (for `cf-bench` & `cf-unity-stress`): `glslc` (`shaderc`) **or** `glslangValidator` (`glslang` / `glslang-tools`), `libxcb` dev headers, and Vulkan loader (`libvulkan`)
 
 ### Build
 ```bash
@@ -223,7 +280,7 @@ cd d500-crossfire
 cmake -S . -B build
 cmake --build build -j$(nproc)
 ```
-This builds `build/libvulkan_d500_crossfire.so` and generates `d500_crossfire_icd.json`. With the optional benchmark dependencies it also builds `build/cf-bench`.
+This builds `build/libvulkan_d500_crossfire.so`, generates `d500_crossfire_icd.json`, and auto-detects your distro's 32-bit RADV library (`ELFCLASS32` across `/usr/lib32`, `/usr/lib/i386-linux-gnu`, `/usr/lib`, or `/run/opengl-driver-32/lib`) to generate `radeon_icd_i386.json`. Pass `-DCF_PORTABLE_BINARY=ON` when packaging prebuilt binaries for distribution across machines.
 
 ### Verify queue synchronization
 
@@ -286,6 +343,18 @@ To override VSync (unlock FPS) or select `sfr` / `single` per game:
 ```bash
 D500_CF_PRESENT_MODE=immediate %command%
 D500_CF_MODE=sfr %command%
+```
+
+**Flatpak Steam (`com.valvesoftware.Steam`)**: Flatpak sandboxes `$HOME` by default, so grant read-only access to your build directory and pass the ICD manifest into the Flatpak environment once:
+```bash
+flatpak override --user \
+  --filesystem="/full/path/to/d500-crossfire:ro" \
+  --env=VK_DRIVER_FILES="/full/path/to/d500-crossfire/d500_crossfire_icd.json:/full/path/to/d500-crossfire/build/radeon_icd_i386.json" \
+  --env=NODEVICE_SELECT=1 \
+  --env=MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1 \
+  --env=D500_CF_MODE=afr \
+  --env=D500_CF_PACE=1 \
+  com.valvesoftware.Steam
 ```
 
 ### Run the Built-In Benchmark
@@ -368,13 +437,15 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete technical deep dive, `am
 
 ```
 ├── ARCHITECTURE.md           # Full v2.3 architecture, hardware SDMA findings & safety model
-├── CMakeLists.txt            # Self-contained CMake build (LTO + libdrm_amdgpu + auto Vulkan-Headers)
+├── CMakeLists.txt            # Cross-distro CMake build (GCC/Clang LTO, glslc/glslang, auto Vulkan-Headers)
+├── shell.nix                 # Ready-to-use NixOS build & runtime development shell
 ├── d500_crossfire_icd.json.in# Template for generated 64-bit ICD manifest
-├── radeon_icd_i386.json      # 32-bit RADV fallback manifest
+├── radeon_icd_i386.json      # Auto-generated 32-bit RADV fallback manifest (multiarch/lib32/lib/NixOS)
 ├── scripts/
 │   ├── gen_dispatch.py       # Khronos vk.xml -> O(log N) C++ dispatch & handle-unwrapper generator
-│   ├── install.sh            # one-command build + enable (see Quick start)
-│   ├── d500-cf-doctor        # "is it working, and if not why" diagnostics
+│   ├── detect_radv_icd.py    # ELFCLASS64/32 RADV library & manifest detector across all distros
+│   ├── install.sh            # Cross-distro auto-detecting package/build/session installer
+│   ├── d500-cf-doctor        # "is it working, and if not why" diagnostics across desktops/distros
 │   ├── d500-cf-run           # Vulkan / Proton / Steam launch wrapper
 │   └── d500-cf-gl            # OpenGL-via-Zink launch wrapper
 ├── src/
