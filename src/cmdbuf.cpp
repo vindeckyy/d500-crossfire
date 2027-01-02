@@ -21,6 +21,273 @@ extern void cf_unwrap_template_data(CfArena& arena, const CfDescriptorUpdateTemp
 //      drive band-subdividing binary-search horizontal split balancing.
 // =============================================================================
 
+enum class SecTapeTag : uint8_t {
+    BindPipeline = 1,
+    SetViewport,
+    SetScissor,
+    SetScissorWithCount,
+    SetStencilReference,
+    SetStencilCompareMask,
+    SetStencilWriteMask,
+    SetDepthBias,
+    SetBlendConstants,
+    SetLineWidth,
+    SetVertexInputEXT,
+    BindDescriptorSets,
+    BindVertexBuffers,
+    BindIndexBuffer,
+    PushConstants,
+    ClearAttachments,
+    Draw,
+    DrawIndexed,
+    DrawIndirect,
+    DrawIndexedIndirect,
+};
+
+static inline void tape_bytes(std::vector<uint8_t>& t, const void* src, size_t n) {
+    if (n == 0) return;
+    const size_t o = t.size();
+    t.resize(o + n);
+    std::memcpy(t.data() + o, src, n);
+}
+
+template <typename T>
+static inline void tape_pod(std::vector<uint8_t>& t, const T& v) {
+    tape_bytes(t, &v, sizeof(T));
+}
+
+template <typename T>
+static inline T tape_read_pod(const uint8_t*& p) {
+    T v;
+    std::memcpy(&v, p, sizeof(T));
+    p += sizeof(T);
+    return v;
+}
+
+static VkResult begin_sec_on_gpu(CfCommandBuffer* cb, int g) {
+    VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    inh.renderPass = cb->secInhRp ? cb->secInhRp->real[g] : VK_NULL_HANDLE;
+    inh.subpass = cb->secInhSubpass;
+    inh.framebuffer = cb->secInhFb ? cb->secInhFb->real[g] : VK_NULL_HANDLE;
+    inh.occlusionQueryEnable = cb->secInhOcclusion;
+    inh.queryFlags = cb->secInhQueryFlags;
+    inh.pipelineStatistics = cb->secInhPipeStats;
+
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = cb->beginFlags;
+    bi.pInheritanceInfo = &inh;
+    VkResult r = cb->dev->radv[g].vkBeginCommandBuffer(cb->real[g], &bi);
+    if (r == VK_SUCCESS) cb->realBegunMask |= (uint8_t)(1u << g);
+    return r;
+}
+
+static void replay_sec_tape_to_gpu(CfCommandBuffer* cb, int g) {
+    auto& radv = cb->dev->radv[g];
+    VkCommandBuffer rcb = cb->real[g];
+    const uint8_t* p = cb->secTape.data();
+    const uint8_t* const end = p + cb->secTape.size();
+    while (p < end) {
+        const auto tag = static_cast<SecTapeTag>(*p++);
+        switch (tag) {
+            case SecTapeTag::BindPipeline: {
+                auto bp = tape_read_pod<VkPipelineBindPoint>(p);
+                auto* cp = tape_read_pod<CfPipeline*>(p);
+                radv.vkCmdBindPipeline(rcb, bp, cp ? cp->real[g] : VK_NULL_HANDLE);
+                break;
+            }
+            case SecTapeTag::SetViewport: {
+                uint32_t first = tape_read_pod<uint32_t>(p);
+                uint32_t cnt = tape_read_pod<uint32_t>(p);
+                const auto* vps = reinterpret_cast<const VkViewport*>(p);
+                p += sizeof(VkViewport) * cnt;
+                radv.vkCmdSetViewport(rcb, first, cnt, vps);
+                break;
+            }
+            case SecTapeTag::SetScissor: {
+                uint32_t first = tape_read_pod<uint32_t>(p);
+                uint32_t cnt = tape_read_pod<uint32_t>(p);
+                const auto* scs = reinterpret_cast<const VkRect2D*>(p);
+                p += sizeof(VkRect2D) * cnt;
+                radv.vkCmdSetScissor(rcb, first, cnt, scs);
+                break;
+            }
+            case SecTapeTag::SetScissorWithCount: {
+                uint32_t cnt = tape_read_pod<uint32_t>(p);
+                const auto* scs = reinterpret_cast<const VkRect2D*>(p);
+                p += sizeof(VkRect2D) * cnt;
+                radv.vkCmdSetScissorWithCount(rcb, cnt, scs);
+                break;
+            }
+            case SecTapeTag::SetStencilReference: {
+                auto face = tape_read_pod<VkStencilFaceFlags>(p);
+                uint32_t ref = tape_read_pod<uint32_t>(p);
+                radv.vkCmdSetStencilReference(rcb, face, ref);
+                break;
+            }
+            case SecTapeTag::SetStencilCompareMask: {
+                auto face = tape_read_pod<VkStencilFaceFlags>(p);
+                uint32_t m = tape_read_pod<uint32_t>(p);
+                radv.vkCmdSetStencilCompareMask(rcb, face, m);
+                break;
+            }
+            case SecTapeTag::SetStencilWriteMask: {
+                auto face = tape_read_pod<VkStencilFaceFlags>(p);
+                uint32_t m = tape_read_pod<uint32_t>(p);
+                radv.vkCmdSetStencilWriteMask(rcb, face, m);
+                break;
+            }
+            case SecTapeTag::SetDepthBias: {
+                float c = tape_read_pod<float>(p);
+                float cl = tape_read_pod<float>(p);
+                float sl = tape_read_pod<float>(p);
+                radv.vkCmdSetDepthBias(rcb, c, cl, sl);
+                break;
+            }
+            case SecTapeTag::SetBlendConstants: {
+                const float* bc = reinterpret_cast<const float*>(p);
+                p += sizeof(float) * 4;
+                radv.vkCmdSetBlendConstants(rcb, bc);
+                break;
+            }
+            case SecTapeTag::SetLineWidth: {
+                float w = tape_read_pod<float>(p);
+                radv.vkCmdSetLineWidth(rcb, w);
+                break;
+            }
+            case SecTapeTag::SetVertexInputEXT: {
+                uint32_t bCnt = tape_read_pod<uint32_t>(p);
+                uint32_t aCnt = tape_read_pod<uint32_t>(p);
+                const auto* binds = reinterpret_cast<const VkVertexInputBindingDescription2EXT*>(p);
+                p += sizeof(VkVertexInputBindingDescription2EXT) * bCnt;
+                const auto* attrs = reinterpret_cast<const VkVertexInputAttributeDescription2EXT*>(p);
+                p += sizeof(VkVertexInputAttributeDescription2EXT) * aCnt;
+                if (radv.vkCmdSetVertexInputEXT)
+                    radv.vkCmdSetVertexInputEXT(rcb, bCnt, bCnt ? binds : nullptr, aCnt, aCnt ? attrs : nullptr);
+                break;
+            }
+            case SecTapeTag::BindDescriptorSets: {
+                auto bp = tape_read_pod<VkPipelineBindPoint>(p);
+                auto layout = tape_read_pod<VkPipelineLayout>(p);
+                uint32_t firstSet = tape_read_pod<uint32_t>(p);
+                uint32_t setCnt = tape_read_pod<uint32_t>(p);
+                uint32_t dynCnt = tape_read_pod<uint32_t>(p);
+                const auto* wrappedSets = reinterpret_cast<const VkDescriptorSet*>(p);
+                p += sizeof(VkDescriptorSet) * setCnt;
+                const auto* dynOffs = reinterpret_cast<const uint32_t*>(p);
+                p += sizeof(uint32_t) * dynCnt;
+                VkDescriptorSet stackSets[16];
+                std::vector<VkDescriptorSet> heapSets;
+                VkDescriptorSet* outSets = stackSets;
+                if (setCnt > 16) { heapSets.resize(setCnt); outSets = heapSets.data(); }
+                for (uint32_t i = 0; i < setCnt; ++i) outSets[i] = cf_unwrap_handle(wrappedSets[i], g);
+                radv.vkCmdBindDescriptorSets(rcb, bp, cf_unwrap_handle(layout, g), firstSet, setCnt, outSets,
+                                             dynCnt, dynCnt ? dynOffs : nullptr);
+                break;
+            }
+            case SecTapeTag::BindVertexBuffers: {
+                uint32_t first = tape_read_pod<uint32_t>(p);
+                uint32_t cnt = tape_read_pod<uint32_t>(p);
+                const auto* wBufs = reinterpret_cast<const VkBuffer*>(p);
+                p += sizeof(VkBuffer) * cnt;
+                const auto* offs = reinterpret_cast<const VkDeviceSize*>(p);
+                p += sizeof(VkDeviceSize) * cnt;
+                VkBuffer stackBufs[16];
+                std::vector<VkBuffer> heapBufs;
+                VkBuffer* outBufs = stackBufs;
+                if (cnt > 16) { heapBufs.resize(cnt); outBufs = heapBufs.data(); }
+                for (uint32_t i = 0; i < cnt; ++i) outBufs[i] = cf_unwrap_handle(wBufs[i], g);
+                radv.vkCmdBindVertexBuffers(rcb, first, cnt, outBufs, offs);
+                break;
+            }
+            case SecTapeTag::BindIndexBuffer: {
+                auto buf = tape_read_pod<VkBuffer>(p);
+                auto off = tape_read_pod<VkDeviceSize>(p);
+                auto it = tape_read_pod<VkIndexType>(p);
+                radv.vkCmdBindIndexBuffer(rcb, cf_unwrap_handle(buf, g), off, it);
+                break;
+            }
+            case SecTapeTag::PushConstants: {
+                auto layout = tape_read_pod<VkPipelineLayout>(p);
+                auto stages = tape_read_pod<VkShaderStageFlags>(p);
+                uint32_t off = tape_read_pod<uint32_t>(p);
+                uint32_t sz = tape_read_pod<uint32_t>(p);
+                const void* vals = p;
+                p += sz;
+                radv.vkCmdPushConstants(rcb, cf_unwrap_handle(layout, g), stages, off, sz, vals);
+                break;
+            }
+            case SecTapeTag::ClearAttachments: {
+                uint32_t aCnt = tape_read_pod<uint32_t>(p);
+                uint32_t rCnt = tape_read_pod<uint32_t>(p);
+                const auto* atts = reinterpret_cast<const VkClearAttachment*>(p);
+                p += sizeof(VkClearAttachment) * aCnt;
+                const auto* rects = reinterpret_cast<const VkClearRect*>(p);
+                p += sizeof(VkClearRect) * rCnt;
+                radv.vkCmdClearAttachments(rcb, aCnt, atts, rCnt, rects);
+                break;
+            }
+            case SecTapeTag::Draw: {
+                uint32_t vc = tape_read_pod<uint32_t>(p);
+                uint32_t ic = tape_read_pod<uint32_t>(p);
+                uint32_t fv = tape_read_pod<uint32_t>(p);
+                uint32_t fi = tape_read_pod<uint32_t>(p);
+                radv.vkCmdDraw(rcb, vc, ic, fv, fi);
+                break;
+            }
+            case SecTapeTag::DrawIndexed: {
+                uint32_t ic = tape_read_pod<uint32_t>(p);
+                uint32_t inst = tape_read_pod<uint32_t>(p);
+                uint32_t fi = tape_read_pod<uint32_t>(p);
+                int32_t vo = tape_read_pod<int32_t>(p);
+                uint32_t finst = tape_read_pod<uint32_t>(p);
+                radv.vkCmdDrawIndexed(rcb, ic, inst, fi, vo, finst);
+                break;
+            }
+            case SecTapeTag::DrawIndirect: {
+                auto buf = tape_read_pod<VkBuffer>(p);
+                auto off = tape_read_pod<VkDeviceSize>(p);
+                uint32_t dc = tape_read_pod<uint32_t>(p);
+                uint32_t st = tape_read_pod<uint32_t>(p);
+                radv.vkCmdDrawIndirect(rcb, cf_unwrap_handle(buf, g), off, dc, st);
+                break;
+            }
+            case SecTapeTag::DrawIndexedIndirect: {
+                auto buf = tape_read_pod<VkBuffer>(p);
+                auto off = tape_read_pod<VkDeviceSize>(p);
+                uint32_t dc = tape_read_pod<uint32_t>(p);
+                uint32_t st = tape_read_pod<uint32_t>(p);
+                radv.vkCmdDrawIndexedIndirect(rcb, cf_unwrap_handle(buf, g), off, dc, st);
+                break;
+            }
+        }
+    }
+}
+
+void cf_materialize_sec_peer_during_recording(CfCommandBuffer* cb) {
+    if (!cb || !cb->secSingleTaped) return;
+    const int peer = 1 - cb->activeRecordGpu;
+    cb->secSingleTaped = false;
+    if (peer >= 0 && peer <= 1 && !(cb->realBegunMask & (1u << peer))) {
+        if (begin_sec_on_gpu(cb, peer) == VK_SUCCESS) {
+            replay_sec_tape_to_gpu(cb, peer);
+        }
+    }
+    cb->activeRecordGpu = -1;
+    cb->recordedForGpu = -1;
+    cb->secTape.clear();
+}
+
+static void materialize_sec_peer_after_end(CfCommandBuffer* cb, int g) {
+    if (!cb || g < 0 || g > 1) return;
+    if (!(cb->realBegunMask & (1u << g))) {
+        if (begin_sec_on_gpu(cb, g) == VK_SUCCESS) {
+            replay_sec_tape_to_gpu(cb, g);
+            cb->dev->radv[g].vkEndCommandBuffer(cb->real[g]);
+        }
+    }
+    cb->recordedForGpu = -1;
+}
+
 static inline void get_gpu_range(const CfCommandBuffer* cb, int& gStart, int& gEnd) {
     if (cb->activeRecordGpu >= 0) {
         gStart = cb->activeRecordGpu;
@@ -276,6 +543,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandPool(
     }
     std::lock_guard<std::mutex> lock(cp->mutex);
     for (auto* cb : cp->allocated) {
+        cb->realBegunMask = 0;
         cb->uploadCbActive[0] = cb->uploadCbActive[1] = false;
         cb->uploadCbHasCmds[0] = cb->uploadCbHasCmds[1] = false;
         cb->uploadCbEverBegun[0] = cb->uploadCbEverBegun[1] = false;
@@ -406,7 +674,14 @@ static inline void invalidate_cb_draw_state_cache(CfCommandBuffer* cb) {
     cb->lastGfxPipeline = VK_NULL_HANDLE;
     cb->lastGfxLayout = VK_NULL_HANDLE;
     cb->lastGfxDescSet0 = VK_NULL_HANDLE;
+    cb->boundGfxValidMask = 0;
+    cb->boundGfxDynCount = 0xFF;
     cb->hasLastViewport0 = false;
+    cb->hasLastScissor0 = false;
+    cb->hasLastStencilRef = false;
+    cb->hasLastVb0 = false;
+    cb->hasLastIb = false;
+    cb->hasLastVi = false;
     cb->boundPipeCanCullSfr = false;
     cb->sfrScissorEmptyMask = 0;
     cb->sfrScissorDirtyEmptyMask = 0;
@@ -415,6 +690,16 @@ static inline void invalidate_cb_draw_state_cache(CfCommandBuffer* cb) {
 static inline void reset_cb_state(CfCommandBuffer* cb) {
     cb->recording = false;
     cb->oneTimeSubmit = false;
+    cb->secSingleTaped = false;
+    cb->secFromWorker = false;
+    cb->secBeginFrame = 0;
+    cb->secInhRp = nullptr;
+    cb->secInhSubpass = 0;
+    cb->secInhFb = nullptr;
+    cb->secInhOcclusion = VK_FALSE;
+    cb->secInhQueryFlags = 0;
+    cb->secInhPipeStats = 0;
+    if (!cb->secTape.empty()) cb->secTape.clear();
     cb->uploadError = VK_SUCCESS;
     cb->uploadCbActive[0] = false;
     cb->uploadCbActive[1] = false;
@@ -474,18 +759,22 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetCommandBuffer(
     if (!cf_wait_for_reuse(cb->dev, cb)) return VK_ERROR_DEVICE_LOST;
     bool ever0 = cb->uploadCbEverBegun[0];
     bool ever1 = cb->uploadCbEverBegun[1];
+    uint8_t begunMask = cb->realBegunMask;
     reset_cb_state(cb);
+    cb->realBegunMask = 0;
     cb->uploadCbEverBegun[0] = false;
     cb->uploadCbEverBegun[1] = false;
 
     int gEnd = (cb->dev->mode == CfMode::SINGLE) ? 1 : 2;
     VkResult res = VK_SUCCESS;
     for (int g = 0; g < gEnd; ++g) {
-        VkResult r = cb->dev->radv[g].vkResetCommandBuffer(cb->real[g], flags);
-        if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+        if (begunMask == 0 || (begunMask & (1u << g))) {
+            VkResult r = cb->dev->radv[g].vkResetCommandBuffer(cb->real[g], flags);
+            if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+        }
         bool wasEver = (g == 0) ? ever0 : ever1;
         if (wasEver && cb->uploadCb[g]) {
-            r = cb->dev->radv[g].vkResetCommandBuffer(cb->uploadCb[g], flags);
+            VkResult r = cb->dev->radv[g].vkResetCommandBuffer(cb->uploadCb[g], flags);
             if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
         }
     }
@@ -498,15 +787,17 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkBeginCommandBuffer(
     // Protect implicit reset on pools with RESET_COMMAND_BUFFER_BIT if peer GPU is still executing!
     if (!cf_wait_for_reuse(cb->dev, cb)) return VK_ERROR_DEVICE_LOST;
     reset_cb_state(cb);
+    cb->realBegunMask = 0;
     cb->recording = true;
     cb->beginFlags = pBeginInfo->flags;
-    cb->oneTimeSubmit = (cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) &&
-                        ((pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0);
+    const bool isOneTime = (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0;
+    cb->oneTimeSubmit = (cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) && isOneTime;
 
     // SINGLE mode: record ONLY on GPU0! Zero GPU1 work!
     if (cb->dev->mode == CfMode::SINGLE || !cb->dev->hasPeer) {
         cb->activeRecordGpu = 0;
         cb->recordedForGpu = 0;
+        cb->realBegunMask = 1u;
         if (!pBeginInfo->pInheritanceInfo && !pBeginInfo->pNext) {
             return cb->dev->radv[0].vkBeginCommandBuffer(cb->real[0], pBeginInfo);
         }
@@ -515,7 +806,70 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkBeginCommandBuffer(
         return cb->dev->radv[0].vkBeginCommandBuffer(cb->real[0], u);
     }
 
+    // Predictive Single-GPU Secondary CB Recording (Unity NativeGfxJobs / multi-threaded URP):
+    // Records ONE_TIME_SUBMIT | RENDER_PASS_CONTINUE secondary CBs onto only the predicted AFR GPU
+    // while capturing a compact L1 command tape that self-heals on any rare misprediction!
+    if (cb->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY && isOneTime &&
+        (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0 &&
+        cb->dev->mode == CfMode::AFR && cb->dev->singleGpuRecord &&
+        !pBeginInfo->pNext && pBeginInfo->pInheritanceInfo && !pBeginInfo->pInheritanceInfo->pNext &&
+        cb->dev->swapchainCount.load(std::memory_order_relaxed) > 0) {
+        const auto* inh = pBeginInfo->pInheritanceInfo;
+        auto* inhRp = reinterpret_cast<CfRenderPass*>(inh->renderPass);
+        auto* inhFb = reinterpret_cast<CfFramebuffer*>(inh->framebuffer);
+        cb->secInhRp = inhRp;
+        cb->secInhSubpass = inh->subpass;
+        cb->secInhFb = inhFb;
+        cb->secInhOcclusion = inh->occlusionQueryEnable;
+        cb->secInhQueryFlags = inh->queryFlags;
+        cb->secInhPipeStats = inh->pipelineStatistics;
+
+        if (inhFb) {
+            if (inhFb->isSwapchain) {
+                cb->touchesSwapchain = true;
+                cb->swapchainImageIndex = inhFb->swapchainImageIndex;
+                cb->targetSwapchain = inhFb->swapchain;
+            }
+            for (size_t i = 0; i < inhFb->attachments.size(); ++i) {
+                CfImage* img = inhFb->attachments[i];
+                if (img && !img->isSwapchain) {
+                    VkImageLayout fl = (inhRp && i < inhRp->attachmentInitialLayouts.size())
+                        ? inhRp->attachmentInitialLayouts[i] : VK_IMAGE_LAYOUT_GENERAL;
+                    cf_ensure_peer_image_initialized(cb, img, fl);
+                }
+            }
+        }
+
+        int predGpu = -1;
+        if (inhFb && inhFb->isSwapchain && inhFb->swapchain &&
+            inhFb->swapchainImageIndex >= 0 && inhFb->swapchainImageIndex < (int)inhFb->swapchain->slots.size()) {
+            predGpu = inhFb->swapchain->slots[inhFb->swapchainImageIndex].ownerGpu;
+        }
+        if (predGpu != 0 && predGpu != 1) {
+            const uint64_t ptid = cb->dev->presentThreadTid.load(std::memory_order_relaxed);
+            const int curGpu = cb->dev->currentAfrGpu.load(std::memory_order_relaxed);
+            if (ptid != 0 && cf_current_tid() == ptid) {
+                predGpu = curGpu;
+            } else {
+                cb->secFromWorker = true;
+                cb->secBeginFrame = cb->dev->frameCounter.load(std::memory_order_relaxed);
+                const uint32_t lead = cb->dev->secWorkerLeadParity.load(std::memory_order_relaxed);
+                predGpu = (lead & 1u) ? (1 - curGpu) : curGpu;
+            }
+        }
+        if (predGpu == 0 || predGpu == 1) {
+            cb->oneTimeSubmit = true;
+            cb->activeRecordGpu = predGpu;
+            cb->recordedForGpu = predGpu;
+            cb->secSingleTaped = true;
+            if (cb->secTape.capacity() < 32768) cb->secTape.reserve(65536);
+            cb->secTape.clear();
+            return begin_sec_on_gpu(cb, predGpu);
+        }
+    }
+
     // Dual-GPU mode: begin real[0] & real[1]; keep uploadCb[0..1] LAZY until an upload happens!
+    cb->realBegunMask = 3u;
     if (!pBeginInfo->pInheritanceInfo && !pBeginInfo->pNext) {
         VkResult r0 = cb->dev->radv[0].vkBeginCommandBuffer(cb->real[0], pBeginInfo);
         if (r0 != VK_SUCCESS) return r0;
@@ -540,10 +894,12 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkEndCommandBuffer(VkCommandBuffer commandBuff
 
     VkResult res = cb->uploadError;
     for (int g = 0; g < 2; ++g) {
-        VkResult r = cb->dev->radv[g].vkEndCommandBuffer(cb->real[g]);
-        if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+        if (cb->realBegunMask & (1u << g)) {
+            VkResult r = cb->dev->radv[g].vkEndCommandBuffer(cb->real[g]);
+            if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
+        }
         if (cb->uploadCbActive[g]) {
-            r = cb->dev->radv[g].vkEndCommandBuffer(cb->uploadCb[g]);
+            VkResult r = cb->dev->radv[g].vkEndCommandBuffer(cb->uploadCb[g]);
             if (r != VK_SUCCESS && res == VK_SUCCESS) res = r;
             cb->uploadCbActive[g] = false;
         }
@@ -1018,10 +1374,27 @@ static inline uint8_t get_sfr_draw_skip_mask(CfCommandBuffer* cb) {
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetScissor(
     VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (!cb->currentPassSfrEligible) {
+        if (firstScissor == 0 && scissorCount == 1 && pScissors) {
+            if (cb->hasLastScissor0 && std::memcmp(&cb->lastScissor0, pScissors, sizeof(VkRect2D)) == 0)
+                return;
+            cb->lastScissor0 = pScissors[0];
+            cb->hasLastScissor0 = true;
+        } else if (firstScissor == 0) {
+            cb->hasLastScissor0 = false;
+        }
+    }
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
-        if (scissorCount > 0)
+        if (scissorCount > 0) {
+            if (cb->secSingleTaped) {
+                tape_pod(cb->secTape, SecTapeTag::SetScissor);
+                tape_pod(cb->secTape, firstScissor);
+                tape_pod(cb->secTape, scissorCount);
+                tape_bytes(cb->secTape, pScissors, sizeof(VkRect2D) * scissorCount);
+            }
             cb->dev->radv[ag].vkCmdSetScissor(cb->real[ag], firstScissor, scissorCount, pScissors);
+        }
         return;
     }
 
@@ -1068,10 +1441,17 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetScissor(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetScissorWithCount(
     VkCommandBuffer commandBuffer, uint32_t scissorCount, const VkRect2D* pScissors) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    cb->hasLastScissor0 = false;
     cb->sfrScissorEmptyMask = 0;
     cb->sfrScissorDirtyEmptyMask = 0;
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::SetScissorWithCount);
+            tape_pod(cb->secTape, scissorCount);
+            if (scissorCount > 0 && pScissors)
+                tape_bytes(cb->secTape, pScissors, sizeof(VkRect2D) * scissorCount);
+        }
         cb->dev->radv[ag].vkCmdSetScissorWithCount(cb->real[ag], scissorCount, pScissors);
         return;
     }
@@ -1111,11 +1491,244 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetViewport(
     }
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
+        if (cb->secSingleTaped && viewportCount > 0 && pViewports) {
+            tape_pod(cb->secTape, SecTapeTag::SetViewport);
+            tape_pod(cb->secTape, firstViewport);
+            tape_pod(cb->secTape, viewportCount);
+            tape_bytes(cb->secTape, pViewports, sizeof(VkViewport) * viewportCount);
+        }
         cb->dev->radv[ag].vkCmdSetViewport(cb->real[ag], firstViewport, viewportCount, pViewports);
         return;
     }
     cb->dev->radv[0].vkCmdSetViewport(cb->real[0], firstViewport, viewportCount, pViewports);
     cb->dev->radv[1].vkCmdSetViewport(cb->real[1], firstViewport, viewportCount, pViewports);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetStencilReference(
+    VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t reference) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->hasLastStencilRef && cb->lastStencilFace == faceMask && cb->lastStencilRef == reference)
+        return;
+    if (faceMask == VK_STENCIL_FACE_FRONT_AND_BACK || !cb->hasLastStencilRef || cb->lastStencilFace == faceMask) {
+        cb->lastStencilFace = faceMask;
+        cb->lastStencilRef = reference;
+        cb->hasLastStencilRef = true;
+    } else {
+        cb->hasLastStencilRef = false;
+    }
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::SetStencilReference);
+            tape_pod(cb->secTape, faceMask);
+            tape_pod(cb->secTape, reference);
+        }
+        cb->dev->radv[ag].vkCmdSetStencilReference(cb->real[ag], faceMask, reference);
+        return;
+    }
+    cb->dev->radv[0].vkCmdSetStencilReference(cb->real[0], faceMask, reference);
+    cb->dev->radv[1].vkCmdSetStencilReference(cb->real[1], faceMask, reference);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetStencilCompareMask(
+    VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t compareMask) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::SetStencilCompareMask);
+            tape_pod(cb->secTape, faceMask);
+            tape_pod(cb->secTape, compareMask);
+        }
+        cb->dev->radv[ag].vkCmdSetStencilCompareMask(cb->real[ag], faceMask, compareMask);
+        return;
+    }
+    cb->dev->radv[0].vkCmdSetStencilCompareMask(cb->real[0], faceMask, compareMask);
+    cb->dev->radv[1].vkCmdSetStencilCompareMask(cb->real[1], faceMask, compareMask);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetStencilWriteMask(
+    VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t writeMask) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::SetStencilWriteMask);
+            tape_pod(cb->secTape, faceMask);
+            tape_pod(cb->secTape, writeMask);
+        }
+        cb->dev->radv[ag].vkCmdSetStencilWriteMask(cb->real[ag], faceMask, writeMask);
+        return;
+    }
+    cb->dev->radv[0].vkCmdSetStencilWriteMask(cb->real[0], faceMask, writeMask);
+    cb->dev->radv[1].vkCmdSetStencilWriteMask(cb->real[1], faceMask, writeMask);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetDepthBias(
+    VkCommandBuffer commandBuffer, float depthBiasConstantFactor, float depthBiasClamp, float depthBiasSlopeFactor) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::SetDepthBias);
+            tape_pod(cb->secTape, depthBiasConstantFactor);
+            tape_pod(cb->secTape, depthBiasClamp);
+            tape_pod(cb->secTape, depthBiasSlopeFactor);
+        }
+        cb->dev->radv[ag].vkCmdSetDepthBias(cb->real[ag], depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
+        return;
+    }
+    cb->dev->radv[0].vkCmdSetDepthBias(cb->real[0], depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
+    cb->dev->radv[1].vkCmdSetDepthBias(cb->real[1], depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetBlendConstants(
+    VkCommandBuffer commandBuffer, const float blendConstants[4]) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (cb->secSingleTaped && blendConstants) {
+            tape_pod(cb->secTape, SecTapeTag::SetBlendConstants);
+            tape_bytes(cb->secTape, blendConstants, sizeof(float) * 4);
+        }
+        cb->dev->radv[ag].vkCmdSetBlendConstants(cb->real[ag], blendConstants);
+        return;
+    }
+    cb->dev->radv[0].vkCmdSetBlendConstants(cb->real[0], blendConstants);
+    cb->dev->radv[1].vkCmdSetBlendConstants(cb->real[1], blendConstants);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetLineWidth(
+    VkCommandBuffer commandBuffer, float lineWidth) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::SetLineWidth);
+            tape_pod(cb->secTape, lineWidth);
+        }
+        cb->dev->radv[ag].vkCmdSetLineWidth(cb->real[ag], lineWidth);
+        return;
+    }
+    cb->dev->radv[0].vkCmdSetLineWidth(cb->real[0], lineWidth);
+    cb->dev->radv[1].vkCmdSetLineWidth(cb->real[1], lineWidth);
+}
+
+// Zero-CfArena + Byte-Deduplicated VK_EXT_vertex_input_dynamic_state Fast Path!
+// (74% of Combat Master's 2,999 pipelines use dynamic vertex input; neither struct holds Vulkan handles!)
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetVertexInputEXT(
+    VkCommandBuffer commandBuffer,
+    uint32_t vertexBindingDescriptionCount,
+    const VkVertexInputBindingDescription2EXT* pVertexBindingDescriptions,
+    uint32_t vertexAttributeDescriptionCount,
+    const VkVertexInputAttributeDescription2EXT* pVertexAttributeDescriptions) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    bool canCache = (vertexBindingDescriptionCount <= 4 && vertexAttributeDescriptionCount <= 8);
+    if (canCache) {
+        for (uint32_t i = 0; i < vertexBindingDescriptionCount; ++i)
+            if (pVertexBindingDescriptions[i].pNext != nullptr) { canCache = false; break; }
+        if (canCache) {
+            for (uint32_t i = 0; i < vertexAttributeDescriptionCount; ++i)
+                if (pVertexAttributeDescriptions[i].pNext != nullptr) { canCache = false; break; }
+        }
+    }
+    if (canCache) {
+        const size_t bBytes = sizeof(VkVertexInputBindingDescription2EXT) * vertexBindingDescriptionCount;
+        const size_t aBytes = sizeof(VkVertexInputAttributeDescription2EXT) * vertexAttributeDescriptionCount;
+        if (cb->hasLastVi &&
+            cb->lastViBindCount == vertexBindingDescriptionCount &&
+            cb->lastViAttrCount == vertexAttributeDescriptionCount &&
+            (bBytes == 0 || std::memcmp(cb->lastViBinds, pVertexBindingDescriptions, bBytes) == 0) &&
+            (aBytes == 0 || std::memcmp(cb->lastViAttrs, pVertexAttributeDescriptions, aBytes) == 0)) {
+            return;
+        }
+        cb->lastViBindCount = (uint8_t)vertexBindingDescriptionCount;
+        cb->lastViAttrCount = (uint8_t)vertexAttributeDescriptionCount;
+        if (bBytes) std::memcpy(cb->lastViBinds, pVertexBindingDescriptions, bBytes);
+        if (aBytes) std::memcpy(cb->lastViAttrs, pVertexAttributeDescriptions, aBytes);
+        cb->hasLastVi = true;
+    } else {
+        cb->hasLastVi = false;
+    }
+
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            if (!canCache) {
+                // pNext present on binding/attribute -> fall back to dual-recording so caller stack pNext isn't taped
+                cf_materialize_sec_peer_during_recording(cb);
+            } else {
+                tape_pod(cb->secTape, SecTapeTag::SetVertexInputEXT);
+                tape_pod(cb->secTape, vertexBindingDescriptionCount);
+                tape_pod(cb->secTape, vertexAttributeDescriptionCount);
+                if (vertexBindingDescriptionCount > 0)
+                    tape_bytes(cb->secTape, pVertexBindingDescriptions,
+                               sizeof(VkVertexInputBindingDescription2EXT) * vertexBindingDescriptionCount);
+                if (vertexAttributeDescriptionCount > 0)
+                    tape_bytes(cb->secTape, pVertexAttributeDescriptions,
+                               sizeof(VkVertexInputAttributeDescription2EXT) * vertexAttributeDescriptionCount);
+                if (cb->dev->radv[ag].vkCmdSetVertexInputEXT)
+                    cb->dev->radv[ag].vkCmdSetVertexInputEXT(cb->real[ag],
+                        vertexBindingDescriptionCount, pVertexBindingDescriptions,
+                        vertexAttributeDescriptionCount, pVertexAttributeDescriptions);
+                return;
+            }
+        } else {
+            if (cb->dev->radv[ag].vkCmdSetVertexInputEXT)
+                cb->dev->radv[ag].vkCmdSetVertexInputEXT(cb->real[ag],
+                    vertexBindingDescriptionCount, pVertexBindingDescriptions,
+                    vertexAttributeDescriptionCount, pVertexAttributeDescriptions);
+            return;
+        }
+    }
+    for (int g = 0; g < 2; ++g) {
+        if (cb->dev->radv[g].vkCmdSetVertexInputEXT)
+            cb->dev->radv[g].vkCmdSetVertexInputEXT(cb->real[g],
+                vertexBindingDescriptionCount, pVertexBindingDescriptions,
+                vertexAttributeDescriptionCount, pVertexAttributeDescriptions);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkCmdClearAttachments(
+    VkCommandBuffer commandBuffer, uint32_t attachmentCount, const VkClearAttachment* pAttachments,
+    uint32_t rectCount, const VkClearRect* pRects) {
+    auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (attachmentCount == 0 || rectCount == 0 || !pAttachments || !pRects) return;
+    const int ag = cb->activeRecordGpu;
+    if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::ClearAttachments);
+            tape_pod(cb->secTape, attachmentCount);
+            tape_pod(cb->secTape, rectCount);
+            tape_bytes(cb->secTape, pAttachments, sizeof(VkClearAttachment) * attachmentCount);
+            tape_bytes(cb->secTape, pRects, sizeof(VkClearRect) * rectCount);
+        }
+        cb->dev->radv[ag].vkCmdClearAttachments(cb->real[ag], attachmentCount, pAttachments, rectCount, pRects);
+        return;
+    }
+    if (!cb->currentPassSfrEligible) {
+        cb->dev->radv[0].vkCmdClearAttachments(cb->real[0], attachmentCount, pAttachments, rectCount, pRects);
+        cb->dev->radv[1].vkCmdClearAttachments(cb->real[1], attachmentCount, pAttachments, rectCount, pRects);
+        return;
+    }
+    const uint32_t H = cb->currentPassExtent.height;
+    const uint32_t splitY = get_sfr_split_y(cb);
+    VkClearRect stackRects[8];
+    CfArena arena;
+    VkClearRect* clamped = (rectCount <= 8) ? stackRects : arena.alloc<VkClearRect>(rectCount);
+    for (int g = 0; g < 2; ++g) {
+        uint32_t outCnt = 0;
+        for (uint32_t i = 0; i < rectCount; ++i) {
+            VkRect2D cr = clamp_rect_for_sfr(pRects[i].rect, H, splitY, g);
+            if (cr.extent.width > 0 && cr.extent.height > 0) {
+                clamped[outCnt] = pRects[i];
+                clamped[outCnt].rect = cr;
+                outCnt++;
+            }
+        }
+        if (outCnt > 0)
+            cb->dev->radv[g].vkCmdClearAttachments(cb->real[g], attachmentCount, pAttachments, outCnt, clamped);
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindPipeline(
@@ -1130,6 +1743,11 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindPipeline(
     }
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::BindPipeline);
+            tape_pod(cb->secTape, pipelineBindPoint);
+            tape_pod(cb->secTape, cp);
+        }
         cb->dev->radv[ag].vkCmdBindPipeline(cb->real[ag], pipelineBindPoint, cp ? cp->real[ag] : VK_NULL_HANDLE);
     } else {
         cb->dev->radv[0].vkCmdBindPipeline(cb->real[0], pipelineBindPoint, cp ? cp->real[0] : VK_NULL_HANDLE);
@@ -1144,7 +1762,23 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindVertexBuffers(
     VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
     const VkBuffer* pBuffers, const VkDeviceSize* pOffsets) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (firstBinding == 0 && bindingCount == 1 && pBuffers && pOffsets) {
+        if (cb->hasLastVb0 && cb->lastVb0 == pBuffers[0] && cb->lastVbOff0 == pOffsets[0])
+            return;
+        cb->lastVb0 = pBuffers[0];
+        cb->lastVbOff0 = pOffsets[0];
+        cb->hasLastVb0 = true;
+    } else if (firstBinding == 0) {
+        cb->hasLastVb0 = false;
+    }
     const int ag = cb->activeRecordGpu;
+    if (ag >= 0 && cb->secSingleTaped && bindingCount > 0 && pBuffers && pOffsets) {
+        tape_pod(cb->secTape, SecTapeTag::BindVertexBuffers);
+        tape_pod(cb->secTape, firstBinding);
+        tape_pod(cb->secTape, bindingCount);
+        tape_bytes(cb->secTape, pBuffers, sizeof(VkBuffer) * bindingCount);
+        tape_bytes(cb->secTape, pOffsets, sizeof(VkDeviceSize) * bindingCount);
+    }
     if (bindingCount == 1) {
         if (ag >= 0) {
             VkBuffer b = cf_unwrap_handle(pBuffers[0], ag);
@@ -1182,8 +1816,20 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindVertexBuffers(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindIndexBuffer(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->hasLastIb && cb->lastIb == buffer && cb->lastIbOff == offset && cb->lastIbType == indexType)
+        return;
+    cb->lastIb = buffer;
+    cb->lastIbOff = offset;
+    cb->lastIbType = indexType;
+    cb->hasLastIb = true;
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::BindIndexBuffer);
+            tape_pod(cb->secTape, buffer);
+            tape_pod(cb->secTape, offset);
+            tape_pod(cb->secTape, indexType);
+        }
         cb->dev->radv[ag].vkCmdBindIndexBuffer(cb->real[ag], cf_unwrap_handle(buffer, ag), offset, indexType);
         return;
     }
@@ -1195,9 +1841,21 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushConstants(
     VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags,
     uint32_t offset, uint32_t size, const void* pValues) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    if (layout != cb->lastGfxLayout) cb->lastGfxDescSet0 = VK_NULL_HANDLE;
+    if (layout != cb->lastGfxLayout) {
+        cb->lastGfxDescSet0 = VK_NULL_HANDLE;
+        cb->boundGfxValidMask = 0;
+        cb->boundGfxDynCount = 0xFF;
+    }
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
+        if (cb->secSingleTaped && size > 0 && pValues) {
+            tape_pod(cb->secTape, SecTapeTag::PushConstants);
+            tape_pod(cb->secTape, layout);
+            tape_pod(cb->secTape, stageFlags);
+            tape_pod(cb->secTape, offset);
+            tape_pod(cb->secTape, size);
+            tape_bytes(cb->secTape, pValues, size);
+        }
         cb->dev->radv[ag].vkCmdPushConstants(cb->real[ag], cf_unwrap_handle(layout, ag), stageFlags, offset, size, pValues);
         return;
     }
@@ -1209,6 +1867,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginTransformFeedbackEXT(
     VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer, uint32_t counterBufferCount,
     const VkBuffer* pCounterBuffers, const VkDeviceSize* pCounterBufferOffsets) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     cb->xfbActive = true;
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -1225,6 +1884,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndTransformFeedbackEXT(
     VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer, uint32_t counterBufferCount,
     const VkBuffer* pCounterBuffers, const VkDeviceSize* pCounterBufferOffsets) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     cb->xfbActive = false;
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -1247,11 +1907,25 @@ static inline void record_cb_desc_set(CfCommandBuffer* cb, CfDescriptorSet* ds) 
         cb->lastDescPool = ds->pool;
         record_unique_ptr(cb->usedDescPools, ds->pool);
     }
-    uint32_t h = (uint32_t)(((uintptr_t)ds >> 5) ^ ((uintptr_t)ds >> 13)) & (CfCommandBuffer::kDescSetSeenBuckets - 1u);
-    if (cb->seenDescSetEpoch[h] == cb->recordEpoch && cb->seenDescSetPtr[h] == ds)
+    const uintptr_t v = reinterpret_cast<uintptr_t>(ds);
+    const uint32_t base = ((uint32_t)((v >> 5) ^ (v >> 14) ^ (v >> 23)) &
+                           (CfCommandBuffer::kDescSetSeenSets - 1u)) * 2u;
+    const uint32_t ep = cb->recordEpoch;
+    if (cb->seenDescSetEpoch[base] == ep && cb->seenDescSetPtr[base] == ds)
         return;
-    cb->seenDescSetEpoch[h] = cb->recordEpoch;
-    cb->seenDescSetPtr[h] = ds;
+    if (cb->seenDescSetEpoch[base + 1] == ep && cb->seenDescSetPtr[base + 1] == ds)
+        return;
+    uint32_t slot;
+    if (cb->seenDescSetEpoch[base] != ep) {
+        slot = base;
+    } else if (cb->seenDescSetEpoch[base + 1] != ep) {
+        slot = base + 1;
+    } else {
+        cb->descSetVictimWay ^= 1u;
+        slot = base + cb->descSetVictimWay;
+    }
+    cb->seenDescSetEpoch[slot] = ep;
+    cb->seenDescSetPtr[slot] = ds;
     cb->usedDescSets.push_back(ds);
 }
 
@@ -1260,26 +1934,105 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
     uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets,
     uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
-    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-        if (firstSet == 0 && descriptorSetCount == 1 && dynamicOffsetCount == 0 &&
-            layout == cb->lastGfxLayout && pDescriptorSets[0] == cb->lastGfxDescSet0) {
+    const int ag = cb->activeRecordGpu;
+    const bool dualTrack = (cb->dev->mode != CfMode::SINGLE && cb->dev->hasPeer);
+    const bool trackHaz = cb->dev->trackHazards;
+
+    // Multi-Set + UNIFORM_BUFFER_DYNAMIC Graphics Fast Path (covers 99%+ of Unity 6 URP draws!):
+    // Caches boundGfxSets[0..3] + unwrapped real[0..1][0..3] + dynamicOffsets[0..7].
+    // - Full (sets + dynamicOffsets) match -> 3ns instant skip!
+    // - Same sets with new dynamicOffsets  -> skips associative hash + handle unwrap!
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+        descriptorSetCount > 0 && (firstSet + descriptorSetCount) <= 4 && dynamicOffsetCount <= 8) {
+        if (layout != cb->lastGfxLayout) {
+            cb->lastGfxLayout = layout;
+            cb->boundGfxValidMask = 0;
+            cb->boundGfxDynCount = 0xFF;
+        }
+        uint32_t changedMask = 0;
+        for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+            const uint32_t s = firstSet + i;
+            const uint8_t bit = (uint8_t)(1u << s);
+            if (!(cb->boundGfxValidMask & bit) || cb->boundGfxSets[s] != pDescriptorSets[i]) {
+                changedMask |= (1u << i);
+            }
+        }
+        const bool dynSame = (firstSet == 0) &&
+                             (cb->boundGfxDynCount == dynamicOffsetCount) &&
+                             (dynamicOffsetCount == 0 ||
+                              std::memcmp(cb->boundGfxDynOffsets, pDynamicOffsets, sizeof(uint32_t) * dynamicOffsetCount) == 0);
+        if (changedMask == 0 && dynSame) {
             return;
         }
-        if (firstSet == 0 && descriptorSetCount == 1 && dynamicOffsetCount == 0) {
-            cb->lastGfxLayout = layout;
-            cb->lastGfxDescSet0 = pDescriptorSets[0];
-        } else if (firstSet == 0 || layout != cb->lastGfxLayout) {
-            cb->lastGfxLayout = layout;
-            cb->lastGfxDescSet0 = VK_NULL_HANDLE;
+        if (changedMask != 0) {
+            for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+                if (!(changedMask & (1u << i))) continue;
+                const uint32_t s = firstSet + i;
+                VkDescriptorSet ws = pDescriptorSets[i];
+                auto* ds = reinterpret_cast<CfDescriptorSet*>(ws);
+                cb->boundGfxSets[s] = ws;
+                cb->boundGfxRealSets[0][s] = ds ? ds->real[0] : VK_NULL_HANDLE;
+                cb->boundGfxRealSets[1][s] = ds ? ds->real[1] : VK_NULL_HANDLE;
+                cb->boundGfxValidMask |= (uint8_t)(1u << s);
+                if (dualTrack) record_cb_desc_set(cb, ds);
+                if (trackHaz && ds) {
+                    for (auto* img : ds->sampledImages) record_unique_img(cb->readImages, img);
+                    for (auto* img : ds->storageImages) {
+                        record_unique_img(cb->readImages, img);
+                        record_unique_img(cb->writtenImages, img);
+                    }
+                }
+            }
         }
+        if (firstSet == 0) {
+            cb->boundGfxDynCount = (uint8_t)dynamicOffsetCount;
+            if (dynamicOffsetCount > 0)
+                std::memcpy(cb->boundGfxDynOffsets, pDynamicOffsets, sizeof(uint32_t) * dynamicOffsetCount);
+        } else {
+            cb->boundGfxDynCount = 0xFF;
+        }
+
+        if (ag >= 0) {
+            if (cb->secSingleTaped) {
+                tape_pod(cb->secTape, SecTapeTag::BindDescriptorSets);
+                tape_pod(cb->secTape, pipelineBindPoint);
+                tape_pod(cb->secTape, layout);
+                tape_pod(cb->secTape, firstSet);
+                tape_pod(cb->secTape, descriptorSetCount);
+                tape_pod(cb->secTape, dynamicOffsetCount);
+                tape_bytes(cb->secTape, pDescriptorSets, sizeof(VkDescriptorSet) * descriptorSetCount);
+                if (dynamicOffsetCount > 0)
+                    tape_bytes(cb->secTape, pDynamicOffsets, sizeof(uint32_t) * dynamicOffsetCount);
+            }
+            cb->dev->radv[ag].vkCmdBindDescriptorSets(
+                cb->real[ag], pipelineBindPoint, cf_unwrap_handle(layout, ag),
+                firstSet, descriptorSetCount, &cb->boundGfxRealSets[ag][firstSet],
+                dynamicOffsetCount, pDynamicOffsets);
+            return;
+        }
+        cb->dev->radv[0].vkCmdBindDescriptorSets(
+            cb->real[0], pipelineBindPoint, cf_unwrap_handle(layout, 0),
+            firstSet, descriptorSetCount, &cb->boundGfxRealSets[0][firstSet],
+            dynamicOffsetCount, pDynamicOffsets);
+        cb->dev->radv[1].vkCmdBindDescriptorSets(
+            cb->real[1], pipelineBindPoint, cf_unwrap_handle(layout, 1),
+            firstSet, descriptorSetCount, &cb->boundGfxRealSets[1][firstSet],
+            dynamicOffsetCount, pDynamicOffsets);
+        return;
     }
 
-    if (cb->dev->mode != CfMode::SINGLE && cb->dev->hasPeer) {
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        cb->lastGfxLayout = layout;
+        cb->boundGfxValidMask = 0;
+        cb->boundGfxDynCount = 0xFF;
+    }
+
+    if (dualTrack) {
         for (uint32_t i = 0; i < descriptorSetCount; ++i) {
             record_cb_desc_set(cb, reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]));
         }
     }
-    if (cb->dev->trackHazards) {
+    if (trackHaz) {
         for (uint32_t i = 0; i < descriptorSetCount; ++i) {
             auto* ds = reinterpret_cast<CfDescriptorSet*>(pDescriptorSets[i]);
             if (!ds) continue;
@@ -1291,7 +2044,18 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
         }
     }
 
-    const int ag = cb->activeRecordGpu;
+    if (ag >= 0 && cb->secSingleTaped && descriptorSetCount > 0) {
+        tape_pod(cb->secTape, SecTapeTag::BindDescriptorSets);
+        tape_pod(cb->secTape, pipelineBindPoint);
+        tape_pod(cb->secTape, layout);
+        tape_pod(cb->secTape, firstSet);
+        tape_pod(cb->secTape, descriptorSetCount);
+        tape_pod(cb->secTape, dynamicOffsetCount);
+        tape_bytes(cb->secTape, pDescriptorSets, sizeof(VkDescriptorSet) * descriptorSetCount);
+        if (dynamicOffsetCount > 0)
+            tape_bytes(cb->secTape, pDynamicOffsets, sizeof(uint32_t) * dynamicOffsetCount);
+    }
+
     if (descriptorSetCount == 1) {
         if (ag >= 0) {
             VkDescriptorSet s = cf_unwrap_handle(pDescriptorSets[0], ag);
@@ -1345,7 +2109,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBindDescriptorSets2(
     VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo* pInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     cb->lastGfxDescSet0 = VK_NULL_HANDLE;
+    cb->boundGfxValidMask = 0;
+    cb->boundGfxDynCount = 0xFF;
     if (cb->dev->mode != CfMode::SINGLE && cb->dev->hasPeer && pInfo->pDescriptorSets) {
         for (uint32_t i = 0; i < pInfo->descriptorSetCount; ++i) {
             record_cb_desc_set(cb, reinterpret_cast<CfDescriptorSet*>(pInfo->pDescriptorSets[i]));
@@ -1369,6 +2136,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSet(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
     uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
+    if (set < 4) cb->boundGfxValidMask &= (uint8_t)~(1u << set);
     if (set == 0 || layout != cb->lastGfxLayout) cb->lastGfxDescSet0 = VK_NULL_HANDLE;
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -1386,6 +2155,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetKHR(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
     uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
+    if (set < 4) cb->boundGfxValidMask &= (uint8_t)~(1u << set);
     if (set == 0 || layout != cb->lastGfxLayout) cb->lastGfxDescSet0 = VK_NULL_HANDLE;
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -1403,6 +2174,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetWithTemplate(
     VkCommandBuffer commandBuffer, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
     VkPipelineLayout layout, uint32_t set, const void* pData) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
+    if (set < 4) cb->boundGfxValidMask &= (uint8_t)~(1u << set);
     if (set == 0 || layout != cb->lastGfxLayout) cb->lastGfxDescSet0 = VK_NULL_HANDLE;
     auto* tpl = reinterpret_cast<CfDescriptorUpdateTemplate*>(descriptorUpdateTemplate);
     int gStart, gEnd;
@@ -1420,6 +2193,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPushDescriptorSetWithTemplateKHR(
     VkCommandBuffer commandBuffer, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
     VkPipelineLayout layout, uint32_t set, const void* pData) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
+    if (set < 4) cb->boundGfxValidMask &= (uint8_t)~(1u << set);
     if (set == 0 || layout != cb->lastGfxLayout) cb->lastGfxDescSet0 = VK_NULL_HANDLE;
     auto* tpl = reinterpret_cast<CfDescriptorUpdateTemplate*>(descriptorUpdateTemplate);
     int gStart, gEnd;
@@ -1444,6 +2219,13 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDraw(
     cb->hasDrawOrDispatch = true;
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::Draw);
+            tape_pod(cb->secTape, vertexCount);
+            tape_pod(cb->secTape, instanceCount);
+            tape_pod(cb->secTape, firstVertex);
+            tape_pod(cb->secTape, firstInstance);
+        }
         cb->dev->radv[ag].vkCmdDraw(cb->real[ag], vertexCount, instanceCount, firstVertex, firstInstance);
         return;
     }
@@ -1459,6 +2241,14 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexed(
     cb->hasDrawOrDispatch = true;
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::DrawIndexed);
+            tape_pod(cb->secTape, indexCount);
+            tape_pod(cb->secTape, instanceCount);
+            tape_pod(cb->secTape, firstIndex);
+            tape_pod(cb->secTape, vertexOffset);
+            tape_pod(cb->secTape, firstInstance);
+        }
         cb->dev->radv[ag].vkCmdDrawIndexed(cb->real[ag], indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
         return;
     }
@@ -1473,6 +2263,13 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndirect(
     cb->hasDrawOrDispatch = true;
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::DrawIndirect);
+            tape_pod(cb->secTape, buffer);
+            tape_pod(cb->secTape, offset);
+            tape_pod(cb->secTape, drawCount);
+            tape_pod(cb->secTape, stride);
+        }
         cb->dev->radv[ag].vkCmdDrawIndirect(cb->real[ag], cf_unwrap_handle(buffer, ag), offset, drawCount, stride);
         return;
     }
@@ -1487,6 +2284,13 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexedIndirect(
     cb->hasDrawOrDispatch = true;
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
+        if (cb->secSingleTaped) {
+            tape_pod(cb->secTape, SecTapeTag::DrawIndexedIndirect);
+            tape_pod(cb->secTape, buffer);
+            tape_pod(cb->secTape, offset);
+            tape_pod(cb->secTape, drawCount);
+            tape_pod(cb->secTape, stride);
+        }
         cb->dev->radv[ag].vkCmdDrawIndexedIndirect(cb->real[ag], cf_unwrap_handle(buffer, ag), offset, drawCount, stride);
         return;
     }
@@ -1499,6 +2303,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndirectCount(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
     VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     cb->hasDrawOrDispatch = true;
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
@@ -1525,6 +2330,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawIndexedIndirectCount(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
     VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     cb->hasDrawOrDispatch = true;
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
@@ -1551,6 +2357,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawMultiEXT(
     VkCommandBuffer commandBuffer, uint32_t drawCount, const VkMultiDrawInfoEXT* pVertexInfo,
     uint32_t instanceCount, uint32_t firstInstance, uint32_t stride) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     cb->hasDrawOrDispatch = true;
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
@@ -1568,6 +2375,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdDrawMultiIndexedEXT(
     VkCommandBuffer commandBuffer, uint32_t drawCount, const VkMultiDrawIndexedInfoEXT* pIndexInfo,
     uint32_t instanceCount, uint32_t firstInstance, uint32_t stride, const int32_t* pVertexOffset) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     cb->hasDrawOrDispatch = true;
     const int ag = cb->activeRecordGpu;
     if (ag >= 0) {
@@ -2112,6 +2920,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
     uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers,
     uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
 
     if (imageMemoryBarrierCount > 0) {
         for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
@@ -2219,6 +3028,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier2(
     VkCommandBuffer commandBuffer, const VkDependencyInfo* pDependencyInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     if (pDependencyInfo->imageMemoryBarrierCount > 0) {
         for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
             auto* img = reinterpret_cast<CfImage*>(pDependencyInfo->pImageMemoryBarriers[i].image);
@@ -2297,9 +3107,34 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdPipelineBarrier2KHR(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdExecuteCommands(
     VkCommandBuffer commandBuffer, uint32_t commandBufferCount, const VkCommandBuffer* pCommandBuffers) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    int secSwapGpu = -1;
     for (uint32_t i = 0; i < commandBufferCount; ++i) {
         auto* sec = reinterpret_cast<CfCommandBuffer*>(pCommandBuffers[i]);
         if (!sec) continue;
+        if (sec->touchesSwapchain) {
+            cb->touchesSwapchain = true;
+            cb->swapchainImageIndex = sec->swapchainImageIndex;
+            cb->targetSwapchain = sec->targetSwapchain;
+            if (sec->targetSwapchain && sec->swapchainImageIndex >= 0 &&
+                sec->swapchainImageIndex < (int)sec->targetSwapchain->slots.size()) {
+                secSwapGpu = sec->targetSwapchain->slots[sec->swapchainImageIndex].ownerGpu;
+            }
+        }
+    }
+    if (cb->recordedForGpu < 0) {
+        maybe_lock_afr_gpu(cb, secSwapGpu);
+    }
+
+    for (uint32_t i = 0; i < commandBufferCount; ++i) {
+        auto* sec = reinterpret_cast<CfCommandBuffer*>(pCommandBuffers[i]);
+        if (!sec) continue;
+        if (sec->secFromWorker && cb->activeRecordGpu >= 0) {
+            const uint64_t fNow = cb->dev->frameCounter.load(std::memory_order_relaxed);
+            if (fNow >= sec->secBeginFrame) {
+                cb->dev->secWorkerLeadParity.store((uint32_t)((fNow - sec->secBeginFrame) & 1ULL),
+                                                   std::memory_order_relaxed);
+            }
+        }
         if (sec->hasDrawOrDispatch) cb->hasDrawOrDispatch = true;
         if (sec->hasUploadCommands) cb->hasUploadCommands = true;
         if (sec->hasSharedHostWrite) cb->hasSharedHostWrite = true;
@@ -2362,10 +3197,27 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdExecuteCommands(
     }
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
-    CfArena arena;
     for (int g = gStart; g < gEnd; ++g) {
-        const auto* cbs = cf_unwrap_cb_array(arena, pCommandBuffers, commandBufferCount, g);
-        cb->dev->radv[g].vkCmdExecuteCommands(cb->real[g], commandBufferCount, cbs);
+        for (uint32_t i = 0; i < commandBufferCount; ++i) {
+            auto* sec = reinterpret_cast<CfCommandBuffer*>(pCommandBuffers[i]);
+            if (sec && sec->recordedForGpu >= 0 && sec->recordedForGpu != g) {
+                materialize_sec_peer_after_end(sec, g);
+            }
+        }
+    }
+    if (commandBufferCount <= 16) {
+        VkCommandBuffer stackCbs[16];
+        for (int g = gStart; g < gEnd; ++g) {
+            for (uint32_t i = 0; i < commandBufferCount; ++i)
+                stackCbs[i] = cf_unwrap_cb(pCommandBuffers[i], g);
+            cb->dev->radv[g].vkCmdExecuteCommands(cb->real[g], commandBufferCount, stackCbs);
+        }
+    } else {
+        CfArena arena;
+        for (int g = gStart; g < gEnd; ++g) {
+            const auto* cbs = cf_unwrap_cb_array(arena, pCommandBuffers, commandBufferCount, g);
+            cb->dev->radv[g].vkCmdExecuteCommands(cb->real[g], commandBufferCount, cbs);
+        }
     }
     // Secondary command buffers disturb bound primary command buffer state per Vulkan spec!
     invalidate_cb_draw_state_cache(cb);
@@ -2409,6 +3261,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetQueryPool(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginQuery(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, VkQueryControlFlags flags) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -2438,6 +3291,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdBeginQuery(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdEndQuery(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -2518,6 +3372,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdCopyQueryPoolResults(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp(
     VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage, VkQueryPool queryPool, uint32_t query) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -2542,6 +3397,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp2(
     VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
@@ -2571,6 +3427,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWriteTimestamp2KHR(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetEvent(
     VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     for (int g = gStart; g < gEnd; ++g)
@@ -2591,6 +3448,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetEvent(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetEvent(
     VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     for (int g = gStart; g < gEnd; ++g)
@@ -2615,6 +3473,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWaitEvents(
     uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers,
     uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
@@ -2652,6 +3511,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWaitEvents(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetEvent2(
     VkCommandBuffer commandBuffer, VkEvent event, const VkDependencyInfo* pDependencyInfo) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     CfArena arena;
@@ -2690,6 +3550,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdSetEvent2KHR(
 VKAPI_ATTR void VKAPI_CALL cf_vkCmdResetEvent2(
     VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags2 stageMask) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     int gStart, gEnd;
     get_gpu_range(cb, gStart, gEnd);
     for (int g = gStart; g < gEnd; ++g)
@@ -2716,6 +3577,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkCmdWaitEvents2(
     VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent* pEvents,
     const VkDependencyInfo* pDependencyInfos) {
     auto* cb = reinterpret_cast<CfCommandBuffer*>(commandBuffer);
+    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);
     for (uint32_t e = 0; e < eventCount; ++e) {
         for (uint32_t i = 0; i < pDependencyInfos[e].imageMemoryBarrierCount; ++i) {
             auto* img = reinterpret_cast<CfImage*>(pDependencyInfos[e].pImageMemoryBarriers[i].image);

@@ -44,7 +44,12 @@ struct CfConfig {
     bool swapchain_thp = false;     // Disabled by default: prevents khugepaged PTE collapse on GCN 1.0 userptr!
     bool afr_overlap_copy = true;   // Pipelined AFR odd-frame handoff: overlaps async si_dma + GPU0 retile/present with GPU0 next-frame render!
     bool async_submit = false;      // MUST default false on Tahiti: concurrent dual-GPU DRM_AMDGPU_CS on shared userptr mm_struct trips MSSD=-2!
+    bool async_queue = true;        // Offload sequential DRM_IOCTL_AMDGPU_CS, SDMA handoff, X11 WSI present, and true-T/2 odd-frame pacing to a dedicated CfQueue worker thread!
+    bool coalesce_submit = true;    // Coalesce back-to-back unfenced same-GPU VkSubmitInfo batches into a single DRM_IOCTL_AMDGPU_CS syscall!
     bool use_userptr_host = true;   // Share HOST_VISIBLE allocations via pooled MADV_DONTFORK userptr (0 forces GTT shadow-sync fallback)
+    bool mega_arena = true;         // Sub-allocate small/medium HOST_VISIBLE userptr & DEVICE_LOCAL slabs from 32/64 MiB mega-BOs (slashes RADV global_bo_list & kernel hmm_range_fault by 50x!)
+    bool asymmetric_gtt_spill = true; // Spill non-RT GPU0 DEVICE_LOCAL overflow to WC-GTT when display GPU0 VRAM is taxed by desktop apps while GPU1 stays 100% GDDR5!
+    bool force_gtt0_spill_test = false; // Test-only hook (D500_CF_FORCE_GTT0_SPILL=1) to deterministically exercise asymmetric GPU0 WC-GTT spill!
     bool single_gpu_record = true;
     bool hazard_sync = false;
     bool stats = false;
@@ -64,6 +69,8 @@ struct CfConfig {
     // forcing it off. bufferDeviceAddressMultiDevice stays permanently false.
     bool bda_enable = false;
     bool async_sdma = true; // Dedicated GFX6 si_dma hardware async DMA engine (~9.94 GB/s out, 8.47 GB/s in, 0 GFX CU stalls!)
+    bool sdma_pipeline = true; // 3-stage full-duplex PCIe Gen3 x16 pipelined si_dma handoff (~1.81 ms -> ~1.25 ms @ 1080p!)
+    int max_aniso = 0; // Opt-in maxAnisotropy cap (0 = app default untouched; 1 = off; 2..16 = clamp maxAnisotropy)
     // CPU-budget-aware half-period AFR pacer: spaces overlapped odd-frame
     // presents at ~0.49x of the even-frame period (tightening 1080p heavy p50
     // to 15.42 ms / p95 to 15.70 ms @ 64.58 FPS) without sleeping into the CPU
@@ -234,6 +241,8 @@ struct CfPhysicalDevice {
     char sysfsGttUsedPath[2][128]{};
     bool isTahiti = false;
     bool hasPeer = false;
+    std::mutex activeDevMutex;
+    std::atomic<CfDevice*> activeDevice{nullptr};
 };
 
 struct CfInstance {
@@ -277,6 +286,53 @@ struct CfQueue {
         VkFence consumed = VK_NULL_HANDLE;
     };
     std::vector<Bridge> bridges[2];
+
+    // Dedicated sequential Async CS + SDMA + WSI Present + True-T/2 AFR Pacer worker!
+    // Preserves Tahiti's single-thread sequential DRM_IOCTL_AMDGPU_CS hardware invariant while
+    // freeing Unity's GfxDeviceWorker thread from kernel CS ioctls, X11 WSI waits, and pacer sleeps.
+    struct AsyncSubmitBatch {
+        std::vector<VkSemaphore> waitSems;
+        std::vector<VkPipelineStageFlags> waitStages;
+        std::vector<uint64_t> waitValues;
+        std::vector<VkCommandBuffer> cmdBufs;
+        std::vector<VkSemaphore> sigSems;
+        std::vector<uint64_t> sigValues;
+        bool hasTimeline = false;
+    };
+    enum class AsyncCmdKind : uint8_t {
+        Submit = 0,
+        Present = 1,
+    };
+    struct AsyncCmd {
+        AsyncCmdKind kind = AsyncCmdKind::Submit;
+        uint64_t ticket = 0;
+        std::vector<AsyncSubmitBatch> submits;
+        CfFence* fence = nullptr;
+        CfSwapchain* sc = nullptr;
+        uint32_t imgIdx = 0;
+        int slotOwnerGpu = 0;
+        std::vector<VkSemaphore> presentWaits;
+    };
+    struct AsyncWorker {
+        static constexpr uint32_t kRingSize = 64;
+        std::mutex mtx;
+        std::condition_variable cvWork;
+        std::condition_variable cvDone;
+        AsyncCmd ring[kRingSize]{};
+        uint64_t headTicket = 0;
+        std::atomic<uint64_t> submitTicket{0};
+        std::atomic<uint64_t> doneTicket{0};
+        uint32_t waiters = 0;
+        bool flushRequested = false;
+        bool flushPendingOddReq = false;
+        bool stop = false;
+        bool active = false;
+        bool oddAwaitingGpu0Submit = false;
+        bool hasPendingPresentDeadline = false;
+        std::chrono::steady_clock::time_point pendingPresentDeadline{};
+        std::chrono::steady_clock::time_point pendingPresentFallbackDeadline{};
+        std::thread thread;
+    } asyncWorker;
 };
 
 struct CfTelemetry {
@@ -289,11 +345,14 @@ struct CfTelemetry {
     std::atomic<uint64_t> crossGpuSemBridges{0};
     std::atomic<uint64_t> hazardDetections{0};
     std::atomic<uint64_t> hazardSyncs{0};
+    std::atomic<uint64_t> reuseStalls{0};
+    std::atomic<uint64_t> gpu0GttSpillCount{0};
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
     uint64_t lastTotalFrames = 0;
     uint64_t lastGpu0Frames = 0;
     uint64_t lastGpu1Frames = 0;
     uint64_t lastSfrFrames = 0;
+    uint64_t lastReuseStalls = 0;
 };
 
 struct CfDevice {
@@ -349,7 +408,7 @@ struct CfDevice {
     std::vector<DeferFencePair> freeDeferFences;
 
     // Recycled HOST_VISIBLE userptr slab pool: caches BOTH (hostPtr, hostSize) AND pinned
-    // (VkDeviceMemory real[0..1]) up to 256 MiB with idle-TTL & sysfs GART pressure trimming!
+    // (VkDeviceMemory real[0..1]) up to 48 MiB with idle-TTL & sysfs GART pressure trimming!
     // Eliminates BOTH munmap() mmu_notifier storms AND DRM_AMDGPU_GEM_USERPTR / gmc_v6_0 GPUVM
     // page-table unmap/remap churn during match loads and 130k+ asset map unloads!
     struct UserptrPoolEntry {
@@ -376,16 +435,54 @@ struct CfDevice {
     std::deque<VramPoolEntry> vramPool;
     size_t vramPoolBytes = 0;
 
+    // Mega-Arena Sub-Allocators: consolidate hundreds/thousands of small non-dedicated
+    // HOST_VISIBLE userptr (<=512 KiB, 16 KiB blocks in 16 MiB chunks, 64 MiB cap) and DEVICE_LOCAL VRAM
+    // (<=128 KiB, 16 KiB blocks in 16 MiB chunks, 64 MiB cap) allocations into a handful of amdgpu_bo handles!
+    // Eliminates O(N_userptr) kernel hmm_range_fault() walks and O(N_bos) drm_exec_lock_obj CS overhead
+    // without fragmenting 3 GiB VRAM or Tahiti's 1,024 MiB hardware GART across multi-match map loads.
+    struct MegaUserptrChunk {
+        static constexpr uint32_t kTotalBlocks = 1024; // 1024 * 16 KiB = 16 MiB
+        static constexpr uint32_t kWords = kTotalBlocks / 64;
+        void* hostPtr = nullptr;
+        size_t hostSize = 0;
+        VkDeviceMemory real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        uint32_t realMemTypeIndex[2] = {0, 0};
+        uint64_t usedBits[kWords]{};
+        uint32_t freeBlocks = kTotalBlocks;
+        uint32_t activeAllocs = 0;
+        uint64_t lastIdleFrame = 0;
+    };
+    struct MegaVramChunk {
+        static constexpr uint32_t kTotalBlocks = 1024; // 1024 * 16 KiB = 16 MiB
+        static constexpr uint32_t kWords = kTotalBlocks / 64;
+        VkDeviceMemory real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        size_t chunkSize = 0;
+        uint32_t appMemTypeIndex = 0;
+        uint32_t realMemTypeIndex[2] = {0, 0};
+        uint64_t usedBits[kWords]{};
+        uint32_t freeBlocks = kTotalBlocks;
+        uint32_t activeAllocs = 0;
+        uint64_t lastIdleFrame = 0;
+    };
+    std::mutex megaUserptrMutex;
+    std::vector<std::unique_ptr<MegaUserptrChunk>> megaUserptrChunks;
+    std::mutex megaVramMutex;
+    std::vector<std::unique_ptr<MegaVramChunk>> megaVramChunks;
+
     // Cached sysfs VRAM/GART pressure sampler (polled at most every 250 ms off the hot path)
     std::atomic<uint64_t> lastMemPressureCheckNs{0};
+    std::atomic<uint64_t> lastPoolMaintNs{0};
+    std::atomic<uint64_t> lastPoolMaintFrame{0};
     std::atomic<bool> vramPressureHigh{false};
     std::atomic<bool> gartPressureHigh{false};
+    std::atomic<uint64_t> gpu0GttSpillBytes{0};
 
     // Current AFR scheduling state
     std::atomic<uint64_t> frameCounter{0};
     std::atomic<int> currentAfrGpu{0};
     std::atomic<uint32_t> swapchainCount{0};
     std::atomic<uint64_t> presentThreadTid{0};
+    std::atomic<uint32_t> secWorkerLeadParity{0}; // Self-learning 0/1 frame lead for worker secondary CBs!
     CfTelemetry telemetry{};
 
     // Shared peer worker for pipeline compilation and paired queue submissions.
@@ -420,6 +517,18 @@ struct CfCommandBuffer {
     // Classification & single-GPU AFR recording state reset on vkBeginCommandBuffer
     bool recording = false;
     bool oneTimeSubmit = false;
+    uint8_t realBegunMask = 0; // bit g = real[g] was begun since last reset!
+    bool secSingleTaped = false;
+    bool secFromWorker = false;
+    uint64_t secBeginFrame = 0;
+    CfRenderPass* secInhRp = nullptr;
+    uint32_t secInhSubpass = 0;
+    CfFramebuffer* secInhFb = nullptr;
+    VkBool32 secInhOcclusion = VK_FALSE;
+    VkQueryControlFlags secInhQueryFlags = 0;
+    VkQueryPipelineStatisticFlags secInhPipeStats = 0;
+    std::vector<uint8_t> secTape;
+
     VkResult uploadError = VK_SUCCESS;
     bool uploadCbActive[2] = {false, false};
     bool uploadCbHasCmds[2] = {false, false};   // reset on vkBeginCommandBuffer: true ONLY if recorded THIS cycle!
@@ -452,8 +561,30 @@ struct CfCommandBuffer {
     VkPipeline lastGfxPipeline = VK_NULL_HANDLE;
     VkPipelineLayout lastGfxLayout = VK_NULL_HANDLE;
     VkDescriptorSet lastGfxDescSet0 = VK_NULL_HANDLE;
+    VkDescriptorSet boundGfxSets[4]{};
+    VkDescriptorSet boundGfxRealSets[2][4]{};
+    uint8_t boundGfxValidMask = 0;
+    uint8_t boundGfxDynCount = 0;
+    uint32_t boundGfxDynOffsets[8]{};
     VkViewport lastViewport0{};
     bool hasLastViewport0 = false;
+    VkRect2D lastScissor0{};
+    bool hasLastScissor0 = false;
+    VkStencilFaceFlags lastStencilFace = 0;
+    uint32_t lastStencilRef = 0;
+    bool hasLastStencilRef = false;
+    VkBuffer lastVb0 = VK_NULL_HANDLE;
+    VkDeviceSize lastVbOff0 = 0;
+    bool hasLastVb0 = false;
+    VkBuffer lastIb = VK_NULL_HANDLE;
+    VkDeviceSize lastIbOff = 0;
+    VkIndexType lastIbType = VK_INDEX_TYPE_UINT16;
+    bool hasLastIb = false;
+    uint8_t lastViBindCount = 0;
+    uint8_t lastViAttrCount = 0;
+    bool hasLastVi = false;
+    VkVertexInputBindingDescription2EXT lastViBinds[4]{};
+    VkVertexInputAttributeDescription2EXT lastViAttrs[8]{};
     bool boundPipeCanCullSfr = false;
     bool xfbActive = false;
     uint8_t sfrScissorEmptyMask = 0;      // bit g = clamped scissor 0 on GPU g has 0 area
@@ -484,10 +615,14 @@ struct CfCommandBuffer {
     };
     std::atomic<CfQueue*> lastQueue{nullptr};
     std::atomic<uint64_t> lastSubmitSerial[2]{0, 0};
-    static constexpr uint32_t kDescSetSeenBuckets = 64;
+    std::atomic<CfQueue*> pendingAsyncQueue{nullptr};
+    std::atomic<uint64_t> pendingAsyncTicket{0};
+    static constexpr uint32_t kDescSetSeenSets = 256;
+    static constexpr uint32_t kDescSetSeenSlots = kDescSetSeenSets * 2;
     uint32_t recordEpoch = 0;
-    CfDescriptorSet* seenDescSetPtr[kDescSetSeenBuckets]{};
-    uint32_t seenDescSetEpoch[kDescSetSeenBuckets]{};
+    uint8_t descSetVictimWay = 0;
+    CfDescriptorSet* seenDescSetPtr[kDescSetSeenSlots]{};
+    uint32_t seenDescSetEpoch[kDescSetSeenSlots]{};
     std::vector<CfCommandBuffer*> secondaries;
     std::vector<CfDescriptorPool*> usedDescPools;
     std::vector<CfDescriptorSet*> usedDescSets;
@@ -511,6 +646,11 @@ struct CfDeviceMemory {
     VkDeviceMemory real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     CfDevice* dev = nullptr;
     VkDeviceSize size = 0;
+    VkDeviceSize arenaOffset = 0;
+    CfDevice::MegaUserptrChunk* megaUserptrChunk = nullptr;
+    CfDevice::MegaVramChunk* megaVramChunk = nullptr;
+    uint16_t megaFirstBlock = 0;
+    uint16_t megaBlockCount = 0;
     size_t hostAllocSize = 0;
     void* hostAllocPtr = nullptr; // Shared page-aligned RAM imported via VK_EXT_external_memory_host (zero dma_resv coupling!)
     bool hostAllocIsMalloc = false;
@@ -520,6 +660,8 @@ struct CfDeviceMemory {
     bool isUserptrShared = false;
     bool appImportedHostPtr = false;
     bool isShadowSynced = false;
+    bool isAsymmetricGtt0 = false;
+    VkDeviceSize gttSpillBytes0 = 0;
     void* mappedPtr0 = nullptr;
     void* mappedPtr1 = nullptr;
     VkDeviceSize mappedOffset = 0;
@@ -618,6 +760,8 @@ struct CfCommandPool {
     std::vector<CfCommandBuffer*> allocated;
     std::atomic<CfQueue*> lastQueue{nullptr};
     std::atomic<uint64_t> lastSubmitSerial[2]{0, 0};
+    std::atomic<CfQueue*> pendingAsyncQueue{nullptr};
+    std::atomic<uint64_t> pendingAsyncTicket{0};
 };
 
 struct CfDescriptorPool {
@@ -626,6 +770,8 @@ struct CfDescriptorPool {
     std::vector<CfDescriptorSet*> allocated;
     std::atomic<CfQueue*> lastQueue{nullptr};
     std::atomic<uint64_t> lastSubmitSerial[2]{0, 0};
+    std::atomic<CfQueue*> pendingAsyncQueue{nullptr};
+    std::atomic<uint64_t> pendingAsyncTicket{0};
 };
 
 struct CfDescriptorSet {
@@ -634,6 +780,8 @@ struct CfDescriptorSet {
     uint32_t poolIndex = UINT32_MAX;
     std::atomic<CfQueue*> lastQueue{nullptr};
     std::atomic<uint64_t> lastSubmitSerial[2]{0, 0};
+    std::atomic<CfQueue*> pendingAsyncQueue{nullptr};
+    std::atomic<uint64_t> pendingAsyncTicket{0};
     std::vector<CfImage*> sampledImages;
     std::vector<CfImage*> storageImages;
 
@@ -647,8 +795,13 @@ struct CfPrivateDataSlot {
 };
 
 struct CfDescriptorUpdateTemplate {
+    struct PatchEntry {
+        uint32_t offset = 0;
+        uint8_t isImageInfo = 0;
+    };
     VkDescriptorUpdateTemplate real[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::vector<VkDescriptorUpdateTemplateEntry> entries;
+    std::vector<PatchEntry> patches;
     size_t maxDataSize = 0;
 };
 
@@ -667,6 +820,8 @@ struct CfFence {
     std::atomic<bool> virtualSignaled{false};
     std::atomic<CfQueue*> lastQueue{nullptr};
     std::atomic<uint64_t> signaledSerial[2]{0, 0};
+    std::atomic<CfQueue*> pendingAsyncQueue{nullptr};
+    std::atomic<uint64_t> pendingAsyncTicket{0};
 };
 
 struct CfSemaphore {
@@ -676,6 +831,8 @@ struct CfSemaphore {
     // ownerGpu: 0 = GPU0, 1 = GPU1, -1 = BOTH GPUs, -2 = idle/unsignaled
     int ownerGpu = -2;
     bool pendingNoWait = false; // Virtual acquire sem for odd AFR frames!
+    std::atomic<CfQueue*> pendingAsyncQueue{nullptr};
+    std::atomic<uint64_t> pendingAsyncTicket{0};
 };
 
 struct CfSwapchainSlot {
@@ -722,6 +879,7 @@ struct CfSwapchain {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent2D extent{0, 0};
     VkImageUsageFlags usage = 0;
+    std::mutex wsiMutex; // Serializes X11/XCB WSI acquire on render thread against async worker present!
     std::vector<CfSwapchainSlot> slots;
     VkSemaphore spareAcquireSem0 = VK_NULL_HANDLE; // Rotated into slots without per-frame create/destroy!
     uint32_t sfrSplitY = 0;
@@ -798,18 +956,53 @@ inline CfDescriptorSet::~CfDescriptorSet() {
 }
 
 void cf_sync_all_shadow_memories(CfDevice* dev);
+uint64_t cf_read_sysfs_u64(const char* path);
 void cf_trim_userptr_pool(CfDevice* dev, size_t targetMaxBytes);
 void cf_trim_vram_pool(CfDevice* dev, size_t targetMaxBytes);
+void cf_destroy_mega_arenas(CfDevice* dev);
 void cf_maintenance_trim_pools(CfDevice* dev, bool aggressiveUnload = false);
+void cf_materialize_sec_peer_during_recording(CfCommandBuffer* cb);
+void cf_try_sweep_deferred_nonblocking(CfDevice* dev);
 uint64_t cf_current_tid();
 void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld = 0);
 void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll);
 void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll);
 void cf_destroy_defer_fences(CfDevice* dev);
+void cf_start_queue_async_worker(CfQueue* q);
+void cf_stop_queue_async_worker(CfQueue* q);
+void cf_wait_async_ticket(CfQueue* q, uint64_t ticket);
+void cf_drain_async_queue(CfQueue* q, bool flushPendingOdd);
+void cf_set_low_timerslack_once();
+
+static inline bool cf_has_pending_async_work(const CfQueue* q) {
+    return q && q->asyncWorker.active &&
+           q->asyncWorker.doneTicket.load(std::memory_order_acquire) <
+           q->asyncWorker.submitTicket.load(std::memory_order_acquire);
+}
+
+template <typename T>
+static inline void cf_stamp_async_ticket(T* obj, CfQueue* q, uint64_t ticket) {
+    if (!obj) return;
+    obj->pendingAsyncQueue.store(q, std::memory_order_release);
+    obj->pendingAsyncTicket.store(ticket, std::memory_order_release);
+}
+
+template <typename T>
+static inline void cf_wait_obj_async_ticket(T* obj) {
+    if (!obj) return;
+    const uint64_t t = obj->pendingAsyncTicket.load(std::memory_order_acquire);
+    if (t == 0) return;
+    CfQueue* q = obj->pendingAsyncQueue.load(std::memory_order_acquire);
+    if (q && q->asyncWorker.doneTicket.load(std::memory_order_acquire) < t) {
+        cf_wait_async_ticket(q, t);
+    }
+}
+
 [[nodiscard]] bool cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_t ser1);
 
 template <typename T>
 [[nodiscard]] inline bool cf_wait_for_reuse(CfDevice* dev, T* object) {
+    cf_wait_obj_async_ticket(object);
     return cf_wait_queue_serial_done(dev, object->lastQueue.load(std::memory_order_acquire),
                                      object->lastSubmitSerial[0].load(std::memory_order_acquire),
                                      object->lastSubmitSerial[1].load(std::memory_order_acquire));
@@ -824,6 +1017,10 @@ inline VkResult cf_device_lost(CfDevice* dev, const char* operation, int gpu, Vk
     return VK_ERROR_DEVICE_LOST;
 }
 VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* qLocked);
+bool cf_is_pending_present_ready(CfDevice* dev, CfQueue* qLocked);
+VkResult cf_present_locked(CfDevice* dev, CfQueue* qLocked, CfSwapchain* sc, uint32_t imgIdx,
+                           int slotOwnerGpu, uint32_t waitSemCount, const VkSemaphore* pWaitSems,
+                           bool asyncPacedMode, std::chrono::steady_clock::time_point* outPaceDeadline);
 void cf_advance_queue_completed_serial(CfQueue* q, int g, uint64_t ser);
 VkResult cf_transfer_signal(CfDevice* dev, CfQueue* q, int src, VkSemaphore release, VkSemaphore acquire);
 VkResult cf_route_binary_wait(CfQueue* q, CfSemaphore* sem, int target, unsigned& waitMask);

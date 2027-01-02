@@ -432,47 +432,112 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetPhysicalDeviceFeatures2KHR(
     cf_vkGetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
 }
 
+static constexpr VkDeviceSize kTahitiGartSafeHeapSize = 640ull * 1024ull * 1024ull; // 640 MiB of 1,024 MiB GART
+static constexpr VkDeviceSize kTahitiGartSafeBudget   = 512ull * 1024ull * 1024ull; // 512 MiB GTT budget
+
+static void clamp_tahiti_gart_heaps(const CfPhysicalDevice* pd, VkPhysicalDeviceMemoryProperties& mp) {
+    if (!pd || !pd->isTahiti || !pd->hasPeer || cf_get_config().mode == CfMode::SINGLE) return;
+    // CRITICAL GCN 1.0 TAHITI STABILITY:
+    // RADV advertises 50% of system RAM (e.g. 15.65 GiB on 32 GiB hosts) for memoryHeaps[1] (GTT),
+    // even though Tahiti's hardware gmc_v6_0 PCIe GART aperture is physically 1,024 MiB and RADV
+    // puts every VkDeviceMemory BO into global_bo_list! Clamping non-DEVICE_LOCAL heap size to
+    // 640 MiB stops Unity 6 from treating GTT as an infinite 15.65 GiB overflow dump and locking up GART.
+    for (uint32_t h = 0; h < mp.memoryHeapCount; ++h) {
+        if ((mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0 &&
+            mp.memoryHeaps[h].size > kTahitiGartSafeHeapSize) {
+            mp.memoryHeaps[h].size = kTahitiGartSafeHeapSize;
+        }
+    }
+}
+
 VKAPI_ATTR void VKAPI_CALL cf_vkGetPhysicalDeviceMemoryProperties(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties) {
     auto* pd = reinterpret_cast<CfPhysicalDevice*>(physicalDevice);
     pd->inst->radv.vkGetPhysicalDeviceMemoryProperties(pd->real[0], pMemoryProperties);
+    if (pMemoryProperties) clamp_tahiti_gart_heaps(pd, *pMemoryProperties);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkGetPhysicalDeviceMemoryProperties2(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties2* pMemoryProperties) {
     auto* pd = reinterpret_cast<CfPhysicalDevice*>(physicalDevice);
-    pd->inst->radv.vkGetPhysicalDeviceMemoryProperties2(pd->real[0], pMemoryProperties);
-    if (!pMemoryProperties || !pMemoryProperties->pNext || !pd->hasPeer || cf_get_config().mode == CfMode::SINGLE)
-        return;
+    if (!pMemoryProperties) return;
+    const auto& cfg = cf_get_config();
+    const bool dualActive = pd->hasPeer && cfg.mode != CfMode::SINGLE;
 
-    // Reconcile VK_EXT_memory_budget across BOTH GPUs and Tahiti's 1 GiB hardware PCIe GART!
-    // Stock RADV reports ~15.5 GiB of GTT budget even on GCN 1.0 Tahiti whose hardware GART
-    // aperture is 1,024 MiB, causing VK_EXT_memory_budget engines (Unity 6) to cache assets
-    // until GART / GPU0 VRAM (shared with ~700 MiB desktop compositors) thrashes in TTM.
     VkPhysicalDeviceMemoryBudgetPropertiesEXT* budget0 = nullptr;
-    for (auto* cur = reinterpret_cast<VkBaseOutStructure*>(pMemoryProperties->pNext); cur; cur = cur->pNext) {
-        if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
-            budget0 = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(cur);
-            break;
+    if (dualActive && pMemoryProperties->pNext) {
+        for (auto* cur = reinterpret_cast<VkBaseOutStructure*>(pMemoryProperties->pNext); cur; cur = cur->pNext) {
+            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
+                budget0 = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(cur);
+                break;
+            }
         }
     }
+
+    // Reclaim already-retired deferred batches and pooled VRAM/USERPTR slabs BEFORE RADV
+    // computes heapUsage/heapBudget when VRAM (>65%) or Tahiti GART (>384 MiB) is tight!
+    uint64_t curSpill0 = 0;
+    if (budget0) {
+        std::unique_lock<std::mutex> adLk(pd->activeDevMutex, std::try_to_lock);
+        if (adLk.owns_lock()) {
+            CfDevice* dev = pd->activeDevice.load(std::memory_order_acquire);
+            if (dev && !dev->lost.load()) {
+                const uint64_t vram0 = (pd->vramTotalBytes[0] > 0) ? cf_read_sysfs_u64(pd->sysfsVramUsedPath[0]) : 0;
+                const uint64_t gtt0  = cf_read_sysfs_u64(pd->sysfsGttUsedPath[0]);
+                const uint64_t gtt1  = cf_read_sysfs_u64(pd->sysfsGttUsedPath[1]);
+                const bool vramTight = (pd->vramTotalBytes[0] > 0) && (vram0 > (pd->vramTotalBytes[0] * 65ull) / 100ull);
+                const bool gttTight  = pd->isTahiti && (std::max(gtt0, gtt1) > 384ull * 1024ull * 1024ull);
+                if (vramTight || gttTight) {
+                    cf_try_sweep_deferred_nonblocking(dev);
+                    if (vramTight) cf_trim_vram_pool(dev, 0);
+                    if (gttTight)  cf_trim_userptr_pool(dev, 0);
+                }
+                curSpill0 = dev->gpu0GttSpillBytes.load(std::memory_order_relaxed);
+            }
+        }
+    }
+
+    pd->inst->radv.vkGetPhysicalDeviceMemoryProperties2(pd->real[0], pMemoryProperties);
+    clamp_tahiti_gart_heaps(pd, pMemoryProperties->memoryProperties);
     if (!budget0) return;
 
+    // Reconcile VK_EXT_memory_budget across BOTH GPUs and Tahiti's 1 GiB hardware PCIe GART!
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 mp1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget1};
     pd->inst->radv.vkGetPhysicalDeviceMemoryProperties2(pd->real[1], &mp1);
 
     const uint32_t heapCnt = pMemoryProperties->memoryProperties.memoryHeapCount;
-    constexpr VkDeviceSize kTahitiGartSafeBudget = 768ull * 1024ull * 1024ull; // 768 MiB of 1,024 MiB GART
+    constexpr VkDeviceSize kVramSafetyMargin = 64ull * 1024ull * 1024ull;
+    const uint64_t gtt0Now = cf_read_sysfs_u64(pd->sysfsGttUsedPath[0]);
+    const uint64_t nonSpillGtt0 = (gtt0Now > curSpill0) ? (gtt0Now - curSpill0) : 0;
+    const uint64_t gartSpillCap = pd->isTahiti ? (736ull * 1024ull * 1024ull) : (2048ull * 1024ull * 1024ull);
+    const uint64_t maxGttSpillAllowance = (cfg.asymmetric_gtt_spill && nonSpillGtt0 < gartSpillCap)
+        ? std::min<uint64_t>(448ull * 1024ull * 1024ull, gartSpillCap - nonSpillGtt0)
+        : 0;
+
     for (uint32_t h = 0; h < heapCnt; ++h) {
-        if (h < mp1.memoryProperties.memoryHeapCount) {
-            budget0->heapBudget[h] = std::min(budget0->heapBudget[h], budget1.heapBudget[h]);
-            budget0->heapUsage[h]  = std::max(budget0->heapUsage[h],  budget1.heapUsage[h]);
-        }
-        const bool isDevLocal = (pMemoryProperties->memoryProperties.memoryHeaps[h].flags &
-                                 VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
-        if (!isDevLocal && pd->isTahiti && budget0->heapBudget[h] > kTahitiGartSafeBudget) {
-            budget0->heapBudget[h] = kTahitiGartSafeBudget;
+        const auto& heap = pMemoryProperties->memoryProperties.memoryHeaps[h];
+        const bool isDevLocal = (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+        const VkDeviceSize b0 = budget0->heapBudget[h];
+        const VkDeviceSize u0 = budget0->heapUsage[h];
+        const VkDeviceSize b1 = (h < mp1.memoryProperties.memoryHeapCount) ? budget1.heapBudget[h] : b0;
+        const VkDeviceSize u1 = (h < mp1.memoryProperties.memoryHeapCount) ? budget1.heapUsage[h] : u0;
+
+        if (isDevLocal && heap.size >= 512ull * 1024ull * 1024ull) {
+            const VkDeviceSize safe0 = (b0 > kVramSafetyMargin) ? (b0 - kVramSafetyMargin) : ((b0 * 7) / 8);
+            const VkDeviceSize safe1 = (b1 > kVramSafetyMargin) ? (b1 - kVramSafetyMargin) : ((b1 * 7) / 8);
+            if (maxGttSpillAllowance > 0 && safe1 > safe0) {
+                budget0->heapBudget[h] = std::min(safe1, safe0 + (VkDeviceSize)maxGttSpillAllowance);
+            } else {
+                budget0->heapBudget[h] = std::min(safe0, safe1);
+            }
+            budget0->heapUsage[h] = std::max(u0, u1);
+        } else {
+            budget0->heapBudget[h] = std::min(b0, b1);
+            budget0->heapUsage[h]  = std::max(u0, u1);
+            if (!isDevLocal && pd->isTahiti && budget0->heapBudget[h] > kTahitiGartSafeBudget) {
+                budget0->heapBudget[h] = kTahitiGartSafeBudget;
+            }
         }
     }
 }
@@ -533,7 +598,10 @@ static void stop_queue_peer_worker(CfQueue* q) {
 }
 
 static void destroy_native_devices(CfDevice* dev, const VkAllocationCallbacks* pAllocator) {
-    for (auto* q : dev->queues) stop_queue_peer_worker(q);
+    for (auto* q : dev->queues) {
+        cf_stop_queue_async_worker(q);
+        stop_queue_peer_worker(q);
+    }
     if (dev->sdma) {
         cf_sdma_destroy(dev->sdma);
         dev->sdma = nullptr;
@@ -674,6 +742,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDevice(
         });
     }
 
+    {
+        std::lock_guard<std::mutex> adLk(pd->activeDevMutex);
+        pd->activeDevice.store(dev, std::memory_order_release);
+    }
     CF_LOG("Created virtual dual-D500 VkDevice (dev0=%p dev1=%p)", (void*)dev->real[0], (void*)dev->real[1]);
     *pDevice = reinterpret_cast<VkDevice>(dev);
     return VK_SUCCESS;
@@ -712,6 +784,11 @@ void cf_run_parallel_gpu1(CfDevice* dev, std::function<void()> gpu1Task, std::fu
 VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     if (!device) return;
     auto* dev = reinterpret_cast<CfDevice*>(device);
+    if (dev->physDev) {
+        std::lock_guard<std::mutex> adLk(dev->physDev->activeDevMutex);
+        CfDevice* expected = dev;
+        dev->physDev->activeDevice.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    }
     if (dev->psoWorkerThread.joinable()) {
         {
             std::lock_guard<std::mutex> lk(dev->psoWorkerMutex);
@@ -725,6 +802,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDevice(VkDevice device, const VkAllocatio
         cf_flush_deferred_destroys(dev, true);
     cf_trim_userptr_pool(dev, 0);
     cf_trim_vram_pool(dev, 0);
+    cf_destroy_mega_arenas(dev);
     cf_destroy_defer_fences(dev);
     destroy_native_devices(dev, pAllocator);
 }
@@ -774,10 +852,15 @@ static CfQueue* get_or_create_queue(CfDevice* dev, uint32_t familyIndex, uint32_
         });
     }
     dev->queues.push_back(q);
+    if (dev->hasPeer && dev->mode != CfMode::SINGLE && cf_get_config().async_queue && !q->parallelSubmit) {
+        cf_start_queue_async_worker(q);
+    }
     if (!dev->primaryQueue) {
         dev->primaryQueue = q;
         if (dev->hasPeer && dev->mode != CfMode::SINGLE)
-            CF_INFO("Checked dual-GPU queue submission enabled (%s)", q->parallelSubmit ? "parallel" : "sequential");
+            CF_INFO("Checked dual-GPU queue submission enabled (%s%s)",
+                    q->parallelSubmit ? "parallel" : "sequential",
+                    q->asyncWorker.active ? " + async-cs-wsi-coalesce" : "");
     }
     return q;
 }

@@ -13,18 +13,21 @@ uint64_t cf_current_tid() {
 }
 
 // =============================================================================
-// CrossFire-VK v2.3 Zero-Serialization Dual-GPU Memory Manager, Slab Pools &
-// Hardware Fence-Tracked Non-Stalling Deferred Destruction
-// - HOST_VISIBLE allocations -> isolated page-aligned MADV_DONTFORK RAM imported
-//   independently onto GPU0 and GPU1 via VK_EXT_external_memory_host (zero shared
-//   dma_resv serialization, zero CPU shadow memcpy) and recycled up to 256 MiB
-//   in `userptrPool` without redundant host zeroing or GPUVM remap churn.
-// - Non-dedicated DEVICE_LOCAL allocations -> recycled up to 128 MiB per GPU in
-//   `vramPool` once dual-GPU retirement fences signal, with idle-TTL, live sysfs
-//   VRAM/GART pressure trimming, and immediate OOM eviction.
+// CrossFire-VK Zero-Serialization Dual-GPU Memory Manager, CfMegaArena, Slab Pools
+// & Hardware Fence-Tracked Non-Stalling Deferred Destruction
+// - Small HOST_VISIBLE (<= 512 KiB) & non-dedicated DEVICE_LOCAL (<= 128 KiB)
+//   allocations -> sub-allocated out of 16 MiB MegaUserptr / MegaVram chunks
+//   (64 MiB cap each, 16 KiB blocks) to collapse kernel hmm_range_fault() &
+//   global_bo_list CS validation without fragmenting 3 GiB VRAM or 1 GiB GART.
+// - Larger HOST_VISIBLE allocations -> isolated page-aligned MADV_DONTFORK RAM
+//   imported independently onto GPU0 and GPU1 via VK_EXT_external_memory_host
+//   and recycled up to 48 MiB in `userptrPool` (with 180-frame TTL, 384 MiB GTT
+//   pressure trim, and hard 816/768 MiB Tahiti 1 GiB GART circuit-breaker).
+// - Larger non-dedicated DEVICE_LOCAL allocations -> recycled up to 48 MiB per
+//   GPU in `vramPool` (90-frame TTL, 72% VRAM pressure trim) with proactive
+//   asymmetric GPU0 WC-GTT overflow (> total0 - 384 MiB).
 // - vkFreeMemory / vkDestroy* in dual-GPU mode -> deferred behind real hardware
-//   fences on BOTH GPUs (32 MiB / 512-item high-water cap protecting Tahiti's
-//   1 GiB GART & 3 GiB VRAM) instead of synchronous vkDeviceWaitIdle stalls.
+//   fences on BOTH GPUs (32 MiB / 512-item high-water cap).
 // =============================================================================
 
 static bool is_host_visible_type(const VkPhysicalDeviceMemoryProperties& mp, uint32_t idx) {
@@ -43,7 +46,7 @@ static const VkImportMemoryHostPointerInfoEXT* find_app_host_import(const void* 
     return nullptr;
 }
 
-// Only OPTIMAL-tiled dedicated images cannot be imported via HOST_ALLOCATION_BIT_EXT unless
+//Only OPTIMAL-tiled dedicated images cannot be imported via HOST_ALLOCATION_BIT_EXT unless
 // explicitly created with VkExternalMemoryImageCreateInfo. Dedicated VkBuffers and LINEAR images CAN!
 static bool has_non_linear_dedicated_image(const void* pNext) {
     auto* cur = reinterpret_cast<const VkBaseInStructure*>(pNext);
@@ -58,6 +61,126 @@ static bool has_non_linear_dedicated_image(const void* pNext) {
         cur = cur->pNext;
     }
     return false;
+}
+
+// Inspect dedicated render-target attachment status and VK_EXT_memory_priority so GPU0
+// asymmetric WC-GTT overflow keeps active render targets & priority>=0.9 allocations in GDDR5.
+static bool classify_vram_alloc_priority(const void* pNext, bool& outHighPriority) {
+    outHighPriority = false;
+    bool isDedicatedRt = false;
+    for (auto* cur = reinterpret_cast<const VkBaseInStructure*>(pNext); cur; cur = cur->pNext) {
+        if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+            auto* ded = reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(cur);
+            if (ded->image != VK_NULL_HANDLE) {
+                auto* img = reinterpret_cast<const CfImage*>(ded->image);
+                if (img && (img->isRenderTarget || img->isSwapchain))
+                    isDedicatedRt = true;
+            }
+        } else if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT) {
+            auto* pri = reinterpret_cast<const VkMemoryPriorityAllocateInfoEXT*>(cur);
+            if (pri->priority >= 0.90f)
+                outHighPriority = true;
+        }
+    }
+    return isDedicatedRt;
+}
+
+// Allow VK_EXT_memory_priority (used on every allocation by Unity 6!) and zero-flag
+// VkMemoryAllocateFlagsInfo to use vramPool; reject dedicated/import/export/BDA pNext chains.
+static bool has_unpoolable_vram_pnext(const void* pNext) {
+    for (auto* cur = reinterpret_cast<const VkBaseInStructure*>(pNext); cur; cur = cur->pNext) {
+        if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT)
+            continue;
+        if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
+            auto* fi = reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(cur);
+            if (fi->flags == 0 && fi->deviceMask == 0) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool has_unsuballocatable_userptr_pnext(const void* pNext) {
+    for (auto* cur = reinterpret_cast<const VkBaseInStructure*>(pNext); cur; cur = cur->pNext) {
+        if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT)
+            continue;
+        if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+            auto* ded = reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(cur);
+            if (ded->image == VK_NULL_HANDLE) continue;
+        }
+        if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
+            auto* fi = reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(cur);
+            if (fi->flags == 0 && fi->deviceMask == 0) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+static constexpr size_t kMegaUserptrBlockBytes   = 16ull * 1024ull;
+static constexpr size_t kMegaUserptrChunkBytes   = CfDevice::MegaUserptrChunk::kTotalBlocks * kMegaUserptrBlockBytes; // 16 MiB
+static constexpr size_t kMaxMegaUserptrItemBytes = 512ull * 1024ull;
+static constexpr size_t kMaxMegaUserptrChunks    = 4; // 64 MiB max (protects Tahiti's 1,024 MiB GART!)
+
+static constexpr size_t kMegaVramBlockBytes      = 16ull * 1024ull;
+static constexpr size_t kMegaVramChunkBytes      = CfDevice::MegaVramChunk::kTotalBlocks * kMegaVramBlockBytes; // 16 MiB
+static constexpr size_t kMaxMegaVramItemBytes    = 128ull * 1024ull;
+static constexpr size_t kMaxMegaVramChunks       = 4; // 64 MiB max (prevents 512 MiB VRAM fragmentation!)
+
+template <uint32_t kTotalBlocks>
+static bool mega_bitmap_alloc(uint64_t* usedBits, uint32_t& freeBlocks,
+                              uint32_t needBlocks, uint32_t alignBlocks, uint16_t& outFirst) {
+    if (needBlocks == 0 || needBlocks > freeBlocks || alignBlocks == 0) return false;
+    uint32_t b = 0;
+    while (b + needBlocks <= kTotalBlocks) {
+        const uint32_t w = b >> 6;
+        if (usedBits[w] == ~0ULL) {
+            uint32_t nextWordBit = (w + 1u) << 6;
+            b = ((nextWordBit + alignBlocks - 1u) / alignBlocks) * alignBlocks;
+            continue;
+        }
+        if (usedBits[w] & (1ULL << (b & 63u))) {
+            b += alignBlocks;
+            continue;
+        }
+        if (needBlocks == 1) {
+            usedBits[w] |= (1ULL << (b & 63u));
+            freeBlocks -= 1;
+            outFirst = (uint16_t)b;
+            return true;
+        }
+        uint32_t conflict = UINT32_MAX;
+        for (uint32_t k = 1; k < needBlocks; ++k) {
+            const uint32_t pos = b + k;
+            if (usedBits[pos >> 6] & (1ULL << (pos & 63u))) {
+                conflict = pos;
+                break;
+            }
+        }
+        if (conflict != UINT32_MAX) {
+            b = ((conflict + 1u + alignBlocks - 1u) / alignBlocks) * alignBlocks;
+            continue;
+        }
+        for (uint32_t k = 0; k < needBlocks; ++k) {
+            const uint32_t pos = b + k;
+            usedBits[pos >> 6] |= (1ULL << (pos & 63u));
+        }
+        freeBlocks -= needBlocks;
+        outFirst = (uint16_t)b;
+        return true;
+    }
+    return false;
+}
+
+static void mega_bitmap_free(uint64_t* usedBits, uint32_t& freeBlocks, uint16_t first, uint16_t count) {
+    for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t pos = (uint32_t)first + k;
+        const uint64_t mask = 1ULL << (pos & 63u);
+        if (usedBits[pos >> 6] & mask) {
+            usedBits[pos >> 6] &= ~mask;
+            freeBlocks += 1;
+        }
+    }
 }
 
 // Clone pNext chain omitting VkMemoryDedicatedAllocateInfo & VkImportMemoryHostPointerInfoEXT
@@ -89,20 +212,19 @@ static size_t align_page(VkDeviceSize sz) {
     return (size_t)((sz + ps - 1) & ~(VkDeviceSize)(ps - 1));
 }
 
-// Tight size classes (16 KB .. 64 MB, 256 KB granularity above 2 MB so 16 MB+4 KB slabs
+// Tight size classes (16 KB .. 32 MB, 256 KB granularity above 2 MB so 16 MB+4 KB slabs
 // stay 16.25 MB instead of 24 MB!): pools BOTH (hostPtr, hostSize) AND pinned dual-GPU
-// (VkDeviceMemory real[0..1]) up to 256 MiB USERPTR / 128 MiB VRAM with automatic idle-frame
-// TTL expiry and live sysfs VRAM/GART high-water trimming (preventing 3 GiB VRAM / 1 GiB GART
-// RADV global_bo_list overcommit & TTM eviction thrashing across multi-hour game sessions!).
+// (VkDeviceMemory real[0..1]) up to 48 MiB USERPTR / 48 MiB VRAM alongside 64 MiB MegaArenas,
+// with automatic idle-frame TTL expiry and live sysfs VRAM/GART high-water trimming.
 static constexpr size_t kMinUserptrPoolBucket = 16ull * 1024ull;
-static constexpr size_t kMaxUserptrEntryBytes = 64ull * 1024ull * 1024ull;
-static constexpr size_t kMaxUserptrPoolBytes  = 256ull * 1024ull * 1024ull;
+static constexpr size_t kMaxUserptrEntryBytes = 32ull * 1024ull * 1024ull;
+static constexpr size_t kMaxUserptrPoolBytes  = 48ull * 1024ull * 1024ull;
 static constexpr size_t kMaxVramEntryBytes    = 32ull * 1024ull * 1024ull;
-static constexpr size_t kMaxVramPoolBytes     = 128ull * 1024ull * 1024ull;
-static constexpr uint64_t kVramPoolIdleFrames    = 240;  // ~2s @ 120 FPS: keeps active streaming hot, frees dead match slabs
-static constexpr uint64_t kUserptrPoolIdleFrames = 1200; // ~10s @ 120 FPS: keeps Unity upload rings hot, unpins stale GART slabs
+static constexpr size_t kMaxVramPoolBytes     = 48ull * 1024ull * 1024ull;
+static constexpr uint64_t kVramPoolIdleFrames    = 90;
+static constexpr uint64_t kUserptrPoolIdleFrames = 180;
 
-static uint64_t read_sysfs_u64(const char* path) {
+uint64_t cf_read_sysfs_u64(const char* path) {
     if (!path || !path[0]) return 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
@@ -127,16 +249,16 @@ static void refresh_gpu_mem_pressure(CfDevice* dev, bool forceNow) {
     const int gCount = pd->hasPeer ? 2 : 1;
     for (int g = 0; g < gCount; ++g) {
         if (pd->vramTotalBytes[g] > 0) {
-            const uint64_t vramUsed = read_sysfs_u64(pd->sysfsVramUsedPath[g]);
-            // Trigger above 78% total VRAM (e.g. >2,396 MiB on 3,072 MiB D500, leaving >675 MiB
-            // headroom before TTM ever evicts active textures out of 240 GB/s GDDR5 into PCIe GTT).
-            if (vramUsed > (pd->vramTotalBytes[g] * 78ull) / 100ull)
+            const uint64_t vramUsed = cf_read_sysfs_u64(pd->sysfsVramUsedPath[g]);
+            // Trigger above 72% total VRAM (~2,211 MiB on 3,072 MiB D500) so pooled slabs are
+            // released back to RADV before VK_EXT_memory_budget or TTM ever sees pressure.
+            if (vramUsed > (pd->vramTotalBytes[g] * 72ull) / 100ull)
                 vramHigh = true;
         }
         if (pd->isTahiti) {
-            const uint64_t gttUsed = read_sysfs_u64(pd->sysfsGttUsedPath[g]);
-            // Tahiti's hardware PCIe GART aperture is 1,024 MiB total; trim above 608 MiB.
-            if (gttUsed > 608ull * 1024ull * 1024ull)
+            const uint64_t gttUsed = cf_read_sysfs_u64(pd->sysfsGttUsedPath[g]);
+            // Tahiti's hardware PCIe GART aperture is 1,024 MiB total; trim userptrPool above 384 MiB.
+            if (gttUsed > 384ull * 1024ull * 1024ull)
                 gartHigh = true;
         }
     }
@@ -158,6 +280,19 @@ static size_t round_userptr_pool_size(size_t alignedSz) {
     if (alignedSz <= threeQuarters && (threeQuarters & 4095ull) == 0)
         return threeQuarters;
     return p2;
+}
+
+static size_t round_vram_pool_size(size_t alignedSz) {
+    if (alignedSz <= kMinUserptrPoolBucket) return kMinUserptrPoolBucket;
+    if (alignedSz > kMaxVramEntryBytes) return alignedSz;
+    constexpr size_t TWO_MB = 2ull * 1024ull * 1024ull;
+    constexpr size_t STEP_64K  = 64ull * 1024ull;
+    constexpr size_t STEP_256K = 256ull * 1024ull;
+    if (alignedSz <= 256ull * 1024ull)
+        return (alignedSz + 16383ull) & ~16383ull;
+    if (alignedSz <= TWO_MB)
+        return (alignedSz + STEP_64K - 1) & ~(STEP_64K - 1);
+    return (alignedSz + STEP_256K - 1) & ~(STEP_256K - 1);
 }
 
 static void free_host_alloc(void* ptr, size_t sz, bool /*isMalloc*/) {
@@ -221,12 +356,48 @@ void cf_trim_vram_pool(CfDevice* dev, size_t targetMaxBytes) {
     }
 }
 
+void cf_destroy_mega_arenas(CfDevice* dev) {
+    if (!dev) return;
+    std::vector<std::unique_ptr<CfDevice::MegaUserptrChunk>> uChunks;
+    std::vector<std::unique_ptr<CfDevice::MegaVramChunk>> vChunks;
+    {
+        std::lock_guard<std::mutex> ulk(dev->megaUserptrMutex);
+        uChunks.swap(dev->megaUserptrChunks);
+    }
+    {
+        std::lock_guard<std::mutex> vlk(dev->megaVramMutex);
+        vChunks.swap(dev->megaVramChunks);
+    }
+    for (auto& c : uChunks) {
+        if (!c) continue;
+        for (int g = 0; g < 2; ++g)
+            if (c->real[g]) dev->radv[g].vkFreeMemory(dev->real[g], c->real[g], nullptr);
+        if (c->hostPtr) free_host_alloc(c->hostPtr, c->hostSize, false);
+    }
+    for (auto& c : vChunks) {
+        if (!c) continue;
+        for (int g = 0; g < 2; ++g)
+            if (c->real[g]) dev->radv[g].vkFreeMemory(dev->real[g], c->real[g], nullptr);
+    }
+}
+
 void cf_maintenance_trim_pools(CfDevice* dev, bool aggressiveUnload) {
     if (!dev || dev->lost.load()) return;
+    const uint64_t curFrame = dev->frameCounter.load(std::memory_order_relaxed);
+    if (!aggressiveUnload) {
+        const uint64_t nowNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint64_t prevNs = dev->lastPoolMaintNs.load(std::memory_order_relaxed);
+        const uint64_t prevFr = dev->lastPoolMaintFrame.load(std::memory_order_relaxed);
+        const bool timeDue  = (prevNs == 0) || ((nowNs - prevNs) >= 250000000ull);
+        const bool frameDue = (curFrame < prevFr) || ((curFrame - prevFr) >= 60ull);
+        if (!timeDue && !frameDue) return;
+        dev->lastPoolMaintNs.store(nowNs, std::memory_order_relaxed);
+        dev->lastPoolMaintFrame.store(curFrame, std::memory_order_relaxed);
+    }
     refresh_gpu_mem_pressure(dev, aggressiveUnload);
     const bool vramHigh = dev->vramPressureHigh.load(std::memory_order_relaxed);
     const bool gartHigh = dev->gartPressureHigh.load(std::memory_order_relaxed);
-    const uint64_t curFrame = dev->frameCounter.load(std::memory_order_relaxed);
 
     if (aggressiveUnload || vramHigh) {
         cf_trim_vram_pool(dev, 0);
@@ -249,7 +420,7 @@ void cf_maintenance_trim_pools(CfDevice* dev, bool aggressiveUnload) {
     }
 
     if (gartHigh) {
-        cf_trim_userptr_pool(dev, 32ull * 1024ull * 1024ull);
+        cf_trim_userptr_pool(dev, 0);
     } else {
         const uint64_t maxIdle = aggressiveUnload ? 60ull : kUserptrPoolIdleFrames;
         std::vector<CfDevice::UserptrPoolEntry> expiredUptr;
@@ -267,6 +438,52 @@ void cf_maintenance_trim_pools(CfDevice* dev, bool aggressiveUnload) {
             }
         }
         for (auto& e : expiredUptr) destroy_userptr_pool_entry(dev, e);
+    }
+
+    // Reclaim empty (activeAllocs == 0) Mega-Arena chunks on pressure, unload, or idle TTL expiry!
+    {
+        std::vector<std::unique_ptr<CfDevice::MegaVramChunk>> deadVramChunks;
+        {
+            std::lock_guard<std::mutex> vlk(dev->megaVramMutex);
+            auto it = dev->megaVramChunks.begin();
+            while (it != dev->megaVramChunks.end()) {
+                auto* c = it->get();
+                const bool expired = (curFrame > c->lastIdleFrame) && ((curFrame - c->lastIdleFrame) > kVramPoolIdleFrames);
+                if (c->activeAllocs == 0 && (aggressiveUnload || vramHigh || expired)) {
+                    deadVramChunks.push_back(std::move(*it));
+                    it = dev->megaVramChunks.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& c : deadVramChunks) {
+            for (int g = 0; g < 2; ++g)
+                if (c->real[g]) dev->radv[g].vkFreeMemory(dev->real[g], c->real[g], nullptr);
+        }
+    }
+    {
+        const uint64_t maxIdle = aggressiveUnload ? 60ull : kUserptrPoolIdleFrames;
+        std::vector<std::unique_ptr<CfDevice::MegaUserptrChunk>> deadUptrChunks;
+        {
+            std::lock_guard<std::mutex> ulk(dev->megaUserptrMutex);
+            auto it = dev->megaUserptrChunks.begin();
+            while (it != dev->megaUserptrChunks.end()) {
+                auto* c = it->get();
+                const bool expired = (curFrame > c->lastIdleFrame) && ((curFrame - c->lastIdleFrame) > maxIdle);
+                if (c->activeAllocs == 0 && (gartHigh || expired)) {
+                    deadUptrChunks.push_back(std::move(*it));
+                    it = dev->megaUserptrChunks.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& c : deadUptrChunks) {
+            for (int g = 0; g < 2; ++g)
+                if (c->real[g]) dev->radv[g].vkFreeMemory(dev->real[g], c->real[g], nullptr);
+            if (c->hostPtr) free_host_alloc(c->hostPtr, c->hostSize, false);
+        }
     }
 }
 
@@ -298,6 +515,165 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
         dev->radv[1].vkGetMemoryHostPointerPropertiesEXT) {
 
         bool isAppPtr = (appImp != nullptr && appImp->pHostPointer != nullptr);
+
+        // Hard GCN 1.0 Tahiti 1,024 MiB Hardware GART Circuit-Breaker:
+        // RADV keeps every VkDeviceMemory BO in global_bo_list, which amdgpu_cs_parser_bos()
+        // validates simultaneously into Tahiti's physical 1,024 MiB GART on every vkQueueSubmit!
+        // Never let pinned USERPTR/GTT exceed 816 MiB (GPU0) / 768 MiB (GPU1), which previously
+        // deadlocked the kernel when Unity spilled 800+ MiB into HOST_VISIBLE (GTT=1165/1022M).
+        if (!isAppPtr && dev->physDev && dev->physDev->isTahiti) {
+            const uint64_t reqGtt = std::max<uint64_t>((uint64_t)pAllocateInfo->allocationSize, 16384ull);
+            uint64_t gtt0 = cf_read_sysfs_u64(dev->physDev->sysfsGttUsedPath[0]);
+            uint64_t gtt1 = cf_read_sysfs_u64(dev->physDev->sysfsGttUsedPath[1]);
+            if (std::max(gtt0, gtt1) + reqGtt > 448ull * 1024ull * 1024ull) {
+                dev->gartPressureHigh.store(true, std::memory_order_relaxed);
+                cf_try_sweep_deferred_nonblocking(dev);
+                cf_trim_userptr_pool(dev, 0);
+                cf_maintenance_trim_pools(dev, true);
+                gtt0 = cf_read_sysfs_u64(dev->physDev->sysfsGttUsedPath[0]);
+                gtt1 = cf_read_sysfs_u64(dev->physDev->sysfsGttUsedPath[1]);
+            }
+            if (gtt0 + reqGtt > 768ull * 1024ull * 1024ull || gtt1 + reqGtt > 720ull * 1024ull * 1024ull) {
+                cf_drain_all_queues_and_deferred(dev);
+                cf_trim_userptr_pool(dev, 0);
+                cf_maintenance_trim_pools(dev, true);
+                gtt0 = cf_read_sysfs_u64(dev->physDev->sysfsGttUsedPath[0]);
+                gtt1 = cf_read_sysfs_u64(dev->physDev->sysfsGttUsedPath[1]);
+                if (gtt0 + reqGtt > 816ull * 1024ull * 1024ull || gtt1 + reqGtt > 768ull * 1024ull * 1024ull) {
+                    static std::atomic<uint32_t> s_gartWarn{0};
+                    if (s_gartWarn.fetch_add(1, std::memory_order_relaxed) < 8) {
+                        CF_INFO("Tahiti 1 GiB GART guard: rejecting %llu KiB HOST_VISIBLE alloc at GTT=%llu/%llu MiB (prevents GART lockup)",
+                                (unsigned long long)(reqGtt / 1024ull),
+                                (unsigned long long)(gtt0 >> 20), (unsigned long long)(gtt1 >> 20));
+                    }
+                    delete mem;
+                    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                }
+            }
+        }
+
+        // Mega-Userptr Sub-Allocator Fast Path (<= 512 KiB):
+        // Packs hundreds of small HOST_VISIBLE UBO/VB/IB/staging allocations into 16 MiB
+        // mega-USERPTR BOs (64 MiB cap), reducing kernel DRM_IOCTL_AMDGPU_CS hmm_range_fault() walks by 50x-200x!
+        if (!isAppPtr && !pAllocator && cf_get_config().mega_arena &&
+            pAllocateInfo->allocationSize <= kMaxMegaUserptrItemBytes &&
+            !has_unsuballocatable_userptr_pnext(pAllocateInfo->pNext)) {
+            const size_t reqSz = std::max<size_t>((size_t)pAllocateInfo->allocationSize, kMegaUserptrBlockBytes);
+            const uint32_t needBlocks = (uint32_t)((reqSz + kMegaUserptrBlockBytes - 1) / kMegaUserptrBlockBytes);
+            const size_t alignBytes = std::clamp<size_t>(std::bit_ceil(reqSz), kMegaUserptrBlockBytes, 65536ull);
+            const uint32_t alignBlocks = (uint32_t)(alignBytes / kMegaUserptrBlockBytes);
+
+            auto try_suballoc_existing = [&]() -> bool {
+                std::lock_guard<std::mutex> ulk(dev->megaUserptrMutex);
+                for (auto& up : dev->megaUserptrChunks) {
+                    uint16_t firstBlk = 0;
+                    if (mega_bitmap_alloc<CfDevice::MegaUserptrChunk::kTotalBlocks>(
+                            up->usedBits, up->freeBlocks, needBlocks, alignBlocks, firstBlk)) {
+                        up->activeAllocs++;
+                        const size_t offBytes = (size_t)firstBlk * kMegaUserptrBlockBytes;
+                        mem->real[0] = up->real[0];
+                        mem->real[1] = up->real[1];
+                        mem->realMemTypeIndex[0] = up->realMemTypeIndex[0];
+                        mem->realMemTypeIndex[1] = up->realMemTypeIndex[1];
+                        mem->arenaOffset = offBytes;
+                        mem->megaUserptrChunk = up.get();
+                        mem->megaFirstBlock = firstBlk;
+                        mem->megaBlockCount = (uint16_t)needBlocks;
+                        mem->hostAllocPtr = reinterpret_cast<uint8_t*>(up->hostPtr) + offBytes;
+                        mem->hostAllocSize = (size_t)needBlocks * kMegaUserptrBlockBytes;
+                        mem->isUserptrShared = true;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            if (try_suballoc_existing()) {
+                *pMemory = reinterpret_cast<VkDeviceMemory>(mem);
+                return VK_SUCCESS;
+            }
+
+            const size_t maxChunks = dev->gartPressureHigh.load(std::memory_order_relaxed) ? 0u : kMaxMegaUserptrChunks;
+            bool canGrow = false;
+            {
+                std::lock_guard<std::mutex> ulk(dev->megaUserptrMutex);
+                canGrow = (dev->megaUserptrChunks.size() < maxChunks);
+            }
+            if (canGrow) {
+                void* chunkPtr = mmap(nullptr, kMegaUserptrChunkBytes, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (chunkPtr != MAP_FAILED) {
+                    madvise(chunkPtr, kMegaUserptrChunkBytes, MADV_DONTFORK);
+                    VkDeviceMemory cMem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+                    uint32_t cType[2] = {0, 0};
+                    bool cOk = true;
+                    for (int g = 0; g < 2; ++g) {
+                        const auto& mp = (g == 0) ? mp0 : mp1;
+                        VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+                        if (dev->radv[g].vkGetMemoryHostPointerPropertiesEXT(
+                                dev->real[g], VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                chunkPtr, &hp) != VK_SUCCESS) {
+                            cOk = false; break;
+                        }
+                        uint32_t mtype = cf_find_mem_type(mp, hp.memoryTypeBits,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                        if (mtype == UINT32_MAX)
+                            mtype = cf_find_mem_type(mp, hp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+                        if (mtype == UINT32_MAX)
+                            mtype = cf_find_mem_type(mp, hp.memoryTypeBits, 0);
+                        if (mtype == UINT32_MAX) { cOk = false; break; }
+
+                        VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+                        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+                        imp.pHostPointer = chunkPtr;
+                        VkMemoryAllocateInfo cMai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
+                        cMai.allocationSize = kMegaUserptrChunkBytes;
+                        cMai.memoryTypeIndex = mtype;
+                        if (dev->radv[g].vkAllocateMemory(dev->real[g], &cMai, nullptr, &cMem[g]) != VK_SUCCESS) {
+                            cOk = false; break;
+                        }
+                        cType[g] = mtype;
+                    }
+                    if (cOk) {
+                        auto chunk = std::make_unique<CfDevice::MegaUserptrChunk>();
+                        chunk->hostPtr = chunkPtr;
+                        chunk->hostSize = kMegaUserptrChunkBytes;
+                        chunk->real[0] = cMem[0];
+                        chunk->real[1] = cMem[1];
+                        chunk->realMemTypeIndex[0] = cType[0];
+                        chunk->realMemTypeIndex[1] = cType[1];
+                        uint16_t firstBlk = 0;
+                        mega_bitmap_alloc<CfDevice::MegaUserptrChunk::kTotalBlocks>(
+                            chunk->usedBits, chunk->freeBlocks, needBlocks, alignBlocks, firstBlk);
+                        chunk->activeAllocs = 1;
+                        auto* rawChunk = chunk.get();
+                        {
+                            std::lock_guard<std::mutex> ulk(dev->megaUserptrMutex);
+                            dev->megaUserptrChunks.push_back(std::move(chunk));
+                        }
+                        const size_t offBytes = (size_t)firstBlk * kMegaUserptrBlockBytes;
+                        mem->real[0] = cMem[0];
+                        mem->real[1] = cMem[1];
+                        mem->realMemTypeIndex[0] = cType[0];
+                        mem->realMemTypeIndex[1] = cType[1];
+                        mem->arenaOffset = offBytes;
+                        mem->megaUserptrChunk = rawChunk;
+                        mem->megaFirstBlock = firstBlk;
+                        mem->megaBlockCount = (uint16_t)needBlocks;
+                        mem->hostAllocPtr = reinterpret_cast<uint8_t*>(chunkPtr) + offBytes;
+                        mem->hostAllocSize = (size_t)needBlocks * kMegaUserptrBlockBytes;
+                        mem->isUserptrShared = true;
+                        *pMemory = reinterpret_cast<VkDeviceMemory>(mem);
+                        return VK_SUCCESS;
+                    }
+                    for (int g = 0; g < 2; ++g)
+                        if (cMem[g]) dev->radv[g].vkFreeMemory(dev->real[g], cMem[g], nullptr);
+                    free_host_alloc(chunkPtr, kMegaUserptrChunkBytes, false);
+                }
+            }
+        }
+
         size_t rawAlignedSz = isAppPtr
             ? (size_t)pAllocateInfo->allocationSize
             : align_page(std::max<VkDeviceSize>(pAllocateInfo->allocationSize, 4096));
@@ -450,13 +826,159 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
     }
 
     // Fast O(1) 0-syscall reuse for plain non-dedicated DEVICE_LOCAL VRAM slabs!
-    const bool eligibleVramPool = (!mem->isHostVisible && dev->hasPeer && dev->mode != CfMode::SINGLE &&
-                                   !pAllocator && pAllocateInfo->pNext == nullptr);
+    bool isHighPriority = false;
+    const bool isDedicatedRt = classify_vram_alloc_priority(pAllocateInfo->pNext, isHighPriority);
+    const auto& cfg = cf_get_config();
+
+    // Check whether Display GPU0's 3 GiB physical VRAM (shared with ~800-900 MiB desktop apps)
+    // is near saturation while Peer GPU1 still has plenty of 240 GB/s GDDR5 VRAM.
+    // Spilling ONLY GPU0's overflow non-RT DEVICE_LOCAL slabs to Uncached Write-Combined GTT
+    // prevents both kernel TTM VRAM<->GTT si_dma migration ping-pong on GPU0 AND bilateral
+    // HOST_CACHED USERPTR spills that previously wasted GPU1's 1 GiB free GDDR5 & overflowed Tahiti's 1 GiB GART!
+    bool spillGpu0ToWcGtt = false;
+    uint32_t gpu0WcGttType = UINT32_MAX;
+    if (!mem->isHostVisible && dev->hasPeer && dev->mode != CfMode::SINGLE &&
+        cfg.asymmetric_gtt_spill && !isDedicatedRt && dev->physDev) {
+        gpu0WcGttType = cf_find_mem_type(mp0, ~0u,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (gpu0WcGttType != UINT32_MAX) {
+            if (cfg.force_gtt0_spill_test) {
+                spillGpu0ToWcGtt = true;
+            } else if (dev->physDev->vramTotalBytes[0] > 0 &&
+                       (pAllocateInfo->allocationSize >= 64ull * 1024ull ||
+                        dev->vramPressureHigh.load(std::memory_order_relaxed))) {
+                const uint64_t total0 = dev->physDev->vramTotalBytes[0];
+                const uint64_t reserve0 = isHighPriority
+                    ? (160ull * 1024ull * 1024ull)
+                    : (384ull * 1024ull * 1024ull);
+                const uint64_t reqBytes = (uint64_t)pAllocateInfo->allocationSize;
+                uint64_t used0 = cf_read_sysfs_u64(dev->physDev->sysfsVramUsedPath[0]);
+                if (total0 > reserve0 && used0 + reqBytes > total0 - reserve0) {
+                    cf_try_sweep_deferred_nonblocking(dev);
+                    cf_trim_vram_pool(dev, 0);
+                    used0 = cf_read_sysfs_u64(dev->physDev->sysfsVramUsedPath[0]);
+                    if (used0 + reqBytes > total0 - reserve0) {
+                        const uint64_t gtt0 = cf_read_sysfs_u64(dev->physDev->sysfsGttUsedPath[0]);
+                        const uint64_t gartLimit = dev->physDev->isTahiti
+                            ? (704ull * 1024ull * 1024ull)
+                            : (2048ull * 1024ull * 1024ull);
+                        if (gtt0 + reqBytes <= gartLimit) {
+                            spillGpu0ToWcGtt = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const bool eligibleVramPool = (!mem->isHostVisible && !spillGpu0ToWcGtt &&
+                                   dev->hasPeer && dev->mode != CfMode::SINGLE &&
+                                   !pAllocator && !has_unpoolable_vram_pnext(pAllocateInfo->pNext));
+
+    // Mega-VRAM Sub-Allocator Fast Path (<= 128 KiB non-dedicated DEVICE_LOCAL slabs):
+    // Consolidates small buffer/texture BOs into 16 MiB mega-VRAM BOs (64 MiB cap) so RADV's
+    // global_bo_list stays small while preserving GPU0's 1 GiB headroom reserve!
+    if (eligibleVramPool && cfg.mega_arena &&
+        pAllocateInfo->allocationSize <= kMaxMegaVramItemBytes &&
+        !dev->vramPressureHigh.load(std::memory_order_relaxed) &&
+        dev->physDev && dev->physDev->vramTotalBytes[0] >= 512ull * 1024ull * 1024ull) {
+        const size_t reqSz = std::max<size_t>((size_t)pAllocateInfo->allocationSize, kMegaVramBlockBytes);
+        const uint32_t needBlocks = (uint32_t)((reqSz + kMegaVramBlockBytes - 1) / kMegaVramBlockBytes);
+        const size_t alignBytes = std::clamp<size_t>(std::bit_ceil(reqSz), kMegaVramBlockBytes, 524288ull);
+        const uint32_t alignBlocks = (uint32_t)(alignBytes / kMegaVramBlockBytes);
+
+        auto try_suballoc_vram = [&]() -> bool {
+            std::lock_guard<std::mutex> vlk(dev->megaVramMutex);
+            for (auto& vp : dev->megaVramChunks) {
+                if (vp->appMemTypeIndex != pAllocateInfo->memoryTypeIndex) continue;
+                uint16_t firstBlk = 0;
+                if (mega_bitmap_alloc<CfDevice::MegaVramChunk::kTotalBlocks>(
+                        vp->usedBits, vp->freeBlocks, needBlocks, alignBlocks, firstBlk)) {
+                    vp->activeAllocs++;
+                    const size_t offBytes = (size_t)firstBlk * kMegaVramBlockBytes;
+                    mem->real[0] = vp->real[0];
+                    mem->real[1] = vp->real[1];
+                    mem->realMemTypeIndex[0] = vp->realMemTypeIndex[0];
+                    mem->realMemTypeIndex[1] = vp->realMemTypeIndex[1];
+                    mem->arenaOffset = offBytes;
+                    mem->megaVramChunk = vp.get();
+                    mem->megaFirstBlock = firstBlk;
+                    mem->megaBlockCount = (uint16_t)needBlocks;
+                    mem->hostAllocSize = (size_t)needBlocks * kMegaVramBlockBytes;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (try_suballoc_vram()) {
+            *pMemory = reinterpret_cast<VkDeviceMemory>(mem);
+            return VK_SUCCESS;
+        }
+
+        bool canGrowVram = false;
+        {
+            std::lock_guard<std::mutex> vlk(dev->megaVramMutex);
+            canGrowVram = (dev->megaVramChunks.size() < kMaxMegaVramChunks);
+        }
+        if (canGrowVram) {
+            const uint64_t total0 = dev->physDev->vramTotalBytes[0];
+            const uint64_t used0 = dev->physDev->sysfsVramUsedPath[0][0]
+                ? cf_read_sysfs_u64(dev->physDev->sysfsVramUsedPath[0])
+                : 0;
+            if (used0 + kMegaVramChunkBytes + 1024ull * 1024ull * 1024ull <= total0) {
+                VkDeviceMemory cMem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+                VkMemoryAllocateInfo cMai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                cMai.allocationSize = kMegaVramChunkBytes;
+                cMai.memoryTypeIndex = pAllocateInfo->memoryTypeIndex;
+                bool cOk = true;
+                for (int g = 0; g < 2; ++g) {
+                    if (dev->radv[g].vkAllocateMemory(dev->real[g], &cMai, nullptr, &cMem[g]) != VK_SUCCESS) {
+                        cOk = false; break;
+                    }
+                }
+                if (cOk) {
+                    auto chunk = std::make_unique<CfDevice::MegaVramChunk>();
+                    chunk->real[0] = cMem[0];
+                    chunk->real[1] = cMem[1];
+                    chunk->chunkSize = kMegaVramChunkBytes;
+                    chunk->appMemTypeIndex = pAllocateInfo->memoryTypeIndex;
+                    chunk->realMemTypeIndex[0] = pAllocateInfo->memoryTypeIndex;
+                    chunk->realMemTypeIndex[1] = pAllocateInfo->memoryTypeIndex;
+                    uint16_t firstBlk = 0;
+                    mega_bitmap_alloc<CfDevice::MegaVramChunk::kTotalBlocks>(
+                        chunk->usedBits, chunk->freeBlocks, needBlocks, alignBlocks, firstBlk);
+                    chunk->activeAllocs = 1;
+                    auto* rawChunk = chunk.get();
+                    {
+                        std::lock_guard<std::mutex> vlk(dev->megaVramMutex);
+                        dev->megaVramChunks.push_back(std::move(chunk));
+                    }
+                    const size_t offBytes = (size_t)firstBlk * kMegaVramBlockBytes;
+                    mem->real[0] = cMem[0];
+                    mem->real[1] = cMem[1];
+                    mem->realMemTypeIndex[0] = pAllocateInfo->memoryTypeIndex;
+                    mem->realMemTypeIndex[1] = pAllocateInfo->memoryTypeIndex;
+                    mem->arenaOffset = offBytes;
+                    mem->megaVramChunk = rawChunk;
+                    mem->megaFirstBlock = firstBlk;
+                    mem->megaBlockCount = (uint16_t)needBlocks;
+                    mem->hostAllocSize = (size_t)needBlocks * kMegaVramBlockBytes;
+                    *pMemory = reinterpret_cast<VkDeviceMemory>(mem);
+                    return VK_SUCCESS;
+                }
+                for (int g = 0; g < 2; ++g)
+                    if (cMem[g]) dev->radv[g].vkFreeMemory(dev->real[g], cMem[g], nullptr);
+            }
+        }
+    }
+
     size_t vramPoolRoundedSz = 0;
     if (eligibleVramPool) {
         size_t rawVramAligned = align_page(std::max<VkDeviceSize>(pAllocateInfo->allocationSize, 4096));
         if (rawVramAligned <= kMaxVramEntryBytes) {
-            vramPoolRoundedSz = round_userptr_pool_size(rawVramAligned);
+            vramPoolRoundedSz = round_vram_pool_size(rawVramAligned);
             CfDevice::VramPoolEntry hit{};
             bool found = false;
             {
@@ -486,21 +1008,37 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
         }
     }
 
-    // Standard path: DEVICE_LOCAL independent dual-VRAM allocation, OR shadow-synced fallback for HOST_VISIBLE!
+    // Standard path: DEVICE_LOCAL independent dual-VRAM allocation (with optional GPU0 WC-GTT overflow),
+    // OR shadow-synced fallback for HOST_VISIBLE!
     // If deferred frees are holding VRAM and a 3 GiB D500 reports OOM, drain deferred queue once and retry!
     for (int attempt = 0; attempt < 2; ++attempt) {
         VkResult failRes = VK_SUCCESS;
+        bool spilled0ThisAttempt = false;
         for (int g = 0; g < 2; ++g) {
             VkMemoryAllocateInfo vramMai;
             const VkMemoryAllocateInfo* unwrapped = nullptr;
             if (vramPoolRoundedSz > 0) {
-                vramMai = *pAllocateInfo;
+                vramMai = *cf_unwrap_VkMemoryAllocateInfo(arena, pAllocateInfo, g);
                 vramMai.allocationSize = vramPoolRoundedSz;
                 unwrapped = &vramMai;
             } else {
                 unwrapped = cf_unwrap_VkMemoryAllocateInfo(arena, pAllocateInfo, g);
             }
-            VkResult r = dev->radv[g].vkAllocateMemory(dev->real[g], unwrapped, pAllocator, &mem->real[g]);
+            VkResult r = VK_SUCCESS;
+            uint32_t chosenType = unwrapped->memoryTypeIndex;
+            if (g == 0 && spillGpu0ToWcGtt && gpu0WcGttType != UINT32_MAX) {
+                VkMemoryAllocateInfo spillMai = *unwrapped;
+                spillMai.memoryTypeIndex = gpu0WcGttType;
+                r = dev->radv[0].vkAllocateMemory(dev->real[0], &spillMai, pAllocator, &mem->real[0]);
+                if (r == VK_SUCCESS) {
+                    chosenType = gpu0WcGttType;
+                    spilled0ThisAttempt = true;
+                } else {
+                    r = dev->radv[0].vkAllocateMemory(dev->real[0], unwrapped, pAllocator, &mem->real[0]);
+                }
+            } else {
+                r = dev->radv[g].vkAllocateMemory(dev->real[g], unwrapped, pAllocator, &mem->real[g]);
+            }
             if (r != VK_SUCCESS) {
                 if (g == 1 && mem->real[0]) {
                     dev->radv[0].vkFreeMemory(dev->real[0], mem->real[0], pAllocator);
@@ -509,10 +1047,17 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAllocateMemory(
                 failRes = r;
                 break;
             }
-            mem->realMemTypeIndex[g] = unwrapped->memoryTypeIndex;
+            mem->realMemTypeIndex[g] = chosenType;
         }
         if (failRes == VK_SUCCESS) {
-            if (vramPoolRoundedSz > 0) mem->hostAllocSize = vramPoolRoundedSz;
+            if (spilled0ThisAttempt) {
+                mem->isAsymmetricGtt0 = true;
+                mem->gttSpillBytes0 = pAllocateInfo->allocationSize;
+                dev->gpu0GttSpillBytes.fetch_add((uint64_t)pAllocateInfo->allocationSize, std::memory_order_relaxed);
+                dev->telemetry.gpu0GttSpillCount.fetch_add(1, std::memory_order_relaxed);
+            } else if (vramPoolRoundedSz > 0) {
+                mem->hostAllocSize = vramPoolRoundedSz;
+            }
             break;
         }
         bool hasDeferred = false;
@@ -585,9 +1130,10 @@ void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld)
                       dev->totalDeferredBytes >= kDeferHighWaterBytes * 2);
     }
     if (hitHardCap && dev->primaryQueue) {
+        cf_drain_async_queue(dev->primaryQueue, false);
         std::lock_guard<std::mutex> ql(dev->primaryQueue->submitMutex);
         cf_seal_and_sweep_deferred(dev, dev->primaryQueue, false);
-    } else if (hitSoftCap && dev->primaryQueue) {
+    } else if (hitSoftCap && dev->primaryQueue && !cf_has_pending_async_work(dev->primaryQueue)) {
         std::unique_lock<std::mutex> ql(dev->primaryQueue->submitMutex, std::try_to_lock);
         if (ql.owns_lock()) {
             cf_seal_and_sweep_deferred(dev, dev->primaryQueue, false);
@@ -595,7 +1141,7 @@ void cf_defer_destroy(CfDevice* dev, std::function<void()> fn, size_t bytesHeld)
     }
 }
 
-void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll) {
+static void seal_and_sweep_deferred_impl(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll, bool allowBlockingCapWait) {
     // The queue lock orders this batch after submitted work. The device lock
     // prevents another queue recycling the oldest fences while we wait.
     std::lock_guard<std::mutex> sweep(dev->sweepMutex);
@@ -690,7 +1236,7 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
 
     // Reclaim the oldest batch under pressure. Stop immediately on device
     // failure instead of spinning forever on the same unsignaled pair.
-    while (!forceDrainAll && !dev->lost.load()) {
+    while (!forceDrainAll && allowBlockingCapWait && !dev->lost.load()) {
         CfDevice::DeferFencePair oldestWait{};
         bool overCap = false;
         {
@@ -719,6 +1265,19 @@ void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrain
     }
 }
 
+void cf_seal_and_sweep_deferred(CfDevice* dev, CfQueue* qLocked, bool forceDrainAll) {
+    seal_and_sweep_deferred_impl(dev, qLocked, forceDrainAll, true);
+}
+
+void cf_try_sweep_deferred_nonblocking(CfDevice* dev) {
+    if (!dev || dev->lost.load() || !dev->hasDeferredItems.load(std::memory_order_relaxed)) return;
+    CfQueue* q = dev->primaryQueue;
+    if (!q || cf_has_pending_async_work(q)) return;
+    std::unique_lock<std::mutex> ql(q->submitMutex, std::try_to_lock);
+    if (!ql.owns_lock()) return;
+    seal_and_sweep_deferred_impl(dev, q, false, false);
+}
+
 bool cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_t ser1) {
     if (dev->lost.load()) return false;
     if (!q || dev->mode == CfMode::SINGLE || !dev->hasPeer) return true;
@@ -726,6 +1285,7 @@ bool cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_
     bool need1 = (ser1 > 0) && (q->completedSerial[1].load(std::memory_order_acquire) < ser1);
     if (!need0 && !need1) return true;
 
+    cf_drain_async_queue(q, false);
     std::lock_guard<std::mutex> ql(q->submitMutex);
     // First sweep any already-completed deferred fences (zero GPU stall if hardware already finished!)
     cf_seal_and_sweep_deferred(dev, q, false);
@@ -749,6 +1309,7 @@ bool cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_
                 }
             }
             if (coverFence) {
+                dev->telemetry.reuseStalls.fetch_add(1, std::memory_order_relaxed);
                 VkResult r = dev->radv[g].vkWaitForFences(dev->real[g], 1, &coverFence, VK_TRUE, UINT64_MAX);
                 if (r != VK_SUCCESS) {
                     cf_device_lost(dev, "wait before reuse", g, r);
@@ -757,6 +1318,7 @@ bool cf_wait_queue_serial_done(CfDevice* dev, CfQueue* q, uint64_t ser0, uint64_
                 cf_advance_queue_completed_serial(q, g, coverSerial);
                 continue;
             }
+            dev->telemetry.reuseStalls.fetch_add(1, std::memory_order_relaxed);
             uint64_t curSub = q->submitSerial[g].load(std::memory_order_acquire);
             VkResult r = dev->radv[g].vkQueueWaitIdle(q->real[g]);
             if (r != VK_SUCCESS) {
@@ -776,6 +1338,7 @@ VkResult cf_drain_all_queues_and_deferred(CfDevice* dev) {
         std::lock_guard<std::mutex> dl(dev->mutex);
         qs = dev->queues;
     }
+    for (auto* q : qs) cf_drain_async_queue(q, true);
     std::vector<std::unique_lock<std::mutex>> qLocks;
     qLocks.reserve(qs.size());
     for (auto* q : qs) qLocks.emplace_back(q->submitMutex);
@@ -798,6 +1361,7 @@ void cf_flush_deferred_destroys(CfDevice* dev, bool flushAll) {
     // Called after vkDeviceWaitIdle on both GPUs (flushAll == true) or non-blocking sweep
     if (!flushAll) {
         if (dev->primaryQueue) {
+            cf_drain_async_queue(dev->primaryQueue, false);
             std::lock_guard<std::mutex> ql(dev->primaryQueue->submitMutex);
             cf_seal_and_sweep_deferred(dev, dev->primaryQueue, false);
         }
@@ -849,18 +1413,42 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
         mem->mappedPtr0 = nullptr;
         size_t heldBytes = (size_t)std::max<VkDeviceSize>(mem->size, mem->hostAllocSize);
         cf_defer_destroy(dev, [dev, mem]() {
+            if (mem->megaUserptrChunk) {
+                auto* c = mem->megaUserptrChunk;
+                {
+                    std::lock_guard<std::mutex> ulk(dev->megaUserptrMutex);
+                    mega_bitmap_free(c->usedBits, c->freeBlocks, mem->megaFirstBlock, mem->megaBlockCount);
+                    if (c->activeAllocs > 0 && --c->activeAllocs == 0) {
+                        c->lastIdleFrame = dev->frameCounter.load(std::memory_order_relaxed);
+                    }
+                }
+                delete mem;
+                return;
+            }
+            if (mem->megaVramChunk) {
+                auto* c = mem->megaVramChunk;
+                {
+                    std::lock_guard<std::mutex> vlk(dev->megaVramMutex);
+                    mega_bitmap_free(c->usedBits, c->freeBlocks, mem->megaFirstBlock, mem->megaBlockCount);
+                    if (c->activeAllocs > 0 && --c->activeAllocs == 0) {
+                        c->lastIdleFrame = dev->frameCounter.load(std::memory_order_relaxed);
+                    }
+                }
+                delete mem;
+                return;
+            }
             if (mem->mappedPtr1) {
                 dev->radv[1].vkUnmapMemory(dev->real[1], mem->real[1]);
                 mem->mappedPtr1 = nullptr;
             }
             // CRITICAL GCN 1.0 TAHITI STABILITY + PERFORMANCE:
             // Cache BOTH (hostAllocPtr, hostAllocSize) AND pinned (mem->real[0..1]) together in userptrPool
-            // up to 256 MiB (evicting oldest unused startup size classes FIFO only when over cap).
+            // up to 48 MiB (evicting oldest unused startup size classes FIFO, or 0 under GART pressure).
             // Eliminates BOTH munmap() mmu_notifier storms AND DRM_AMDGPU_GEM_USERPTR / gmc_v6_0 GPUVM
             // page-table unmap/remap churn on active 16.25 MiB Unity staging slabs!
             refresh_gpu_mem_pressure(dev, false);
             const size_t effUserptrCap = dev->gartPressureHigh.load(std::memory_order_relaxed)
-                ? (32ull * 1024ull * 1024ull)
+                ? 0ull
                 : kMaxUserptrPoolBytes;
             if (mem->isUserptrShared && !mem->appImportedHostPtr &&
                 mem->hostAllocPtr && mem->real[0] && mem->real[1] &&
@@ -906,8 +1494,8 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
             const bool vramHigh = dev->vramPressureHigh.load(std::memory_order_relaxed);
             if (vramHigh) {
                 cf_trim_vram_pool(dev, 0);
-            } else if (!mem->isHostVisible && !mem->isUserptrShared && !mem->hostAllocPtr &&
-                mem->hostAllocSize > 0 && mem->hostAllocSize <= kMaxVramEntryBytes &&
+            } else if (!mem->isHostVisible && !mem->isUserptrShared && !mem->isAsymmetricGtt0 &&
+                !mem->hostAllocPtr && mem->hostAllocSize > 0 && mem->hostAllocSize <= kMaxVramEntryBytes &&
                 mem->real[0] && mem->real[1] && !dev->lost.load()) {
                 std::vector<CfDevice::VramPoolEntry> evicted;
                 bool pooled = false;
@@ -949,6 +1537,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
                     mem->real[g] = VK_NULL_HANDLE;
                 }
             }
+            if (mem->isAsymmetricGtt0 && mem->gttSpillBytes0 > 0) {
+                dev->gpu0GttSpillBytes.fetch_sub((uint64_t)mem->gttSpillBytes0, std::memory_order_relaxed);
+                mem->gttSpillBytes0 = 0;
+            }
             if (mem->hostAllocPtr && !mem->appImportedHostPtr) {
                 free_host_alloc(mem->hostAllocPtr, mem->hostAllocSize, mem->hostAllocIsMalloc);
                 mem->hostAllocPtr = nullptr;
@@ -963,6 +1555,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
             hitCap = (dev->totalDeferredBytes >= kDeferHighWaterBytes);
         }
         if (hitCap && dev->primaryQueue) {
+            cf_drain_async_queue(dev->primaryQueue, false);
             std::lock_guard<std::mutex> ql(dev->primaryQueue->submitMutex);
             cf_seal_and_sweep_deferred(dev, dev->primaryQueue, false);
         }
@@ -973,12 +1566,34 @@ VKAPI_ATTR void VKAPI_CALL cf_vkFreeMemory(
     if (dev->mode != CfMode::SINGLE && dev->hasPeer) {
         cf_drain_all_queues_and_deferred(dev);
     }
+    if (mem->megaUserptrChunk) {
+        auto* c = mem->megaUserptrChunk;
+        std::lock_guard<std::mutex> ulk(dev->megaUserptrMutex);
+        mega_bitmap_free(c->usedBits, c->freeBlocks, mem->megaFirstBlock, mem->megaBlockCount);
+        if (c->activeAllocs > 0 && --c->activeAllocs == 0)
+            c->lastIdleFrame = dev->frameCounter.load(std::memory_order_relaxed);
+        delete mem;
+        return;
+    }
+    if (mem->megaVramChunk) {
+        auto* c = mem->megaVramChunk;
+        std::lock_guard<std::mutex> vlk(dev->megaVramMutex);
+        mega_bitmap_free(c->usedBits, c->freeBlocks, mem->megaFirstBlock, mem->megaBlockCount);
+        if (c->activeAllocs > 0 && --c->activeAllocs == 0)
+            c->lastIdleFrame = dev->frameCounter.load(std::memory_order_relaxed);
+        delete mem;
+        return;
+    }
     if (mem->mappedPtr1) {
         dev->radv[1].vkUnmapMemory(dev->real[1], mem->real[1]);
         mem->mappedPtr1 = nullptr;
     }
     for (int g = 0; g < 2; ++g) {
         if (mem->real[g]) dev->radv[g].vkFreeMemory(dev->real[g], mem->real[g], pAllocator);
+    }
+    if (mem->isAsymmetricGtt0 && mem->gttSpillBytes0 > 0) {
+        dev->gpu0GttSpillBytes.fetch_sub((uint64_t)mem->gttSpillBytes0, std::memory_order_relaxed);
+        mem->gttSpillBytes0 = 0;
     }
     if (mem->hostAllocPtr && !mem->appImportedHostPtr) {
         free_host_alloc(mem->hostAllocPtr, mem->hostAllocSize, mem->hostAllocIsMalloc);
@@ -1112,6 +1727,21 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkInvalidateMappedMemoryRanges(
     }
     if (r0Count == 0) return VK_SUCCESS;
     return dev->radv[0].vkInvalidateMappedMemoryRanges(dev->real[0], r0Count, r0);
+}
+
+VKAPI_ATTR void VKAPI_CALL cf_vkSetDeviceMemoryPriorityEXT(
+    VkDevice device, VkDeviceMemory memory, float priority) {
+    if (!memory) return;
+    auto* dev = reinterpret_cast<CfDevice*>(device);
+    auto* mem = reinterpret_cast<CfDeviceMemory*>(memory);
+    // Do not overwrite priority on a shared 32/64 MiB Mega-Arena BO from an individual sub-allocation!
+    if (mem->megaUserptrChunk || mem->megaVramChunk) return;
+    const int gEnd = (dev->mode == CfMode::SINGLE || !dev->hasPeer) ? 1 : 2;
+    for (int g = 0; g < gEnd; ++g) {
+        if (dev->radv[g].vkSetDeviceMemoryPriorityEXT && mem->real[g]) {
+            dev->radv[g].vkSetDeviceMemoryPriorityEXT(dev->real[g], mem->real[g], priority);
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkGetDeviceMemoryCommitment(

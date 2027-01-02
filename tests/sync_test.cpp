@@ -917,7 +917,8 @@ void poolIdleExpiryTrim() {
     }
 
     x.dev.frameCounter.store(100);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkMemoryPriorityAllocateInfoEXT prio{VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT, nullptr, 0.5f};
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &prio};
     mai.allocationSize = 2 * 1024 * 1024;
     mai.memoryTypeIndex = 0;
     VkDeviceMemory m = VK_NULL_HANDLE;
@@ -931,10 +932,558 @@ void poolIdleExpiryTrim() {
     cf_maintenance_trim_pools(&x.dev, false);
     CHECK(x.dev.vramPool.size() == 1 && frees == 0);
 
-    // 400 frames later (>240 idle frame TTL): dead match slab automatically expires back to RADV!
+    // 400 frames later (>120 idle frame TTL): dead match slab automatically expires back to RADV!
     x.dev.frameCounter.store(500);
     cf_maintenance_trim_pools(&x.dev, false);
     CHECK(x.dev.vramPool.empty() && frees == 2);
+}
+
+void asymmetricGpu0WcGttOverflow() {
+    Fixture x;
+    CfInstance inst{};
+    CfPhysicalDevice pd{};
+    pd.inst = &inst;
+    pd.hasPeer = true;
+    pd.isTahiti = true;
+    pd.vramTotalBytes[0] = 3072ull * 1024ull * 1024ull;
+    pd.vramTotalBytes[1] = 3072ull * 1024ull * 1024ull;
+
+    // Type 0: DEVICE_LOCAL (heap 0), Type 1: HOST_VISIBLE|COHERENT WC-GTT (heap 1), Type 2: HOST_CACHED GTT
+    for (int g = 0; g < 2; ++g) {
+        pd.memProps[g].memoryHeapCount = 2;
+        pd.memProps[g].memoryHeaps[0] = {2816ull * 1024ull * 1024ull, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        pd.memProps[g].memoryHeaps[1] = {16384ull * 1024ull * 1024ull, 0};
+        pd.memProps[g].memoryTypeCount = 3;
+        pd.memProps[g].memoryTypes[0] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+        pd.memProps[g].memoryTypes[1] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1};
+        pd.memProps[g].memoryTypes[2] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1};
+    }
+
+    char vram0Path[] = "/tmp/cf_test_vram0_XXXXXX";
+    char gtt0Path[]  = "/tmp/cf_test_gtt0_XXXXXX";
+    int fdV0 = mkstemp(vram0Path);
+    int fdG0 = mkstemp(gtt0Path);
+    CHECK(fdV0 >= 0 && fdG0 >= 0);
+    if (fdV0 < 0 || fdG0 < 0) return;
+
+    auto write_u64_file = [](int fd, uint64_t val) {
+        char buf[32];
+        int len = std::snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)val);
+        (void)ftruncate(fd, 0);
+        (void)pwrite(fd, buf, (size_t)len, 0);
+    };
+    // Simulate GPU0 at 2,950 MiB / 3,072 MiB VRAM (only 122 MiB left < 176 MiB reserve) and 200 MiB GTT
+    write_u64_file(fdV0, 2950ull * 1024ull * 1024ull);
+    write_u64_file(fdG0, 200ull * 1024ull * 1024ull);
+    std::snprintf(pd.sysfsVramUsedPath[0], sizeof(pd.sysfsVramUsedPath[0]), "%s", vram0Path);
+    std::snprintf(pd.sysfsGttUsedPath[0],  sizeof(pd.sysfsGttUsedPath[0]),  "%s", gtt0Path);
+
+    x.dev.physDev = &pd;
+    x.dev.mode = CfMode::AFR;
+    pd.activeDevice.store(&x.dev, std::memory_order_release);
+
+    static uint32_t lastChosenType[2] = {UINT32_MAX, UINT32_MAX};
+    x.dev.radv[0].vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo* ai, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+        static uintptr_t nextId = 0x7000;
+        lastChosenType[0] = ai->memoryTypeIndex;
+        *out = reinterpret_cast<VkDeviceMemory>(nextId++);
+        return VK_SUCCESS;
+    };
+    x.dev.radv[1].vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo* ai, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+        static uintptr_t nextId = 0x8000;
+        lastChosenType[1] = ai->memoryTypeIndex;
+        *out = reinterpret_cast<VkDeviceMemory>(nextId++);
+        return VK_SUCCESS;
+    };
+    for (int g = 0; g < 2; ++g) {
+        x.dev.radv[g].vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {};
+    }
+
+    // 1. Non-RT 4 MiB DEVICE_LOCAL slab -> GPU0 spills to WC-GTT (type 1), GPU1 stays GDDR5 (type 0)!
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = 4ull * 1024ull * 1024ull;
+    mai.memoryTypeIndex = 0;
+    VkDeviceMemory spilledMem = VK_NULL_HANDLE;
+    CHECK(ICD(vkAllocateMemory)(x.device, &mai, nullptr, &spilledMem) == VK_SUCCESS);
+    CHECK(lastChosenType[0] == 1 && lastChosenType[1] == 0);
+    CHECK(x.dev.gpu0GttSpillBytes.load() == mai.allocationSize);
+
+    // 2. Dedicated RenderTarget image -> stays DEVICE_LOCAL (type 0) on BOTH GPU0 and GPU1!
+    CfImage rtImg{};
+    rtImg.real[0] = reinterpret_cast<VkImage>(uintptr_t(0x9100));
+    rtImg.real[1] = reinterpret_cast<VkImage>(uintptr_t(0x9200));
+    rtImg.tiling = VK_IMAGE_TILING_OPTIMAL;
+    rtImg.isRenderTarget = true;
+    VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    ded.image = reinterpret_cast<VkImage>(&rtImg);
+    mai.pNext = &ded;
+    VkDeviceMemory rtMem = VK_NULL_HANDLE;
+    CHECK(ICD(vkAllocateMemory)(x.device, &mai, nullptr, &rtMem) == VK_SUCCESS);
+    CHECK(lastChosenType[0] == 0 && lastChosenType[1] == 0);
+
+    // 3. Freeing spilled slab bypasses vramPool and decrements gpu0GttSpillBytes cleanly to 0!
+    ICD(vkFreeMemory)(x.device, spilledMem, nullptr);
+    ICD(vkFreeMemory)(x.device, rtMem, nullptr);
+    cf_flush_deferred_destroys(&x.dev, true);
+    CHECK(x.dev.gpu0GttSpillBytes.load() == 0);
+    CHECK(x.dev.vramPool.empty());
+
+    // 4. Verify VK_EXT_memory_budget grants bounded asymmetric allowance when GTT0 is low,
+    //    and clamps allowance to 0 when GTT0 hits Tahiti's 800 MiB GART cap!
+    static CfPhysicalDevice* s_pdRef = nullptr;
+    s_pdRef = &pd;
+    inst.radv.vkGetPhysicalDeviceMemoryProperties2 = [](VkPhysicalDevice realPd, VkPhysicalDeviceMemoryProperties2* out) {
+        out->memoryProperties = s_pdRef->memProps[0];
+        for (auto* c = reinterpret_cast<VkBaseOutStructure*>(out->pNext); c; c = c->pNext) {
+            if (c->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
+                auto* b = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(c);
+                const bool isGpu0 = (realPd == s_pdRef->real[0]);
+                // GPU0 has 1,984 MiB left (desktop tax); GPU1 has 2,800 MiB left
+                b->heapBudget[0] = (isGpu0 ? 1984ull : 2800ull) * 1024ull * 1024ull;
+                b->heapUsage[0]  = (isGpu0 ? 500ull  : 564ull)  * 1024ull * 1024ull;
+                b->heapBudget[1] = 15000ull * 1024ull * 1024ull;
+                b->heapUsage[1]  = (isGpu0 ? 264ull  : 200ull)  * 1024ull * 1024ull;
+            }
+        }
+    };
+    pd.real[0] = reinterpret_cast<VkPhysicalDevice>(uintptr_t(0xA0));
+    pd.real[1] = reinterpret_cast<VkPhysicalDevice>(uintptr_t(0xA1));
+
+    auto getMemProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
+        cf_lookup_instance_proc("vkGetPhysicalDeviceMemoryProperties2"));
+    CHECK(getMemProps2 != nullptr);
+    if (!getMemProps2) return;
+
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT bud{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &bud};
+    getMemProps2(reinterpret_cast<VkPhysicalDevice>(&pd), &mp2);
+    // Tahiti 1 GiB GART clamp: non-DEVICE_LOCAL heap size clamped to 640 MiB, budget to 512 MiB!
+    CHECK(mp2.memoryProperties.memoryHeaps[1].size == 640ull * 1024ull * 1024ull);
+    // safe0 = 1984 - 64 = 1920 MiB; GTT0 = 200 MiB -> +448 MiB allowance -> 2368 MiB!
+    CHECK(bud.heapBudget[0] == (1920ull + 448ull) * 1024ull * 1024ull);
+    CHECK(bud.heapUsage[0]  == 564ull * 1024ull * 1024ull);
+    CHECK(bud.heapBudget[1] == 512ull * 1024ull * 1024ull);
+
+    // Raise GTT0 to 810 MiB (> 736 MiB cap) -> allowance shrinks to 0 (1920 MiB)!
+    write_u64_file(fdG0, 810ull * 1024ull * 1024ull);
+    getMemProps2(reinterpret_cast<VkPhysicalDevice>(&pd), &mp2);
+    CHECK(bud.heapBudget[0] == 1920ull * 1024ull * 1024ull);
+
+    pd.activeDevice.store(nullptr, std::memory_order_release);
+    close(fdV0);
+    close(fdG0);
+    unlink(vram0Path);
+    unlink(gtt0Path);
+}
+
+void descSetAssociativeSeenNoThrash() {
+    Fixture x;
+    x.dev.mode = CfMode::AFR;
+    CfPipelineLayout pl{};
+    pl.real[0] = reinterpret_cast<VkPipelineLayout>(uintptr_t(0x310));
+    pl.real[1] = reinterpret_cast<VkPipelineLayout>(uintptr_t(0x320));
+    for (int g = 0; g < 2; ++g) {
+        x.dev.radv[g].vkCmdBindDescriptorSets = [](VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
+                                                   uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) {};
+    }
+
+    // Search for two CfDescriptorSet addresses that collide on the exact same 256-set hash index!
+    std::vector<CfDescriptorSet> pool(1024);
+    auto set_idx = [](const CfDescriptorSet* ds) -> uint32_t {
+        uintptr_t v = reinterpret_cast<uintptr_t>(ds);
+        return (uint32_t)((v >> 5) ^ (v >> 14) ^ (v >> 23)) & (CfCommandBuffer::kDescSetSeenSets - 1u);
+    };
+    CfDescriptorSet* dsA = &pool[0];
+    CfDescriptorSet* dsB = nullptr;
+    for (size_t i = 1; i < pool.size(); ++i) {
+        if (set_idx(&pool[i]) == set_idx(dsA)) {
+            dsB = &pool[i];
+            break;
+        }
+    }
+    CHECK(dsB != nullptr);
+    if (!dsB) return;
+
+    CfCommandBuffer cb{};
+    cb.dev = &x.dev;
+    cb.real[0] = x.draw.real[0];
+    cb.real[1] = x.draw.real[1];
+    cb.activeRecordGpu = 0;
+    cb.recordedForGpu = 0;
+    cb.recordEpoch = 1;
+
+    VkDescriptorSet hA = reinterpret_cast<VkDescriptorSet>(dsA);
+    VkDescriptorSet hB = reinterpret_cast<VkDescriptorSet>(dsB);
+    for (int i = 0; i < 300; ++i) {
+        VkDescriptorSet cur = (i & 1) ? hB : hA;
+        ICD(vkCmdBindDescriptorSets)(reinterpret_cast<VkCommandBuffer>(&cb), VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                     reinterpret_cast<VkPipelineLayout>(&pl), 1, 1, &cur, 0, nullptr);
+    }
+    // 2-way set-associative filter holds BOTH colliding sets without pushing 300 duplicates!
+    CHECK(cb.usedDescSets.size() == 2);
+}
+
+void megaArenaSuballocation() {
+    Fixture x;
+    CfPhysicalDevice pd{};
+    pd.hasPeer = true;
+    pd.vramTotalBytes[0] = 3072ull * 1024ull * 1024ull;
+    pd.vramTotalBytes[1] = 3072ull * 1024ull * 1024ull;
+    pd.memProps[0].memoryHeapCount = 2;
+    pd.memProps[0].memoryHeaps[0].size = 3072ull * 1024ull * 1024ull;
+    pd.memProps[0].memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+    pd.memProps[0].memoryHeaps[1].size = 4096ull * 1024ull * 1024ull;
+    pd.memProps[0].memoryHeaps[1].flags = 0;
+    pd.memProps[0].memoryTypeCount = 2;
+    pd.memProps[0].memoryTypes[0] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+    pd.memProps[0].memoryTypes[1] = {
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        1};
+    pd.memProps[1] = pd.memProps[0];
+    x.dev.physDev = &pd;
+    x.dev.mode = CfMode::AFR;
+
+    static int nativeVramAllocs[2]{}, nativeUptrAllocs[2]{}, priorityCalls = 0;
+    static VkDeviceSize lastBoundOffset[2]{};
+    nativeVramAllocs[0] = nativeVramAllocs[1] = nativeUptrAllocs[0] = nativeUptrAllocs[1] = 0;
+    priorityCalls = 0;
+    lastBoundOffset[0] = lastBoundOffset[1] = 0;
+
+    for (int g = 0; g < 2; ++g) {
+        x.dev.real[g] = reinterpret_cast<VkDevice>(uintptr_t(g + 1));
+        x.dev.radv[g].vkGetMemoryHostPointerPropertiesEXT =
+            [](VkDevice, VkExternalMemoryHandleTypeFlagBits, const void*,
+               VkMemoryHostPointerPropertiesEXT* pProps) {
+                pProps->memoryTypeBits = (1u << 1);
+                return VK_SUCCESS;
+            };
+        x.dev.radv[g].vkAllocateMemory =
+            [](VkDevice d, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+                int gIdx = (d == reinterpret_cast<VkDevice>(uintptr_t(1))) ? 0 : 1;
+                if (info->memoryTypeIndex == 0) ++nativeVramAllocs[gIdx];
+                else                            ++nativeUptrAllocs[gIdx];
+                static uintptr_t nextH = 0x5000;
+                *out = reinterpret_cast<VkDeviceMemory>(nextH++);
+                return VK_SUCCESS;
+            };
+        x.dev.radv[g].vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {};
+        x.dev.radv[g].vkBindBufferMemory =
+            [](VkDevice d, VkBuffer, VkDeviceMemory, VkDeviceSize off) {
+                int gIdx = (d == reinterpret_cast<VkDevice>(uintptr_t(1))) ? 0 : 1;
+                lastBoundOffset[gIdx] = off;
+                return VK_SUCCESS;
+            };
+        x.dev.radv[g].vkSetDeviceMemoryPriorityEXT = [](VkDevice, VkDeviceMemory, float) {
+            ++priorityCalls;
+        };
+    }
+
+    // 1. Two 64 KiB HOST_VISIBLE userptr allocations share ONE 32 MiB mega-userptr chunk per GPU
+    VkMemoryAllocateInfo uMai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    uMai.allocationSize = 64 * 1024;
+    uMai.memoryTypeIndex = 1;
+    VkDeviceMemory u0 = VK_NULL_HANDLE, u1 = VK_NULL_HANDLE;
+    CHECK(ICD(vkAllocateMemory)(x.device, &uMai, nullptr, &u0) == VK_SUCCESS);
+    CHECK(ICD(vkAllocateMemory)(x.device, &uMai, nullptr, &u1) == VK_SUCCESS);
+    CHECK(nativeUptrAllocs[0] == 1 && nativeUptrAllocs[1] == 1);
+
+    void *p0 = nullptr, *p1 = nullptr;
+    CHECK(ICD(vkMapMemory)(x.device, u0, 0, 64 * 1024, 0, &p0) == VK_SUCCESS);
+    CHECK(ICD(vkMapMemory)(x.device, u1, 0, 64 * 1024, 0, &p1) == VK_SUCCESS);
+    CHECK(p0 != nullptr && p1 != nullptr);
+    CHECK(std::abs(reinterpret_cast<intptr_t>(p1) - reinterpret_cast<intptr_t>(p0)) >= 64 * 1024);
+    ICD(vkUnmapMemory)(x.device, u0);
+    ICD(vkUnmapMemory)(x.device, u1);
+
+    // 2. Two 64 KiB DEVICE_LOCAL allocations share ONE 64 MiB mega-VRAM chunk per GPU
+    VkMemoryAllocateInfo vMai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    vMai.allocationSize = 64 * 1024;
+    vMai.memoryTypeIndex = 0;
+    VkDeviceMemory v0 = VK_NULL_HANDLE, v1 = VK_NULL_HANDLE;
+    CHECK(ICD(vkAllocateMemory)(x.device, &vMai, nullptr, &v0) == VK_SUCCESS);
+    CHECK(ICD(vkAllocateMemory)(x.device, &vMai, nullptr, &v1) == VK_SUCCESS);
+    CHECK(nativeVramAllocs[0] == 1 && nativeVramAllocs[1] == 1);
+
+    auto* cmV1 = reinterpret_cast<CfDeviceMemory*>(v1);
+    CHECK(cmV1->arenaOffset == 64 * 1024);
+
+    // Priority mutations on a sub-allocation must not overwrite the shared 64 MiB chunk's RADV priority!
+    ICD(vkSetDeviceMemoryPriorityEXT)(x.device, v1, 0.25f);
+    CHECK(priorityCalls == 0);
+
+    // BindBufferMemory forwards arenaOffset + local offset
+    CfBuffer buf{};
+    buf.real[0] = reinterpret_cast<VkBuffer>(uintptr_t(0x901));
+    buf.real[1] = reinterpret_cast<VkBuffer>(uintptr_t(0x902));
+    buf.size = 4096;
+    CHECK(ICD(vkBindBufferMemory)(x.device, reinterpret_cast<VkBuffer>(&buf), v1, 4096) == VK_SUCCESS);
+    CHECK(lastBoundOffset[0] == cmV1->arenaOffset + 4096);
+    CHECK(lastBoundOffset[1] == cmV1->arenaOffset + 4096);
+
+    // Freeing v1 and flushing deferred destroys releases its bitmap block for zero-alloc reuse
+    ICD(vkFreeMemory)(x.device, v1, nullptr);
+    cf_flush_deferred_destroys(&x.dev, true);
+    VkDeviceMemory v2 = VK_NULL_HANDLE;
+    CHECK(ICD(vkAllocateMemory)(x.device, &vMai, nullptr, &v2) == VK_SUCCESS);
+    CHECK(nativeVramAllocs[0] == 1 && nativeVramAllocs[1] == 1);
+    CHECK(reinterpret_cast<CfDeviceMemory*>(v2)->arenaOffset == 64 * 1024);
+
+    ICD(vkFreeMemory)(x.device, v0, nullptr);
+    ICD(vkFreeMemory)(x.device, v2, nullptr);
+    ICD(vkFreeMemory)(x.device, u0, nullptr);
+    ICD(vkFreeMemory)(x.device, u1, nullptr);
+    cf_flush_deferred_destroys(&x.dev, true);
+    cf_destroy_mega_arenas(&x.dev);
+}
+
+void predictiveSecondarySingleGpuAndSelfHeal() {
+    Fixture x;
+    x.dev.mode = CfMode::AFR;
+    x.dev.singleGpuRecord = true;
+    x.dev.swapchainCount.store(1, std::memory_order_relaxed);
+    x.dev.currentAfrGpu.store(0, std::memory_order_relaxed);
+    x.dev.presentThreadTid.store(cf_current_tid(), std::memory_order_relaxed);
+
+    static int secBegins[2]{}, secEnds[2]{}, secDraws[2]{}, secVps[2]{}, secVis[2]{}, secBias[2]{}, execCalls[2]{};
+    secBegins[0] = secBegins[1] = secEnds[0] = secEnds[1] = 0;
+    secDraws[0] = secDraws[1] = secVps[0] = secVps[1] = secVis[0] = secVis[1] = secBias[0] = secBias[1] = 0;
+    execCalls[0] = execCalls[1] = 0;
+
+    for (int g = 0; g < 2; ++g) {
+        auto& r = x.dev.radv[g];
+        r.vkBeginCommandBuffer = [](VkCommandBuffer cb, const VkCommandBufferBeginInfo*) {
+            int gIdx = (reinterpret_cast<uintptr_t>(cb) >= 0x200) ? 1 : 0;
+            ++secBegins[gIdx];
+            return VK_SUCCESS;
+        };
+        r.vkEndCommandBuffer = [](VkCommandBuffer cb) {
+            int gIdx = (reinterpret_cast<uintptr_t>(cb) >= 0x200) ? 1 : 0;
+            ++secEnds[gIdx];
+            return VK_SUCCESS;
+        };
+        r.vkResetCommandBuffer = [](VkCommandBuffer, VkCommandBufferResetFlags) { return VK_SUCCESS; };
+        r.vkCmdBindPipeline = [](VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {};
+        r.vkCmdSetViewport = [](VkCommandBuffer cb, uint32_t, uint32_t, const VkViewport*) {
+            int gIdx = (reinterpret_cast<uintptr_t>(cb) >= 0x200) ? 1 : 0;
+            ++secVps[gIdx];
+        };
+        r.vkCmdSetVertexInputEXT = [](VkCommandBuffer cb, uint32_t, const VkVertexInputBindingDescription2EXT*,
+                                      uint32_t, const VkVertexInputAttributeDescription2EXT*) {
+            int gIdx = (reinterpret_cast<uintptr_t>(cb) >= 0x200) ? 1 : 0;
+            ++secVis[gIdx];
+        };
+        r.vkCmdSetDepthBounds = [](VkCommandBuffer cb, float, float) {
+            int gIdx = (reinterpret_cast<uintptr_t>(cb) >= 0x200) ? 1 : 0;
+            ++secBias[gIdx];
+        };
+        r.vkCmdDraw = [](VkCommandBuffer cb, uint32_t, uint32_t, uint32_t, uint32_t) {
+            int gIdx = (reinterpret_cast<uintptr_t>(cb) >= 0x200) ? 1 : 0;
+            ++secDraws[gIdx];
+        };
+        r.vkCmdExecuteCommands = [](VkCommandBuffer pcb, uint32_t, const VkCommandBuffer*) {
+            int gIdx = (reinterpret_cast<uintptr_t>(pcb) >= 0x200) ? 1 : 0;
+            ++execCalls[gIdx];
+        };
+    }
+
+    CfRenderPass rp{};
+    rp.real[0] = reinterpret_cast<VkRenderPass>(uintptr_t(0x11));
+    rp.real[1] = reinterpret_cast<VkRenderPass>(uintptr_t(0x12));
+    CfFramebuffer fb{};
+    fb.real[0] = reinterpret_cast<VkFramebuffer>(uintptr_t(0x21));
+    fb.real[1] = reinterpret_cast<VkFramebuffer>(uintptr_t(0x22));
+    fb.width = 1920;
+    fb.height = 1080;
+    CfPipeline pipe{};
+    pipe.isGraphics = true;
+    pipe.real[0] = reinterpret_cast<VkPipeline>(uintptr_t(0x31));
+    pipe.real[1] = reinterpret_cast<VkPipeline>(uintptr_t(0x32));
+
+    CfCommandBuffer sec{};
+    sec.dev = &x.dev;
+    sec.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    sec.real[0] = reinterpret_cast<VkCommandBuffer>(uintptr_t(0x101));
+    sec.real[1] = reinterpret_cast<VkCommandBuffer>(uintptr_t(0x201));
+    VkCommandBuffer secH = reinterpret_cast<VkCommandBuffer>(&sec);
+
+    VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    inh.renderPass = reinterpret_cast<VkRenderPass>(&rp);
+    inh.framebuffer = reinterpret_cast<VkFramebuffer>(&fb);
+    VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    sbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+    sbi.pInheritanceInfo = &inh;
+
+    // 1. Predicted GPU0 recording: skips GPU1 completely AND deduplicates repeated Viewport + Dynamic VI!
+    CHECK(ICD(vkBeginCommandBuffer)(secH, &sbi) == VK_SUCCESS);
+    ICD(vkCmdBindPipeline)(secH, VK_PIPELINE_BIND_POINT_GRAPHICS, reinterpret_cast<VkPipeline>(&pipe));
+    VkViewport vp{0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f};
+    ICD(vkCmdSetViewport)(secH, 0, 1, &vp);
+    ICD(vkCmdSetViewport)(secH, 0, 1, &vp); // redundant -> deduplicated!
+    VkVertexInputBindingDescription2EXT vib{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
+    vib.binding = 0; vib.stride = 32; vib.inputRate = VK_VERTEX_INPUT_RATE_VERTEX; vib.divisor = 1;
+    VkVertexInputAttributeDescription2EXT via{VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT};
+    via.location = 0; via.binding = 0; via.format = VK_FORMAT_R32G32B32_SFLOAT; via.offset = 0;
+    ICD(vkCmdSetVertexInputEXT)(secH, 1, &vib, 1, &via);
+    ICD(vkCmdSetVertexInputEXT)(secH, 1, &vib, 1, &via); // redundant -> deduplicated!
+    ICD(vkCmdDraw)(secH, 6, 1, 0, 0);
+    CHECK(ICD(vkEndCommandBuffer)(secH) == VK_SUCCESS);
+
+    CHECK(secBegins[0] == 1 && secBegins[1] == 0);
+    CHECK(secVps[0] == 1 && secVps[1] == 0);
+    CHECK(secVis[0] == 1 && secVis[1] == 0);
+    CHECK(secDraws[0] == 1 && secDraws[1] == 0);
+    CHECK(secEnds[0] == 1 && secEnds[1] == 0);
+
+    // 2. Misprediction self-healing: execute secH inside a primary CB locked to GPU1!
+    CfCommandBuffer prim1{};
+    prim1.dev = &x.dev;
+    prim1.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    prim1.real[0] = reinterpret_cast<VkCommandBuffer>(uintptr_t(0x102));
+    prim1.real[1] = reinterpret_cast<VkCommandBuffer>(uintptr_t(0x202));
+    prim1.activeRecordGpu = 1;
+    prim1.recordedForGpu = 1;
+    prim1.inRenderPass = true;
+    ICD(vkCmdExecuteCommands)(reinterpret_cast<VkCommandBuffer>(&prim1), 1, &secH);
+
+    CHECK(secBegins[1] == 1 && secEnds[1] == 1);
+    CHECK(secVps[1] == 1 && secVis[1] == 1 && secDraws[1] == 1);
+    CHECK(execCalls[1] == 1 && execCalls[0] == 0);
+
+    // 3. Mid-recording untaped command fallback (vkCmdSetDepthBounds) materializes peer live!
+    CHECK(ICD(vkResetCommandBuffer)(secH, 0) == VK_SUCCESS);
+    CHECK(ICD(vkBeginCommandBuffer)(secH, &sbi) == VK_SUCCESS);
+    ICD(vkCmdBindPipeline)(secH, VK_PIPELINE_BIND_POINT_GRAPHICS, reinterpret_cast<VkPipeline>(&pipe));
+    ICD(vkCmdDraw)(secH, 3, 1, 0, 0);
+    CHECK(secDraws[0] == 2 && secDraws[1] == 1);
+    ICD(vkCmdSetDepthBounds)(secH, 0.0f, 1.0f);
+    CHECK(secDraws[1] == 2); // prior taped draw replayed onto GPU1!
+    CHECK(secBias[0] == 1 && secBias[1] == 1); // untaped command mirrored to both!
+    CHECK(ICD(vkEndCommandBuffer)(secH) == VK_SUCCESS);
+}
+
+void asyncQueueWorkerSubmitAndFenceSync() {
+    Fixture x;
+    x.dev.mode = CfMode::AFR;
+    cf_start_queue_async_worker(&x.q);
+    CHECK(x.q.asyncWorker.active);
+
+    CfCommandBuffer cbA{}, cbB{};
+    cbA.dev = &x.dev; cbB.dev = &x.dev;
+    cbA.hasDrawOrDispatch = true; cbB.hasDrawOrDispatch = true;
+    cbA.recordedForGpu = 0; cbB.recordedForGpu = 0;
+    for (int g = 0; g < 2; ++g) {
+        cbA.real[g] = x.draw.real[g];
+        cbB.real[g] = x.draw.real[g];
+    }
+    VkCommandBuffer hA = reinterpret_cast<VkCommandBuffer>(&cbA);
+    VkCommandBuffer hB = reinterpret_cast<VkCommandBuffer>(&cbB);
+
+    VkSubmitInfo subs[2]{};
+    subs[0] = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    subs[0].commandBufferCount = 1;
+    subs[0].pCommandBuffers = &hA;
+    subs[1] = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    subs[1].commandBufferCount = 1;
+    subs[1].pCommandBuffers = &hB;
+
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence vf = VK_NULL_HANDLE;
+    CHECK(ICD(vkCreateFence)(x.device, &fci, nullptr, &vf) == VK_SUCCESS);
+
+    CHECK(ICD(vkQueueSubmit)(x.queue, 2, subs, vf) == VK_SUCCESS);
+    CHECK(ICD(vkWaitForFences)(x.device, 1, &vf, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    CHECK(ICD(vkGetFenceStatus)(x.device, vf) == VK_SUCCESS);
+    // Intra-submit 0-wait coalescing merges subs[0] and subs[1] into ONE native GPU0 vkQueueSubmit!
+    CHECK(x.gpus[0].submissions == 1);
+    CHECK(x.gpus[1].submissions == 0);
+
+    CHECK(ICD(vkResetFences)(x.device, 1, &vf) == VK_SUCCESS);
+    CHECK(ICD(vkGetFenceStatus)(x.device, vf) == VK_NOT_READY);
+    CHECK(ICD(vkQueueWaitIdle)(x.queue) == VK_SUCCESS);
+
+    cf_stop_queue_async_worker(&x.q);
+    CHECK(!x.q.asyncWorker.active);
+    ICD(vkDestroyFence)(x.device, vf, nullptr);
+}
+
+void tahitiGartCircuitBreakerAndOptimalImageMask() {
+    Fixture x;
+    CfPhysicalDevice pd{};
+    pd.hasPeer = true;
+    pd.isTahiti = true;
+    pd.vramTotalBytes[0] = pd.vramTotalBytes[1] = 3072ull * 1024ull * 1024ull;
+    pd.memProps[0].memoryHeapCount = 2;
+    pd.memProps[0].memoryHeaps[0] = {3072ull * 1024ull * 1024ull, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    pd.memProps[0].memoryHeaps[1] = {16384ull * 1024ull * 1024ull, 0};
+    pd.memProps[0].memoryTypeCount = 3;
+    pd.memProps[0].memoryTypes[0] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+    pd.memProps[0].memoryTypes[1] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0};
+    pd.memProps[0].memoryTypes[2] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1};
+    pd.memProps[1] = pd.memProps[0];
+    x.dev.physDev = &pd;
+    x.dev.mode = CfMode::AFR;
+
+    // 1. OPTIMAL tiled images mask out HOST_VISIBLE types (types 1 & 2), keeping pure DEVICE_LOCAL (type 0)!
+    for (int g = 0; g < 2; ++g) {
+        x.dev.radv[g].vkGetImageMemoryRequirements = [](VkDevice, VkImage, VkMemoryRequirements* mr) {
+            mr->size = 1048576;
+            mr->alignment = 4096;
+            mr->memoryTypeBits = 0x7u; // types 0, 1, 2
+        };
+        x.dev.radv[g].vkGetMemoryHostPointerPropertiesEXT =
+            [](VkDevice, VkExternalMemoryHandleTypeFlagBits, const void*,
+               VkMemoryHostPointerPropertiesEXT* pProps) {
+                pProps->memoryTypeBits = (1u << 2);
+                return VK_SUCCESS;
+            };
+    }
+
+    CfImage optImg{};
+    optImg.real[0] = reinterpret_cast<VkImage>(uintptr_t(0x11));
+    optImg.real[1] = reinterpret_cast<VkImage>(uintptr_t(0x12));
+    optImg.tiling = VK_IMAGE_TILING_OPTIMAL;
+    VkMemoryRequirements mrOpt{};
+    ICD(vkGetImageMemoryRequirements)(x.device, reinterpret_cast<VkImage>(&optImg), &mrOpt);
+    CHECK(mrOpt.memoryTypeBits == 0x1u); // strictly pure DEVICE_LOCAL!
+
+    CfImage linImg{};
+    linImg.real[0] = optImg.real[0];
+    linImg.real[1] = optImg.real[1];
+    linImg.tiling = VK_IMAGE_TILING_LINEAR;
+    VkMemoryRequirements mrLin{};
+    ICD(vkGetImageMemoryRequirements)(x.device, reinterpret_cast<VkImage>(&linImg), &mrLin);
+    CHECK(mrLin.memoryTypeBits == 0x7u); // LINEAR staging images keep HOST_VISIBLE!
+
+    // 2. Hard Tahiti 1 GiB GART circuit-breaker rejects HOST_VISIBLE allocations above 768 MiB GPU1 GTT!
+    char gtt0Path[] = "/tmp/cf_gtt0_cb_XXXXXX";
+    char gtt1Path[] = "/tmp/cf_gtt1_cb_XXXXXX";
+    int fd0 = mkstemp(gtt0Path);
+    int fd1 = mkstemp(gtt1Path);
+    CHECK(fd0 >= 0 && fd1 >= 0);
+    if (fd0 >= 0 && fd1 >= 0) {
+        auto write_val = [](int fd, uint64_t val) {
+            char buf[32];
+            int n = std::snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)val);
+            lseek(fd, 0, SEEK_SET);
+            (void)ftruncate(fd, 0);
+            (void)write(fd, buf, (size_t)n);
+        };
+        write_val(fd0, 820ull * 1024ull * 1024ull);
+        write_val(fd1, 770ull * 1024ull * 1024ull);
+        std::snprintf(pd.sysfsGttUsedPath[0], sizeof(pd.sysfsGttUsedPath[0]), "%s", gtt0Path);
+        std::snprintf(pd.sysfsGttUsedPath[1], sizeof(pd.sysfsGttUsedPath[1]), "%s", gtt1Path);
+
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = 16ull * 1024ull * 1024ull;
+        mai.memoryTypeIndex = 2;
+        VkDeviceMemory outMem = VK_NULL_HANDLE;
+        CHECK(ICD(vkAllocateMemory)(x.device, &mai, nullptr, &outMem) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        CHECK(outMem == VK_NULL_HANDLE);
+    }
+    if (fd0 >= 0) { close(fd0); unlink(gtt0Path); }
+    if (fd1 >= 0) { close(fd1); unlink(gtt1Path); }
 }
 }
 
@@ -968,6 +1517,12 @@ int main() {
     vramPoolRecycle();
     sharedDescriptorPoolNoFalseStall();
     poolIdleExpiryTrim();
+    asymmetricGpu0WcGttOverflow();
+    descSetAssociativeSeenNoThrash();
+    megaArenaSuballocation();
+    predictiveSecondarySingleGpuAndSelfHeal();
+    asyncQueueWorkerSubmitAndFenceSync();
+    tahitiGartCircuitBreakerAndOptimalImageMask();
     printf("Queue synchronization: %d failed checks\n", failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

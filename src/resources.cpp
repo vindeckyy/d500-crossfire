@@ -1,5 +1,44 @@
 #include "cf_internal.h"
 #include "cf_unwrap_gen.h"
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSampler(
+    VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSampler* pSampler) {
+    auto* d = reinterpret_cast<CfDevice*>(device);
+    if (!pCreateInfo || !pSampler) return VK_ERROR_INITIALIZATION_FAILED;
+    VkSamplerCreateInfo sci = *pCreateInfo;
+    const int capAniso = cf_get_config().max_aniso;
+    if (capAniso > 0 && sci.anisotropyEnable == VK_TRUE) {
+        if (capAniso == 1) {
+            sci.anisotropyEnable = VK_FALSE;
+            sci.maxAnisotropy = 1.0f;
+        } else if (sci.maxAnisotropy > static_cast<float>(capAniso)) {
+            sci.maxAnisotropy = static_cast<float>(capAniso);
+        }
+    }
+    auto* h = new CfDualHandle{};
+    CfArena arena;
+    for (int g = 0; g < 2; ++g) {
+        auto fn = d->radv[g].vkCreateSampler;
+        if (!fn) {
+            if (g == 1 && h->real[0] && d->radv[0].vkDestroySampler)
+                d->radv[0].vkDestroySampler(d->real[0], reinterpret_cast<VkSampler>(h->real[0]), pAllocator);
+            delete h;
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        VkSampler outH = VK_NULL_HANDLE;
+        VkResult r = fn(d->real[g], cf_unwrap_VkSamplerCreateInfo(arena, &sci, g), pAllocator, &outH);
+        if (r != VK_SUCCESS) {
+            if (g == 1 && h->real[0] && d->radv[0].vkDestroySampler)
+                d->radv[0].vkDestroySampler(d->real[0], reinterpret_cast<VkSampler>(h->real[0]), pAllocator);
+            delete h;
+            return r;
+        }
+        h->real[g] = reinterpret_cast<uint64_t>(outH);
+    }
+    *pSampler = reinterpret_cast<VkSampler>(h);
+    return VK_SUCCESS;
+}
 #include <sys/mman.h>
 #include <algorithm>
 
@@ -236,6 +275,29 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetBufferMemoryRequirements2KHR(
     cf_vkGetBufferMemoryRequirements2(device, pInfo, pMemoryRequirements);
 }
 
+// CRITICAL GCN 1.0 TAHITI HARDWARE SAFETY:
+// Never let applications bind non-dedicated VK_IMAGE_TILING_OPTIMAL images (which may carry
+// CMASK/FMASK/HTILE compression metadata and lack VkExternalMemoryImageCreateInfo) to HOST_VISIBLE
+// memory types backed by snooped AMDGPU_GEM_USERPTR RAM! Restricting OPTIMAL images in dual-GPU
+// mode to pure DEVICE_LOCAL memory types guarantees 240 GB/s GDDR5 rendering on GPU1 (with safe
+// uncached WC-GTT overflow on GPU0 when needed) and prevents both Tahiti MSSD=-2 PCIe timeouts
+// and 1 GiB GART exhaustion ("Suboptimal memory type used for image because of low memory").
+static inline void mask_optimal_image_mem_types(CfDevice* dev, VkImageTiling tiling, uint32_t& memoryTypeBits) {
+    if (!dev || !dev->hasPeer || dev->mode == CfMode::SINGLE || !dev->physDev) return;
+    if (tiling != VK_IMAGE_TILING_OPTIMAL) return;
+    const auto& mp = dev->physDev->memProps[0];
+    uint32_t pureVramMask = 0;
+    for (uint32_t t = 0; t < mp.memoryTypeCount && t < 32u; ++t) {
+        const VkMemoryPropertyFlags f = mp.memoryTypes[t].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            pureVramMask |= (1u << t);
+        }
+    }
+    if ((memoryTypeBits & pureVramMask) != 0) {
+        memoryTypeBits &= pureVramMask;
+    }
+}
+
 VKAPI_ATTR void VKAPI_CALL cf_vkGetImageMemoryRequirements(
     VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
@@ -251,6 +313,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetImageMemoryRequirements(
     } else {
         *pMemoryRequirements = mr0;
     }
+    if (img) mask_optimal_image_mem_types(dev, img->tiling, pMemoryRequirements->memoryTypeBits);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkGetImageMemoryRequirements2(
@@ -270,6 +333,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetImageMemoryRequirements2(
         uint32_t bits = out.memoryTypeBits & mr1.memoryRequirements.memoryTypeBits;
         if (bits != 0) out.memoryTypeBits = bits;
     }
+    if (img) mask_optimal_image_mem_types(dev, img->tiling, pMemoryRequirements->memoryRequirements.memoryTypeBits);
 }
 
 VKAPI_ATTR void VKAPI_CALL cf_vkGetImageMemoryRequirements2KHR(
@@ -309,6 +373,10 @@ VKAPI_ATTR void VKAPI_CALL cf_vkGetDeviceImageMemoryRequirements(
         out.alignment = std::max(out.alignment, mr1.memoryRequirements.alignment);
         uint32_t bits = out.memoryTypeBits & mr1.memoryRequirements.memoryTypeBits;
         if (bits != 0) out.memoryTypeBits = bits;
+    }
+    if (pInfo && pInfo->pCreateInfo) {
+        mask_optimal_image_mem_types(dev, pInfo->pCreateInfo->tiling,
+                                     pMemoryRequirements->memoryRequirements.memoryTypeBits);
     }
 }
 
@@ -353,8 +421,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkBindBufferMemory(
     auto* mem = reinterpret_cast<CfDeviceMemory*>(memory);
     buf->boundMem = mem;
     buf->boundOffset = memoryOffset;
+    const VkDeviceSize realOff = (mem ? mem->arenaOffset : 0) + memoryOffset;
     for (int g = 0; g < 2; ++g) {
-        VkResult r = dev->radv[g].vkBindBufferMemory(dev->real[g], buf->real[g], mem->real[g], memoryOffset);
+        VkResult r = dev->radv[g].vkBindBufferMemory(dev->real[g], buf->real[g], mem->real[g], realOff);
         if (r != VK_SUCCESS) return r;
     }
     cf_probe_bda_addresses(dev, buf);
@@ -372,8 +441,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkBindBufferMemory2(
     }
     for (int g = 0; g < 2; ++g) {
         VkBindBufferMemoryInfo* arr = arena.alloc<VkBindBufferMemoryInfo>(bindInfoCount);
-        for (uint32_t i = 0; i < bindInfoCount; ++i)
+        for (uint32_t i = 0; i < bindInfoCount; ++i) {
             arr[i] = *cf_unwrap_VkBindBufferMemoryInfo(arena, &pBindInfos[i], g);
+            auto* mem = reinterpret_cast<CfDeviceMemory*>(pBindInfos[i].memory);
+            if (mem) arr[i].memoryOffset += mem->arenaOffset;
+        }
         VkResult r = dev->radv[g].vkBindBufferMemory2(dev->real[g], bindInfoCount, arr);
         if (r != VK_SUCCESS) return r;
     }
@@ -390,8 +462,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkBindImageMemory(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* img = reinterpret_cast<CfImage*>(image);
     auto* mem = reinterpret_cast<CfDeviceMemory*>(memory);
+    const VkDeviceSize realOff = (mem ? mem->arenaOffset : 0) + memoryOffset;
     for (int g = 0; g < 2; ++g) {
-        VkResult r = dev->radv[g].vkBindImageMemory(dev->real[g], img->real[g], mem->real[g], memoryOffset);
+        VkResult r = dev->radv[g].vkBindImageMemory(dev->real[g], img->real[g], mem->real[g], realOff);
         if (r != VK_SUCCESS) return r;
     }
     return VK_SUCCESS;
@@ -403,8 +476,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkBindImageMemory2(
     CfArena arena;
     for (int g = 0; g < 2; ++g) {
         VkBindImageMemoryInfo* arr = arena.alloc<VkBindImageMemoryInfo>(bindInfoCount);
-        for (uint32_t i = 0; i < bindInfoCount; ++i)
+        for (uint32_t i = 0; i < bindInfoCount; ++i) {
             arr[i] = *cf_unwrap_VkBindImageMemoryInfo(arena, &pBindInfos[i], g);
+            auto* mem = reinterpret_cast<CfDeviceMemory*>(pBindInfos[i].memory);
+            if (mem) arr[i].memoryOffset += mem->arenaOffset;
+        }
         VkResult r = dev->radv[g].vkBindImageMemory2(dev->real[g], bindInfoCount, arr);
         if (r != VK_SUCCESS) return r;
     }
@@ -952,6 +1028,7 @@ static bool wait_descriptor_sets_idle(CfDevice* dev, CfDescriptorSet* const* set
     for (uint32_t i = 0; i < count; ++i) {
         CfDescriptorSet* ds = sets[i];
         if (!ds) continue;
+        cf_wait_obj_async_ticket(ds);
         CfQueue* dsq = ds->lastQueue.load(std::memory_order_acquire);
         if (!dsq) continue;
         uint64_t s0 = ds->lastSubmitSerial[0].load(std::memory_order_acquire);
@@ -1090,21 +1167,29 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateDescriptorUpdateTemplate(
     size_t maxSz = 0;
     for (const auto& e : tpl->entries) {
         size_t elemSz = 0;
+        uint8_t isImg = 0;
         switch (e.descriptorType) {
             case VK_DESCRIPTOR_TYPE_SAMPLER:
             case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
             case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
             case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
             case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-                elemSz = sizeof(VkDescriptorImageInfo); break;
+                elemSz = sizeof(VkDescriptorImageInfo);
+                isImg = 1;
+                break;
             case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
             case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-                elemSz = sizeof(VkBufferView); break;
+                elemSz = sizeof(VkBufferView);
+                break;
             default:
-                elemSz = sizeof(VkDescriptorBufferInfo); break;
+                elemSz = sizeof(VkDescriptorBufferInfo);
+                break;
         }
         size_t end = e.offset + (e.descriptorCount > 0 ? (e.descriptorCount - 1) * e.stride + elemSz : 0);
         if (end > maxSz) maxSz = end;
+        for (uint32_t i = 0; i < e.descriptorCount; ++i) {
+            tpl->patches.push_back({(uint32_t)(e.offset + i * e.stride), isImg});
+        }
     }
     tpl->maxDataSize = maxSz;
 
@@ -1152,39 +1237,29 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyDescriptorUpdateTemplateKHR(
     cf_vkDestroyDescriptorUpdateTemplate(device, tplH, pAllocator);
 }
 
+static inline void cf_patch_template_bytes(uint8_t* dst, const CfDescriptorUpdateTemplate* tpl, int gpu) {
+    const auto* p = tpl->patches.data();
+    const size_t n = tpl->patches.size();
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t* slot = dst + p[i].offset;
+        if (p[i].isImageInfo) {
+            auto* ii = reinterpret_cast<VkDescriptorImageInfo*>(slot);
+            ii->sampler = cf_unwrap_handle(ii->sampler, gpu);
+            ii->imageView = cf_unwrap_handle(ii->imageView, gpu);
+        } else {
+            // Both VkBufferView and VkDescriptorBufferInfo::buffer place the 64-bit handle at offset 0!
+            auto* h = reinterpret_cast<VkBuffer*>(slot);
+            *h = cf_unwrap_handle(*h, gpu);
+        }
+    }
+}
+
 void cf_unwrap_template_data(CfArena& arena, const CfDescriptorUpdateTemplate* tpl,
                              const void* pData, int gpu, const void** outData) {
     if (!pData || tpl->maxDataSize == 0) { *outData = pData; return; }
     uint8_t* dst = arena.alloc<uint8_t>(tpl->maxDataSize);
     std::memcpy(dst, pData, tpl->maxDataSize);
-    for (const auto& e : tpl->entries) {
-        for (uint32_t i = 0; i < e.descriptorCount; ++i) {
-            size_t off = e.offset + i * e.stride;
-            switch (e.descriptorType) {
-                case VK_DESCRIPTOR_TYPE_SAMPLER:
-                case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-                case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-                case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-                case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
-                    auto* ii = reinterpret_cast<VkDescriptorImageInfo*>(dst + off);
-                    ii->sampler = cf_unwrap_handle(ii->sampler, gpu);
-                    ii->imageView = cf_unwrap_handle(ii->imageView, gpu);
-                    break;
-                }
-                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
-                    auto* bv = reinterpret_cast<VkBufferView*>(dst + off);
-                    *bv = cf_unwrap_handle(*bv, gpu);
-                    break;
-                }
-                default: {
-                    auto* bi = reinterpret_cast<VkDescriptorBufferInfo*>(dst + off);
-                    bi->buffer = cf_unwrap_handle(bi->buffer, gpu);
-                    break;
-                }
-            }
-        }
-    }
+    cf_patch_template_bytes(dst, tpl, gpu);
     *outData = dst;
 }
 
@@ -1200,8 +1275,25 @@ VKAPI_ATTR void VKAPI_CALL cf_vkUpdateDescriptorSetWithTemplate(
         }
     }
     auto* tpl = reinterpret_cast<CfDescriptorUpdateTemplate*>(descriptorUpdateTemplate);
+    const int gEnd = (dev->mode == CfMode::SINGLE || !dev->hasPeer) ? 1 : 2;
+    if (!pData || tpl->maxDataSize == 0) {
+        for (int g = 0; g < gEnd; ++g)
+            dev->radv[g].vkUpdateDescriptorSetWithTemplate(
+                dev->real[g], cf_unwrap_handle(descriptorSet, g), tpl->real[g], pData);
+        return;
+    }
+    if (tpl->maxDataSize <= 512) {
+        alignas(16) uint8_t stackBuf[512];
+        for (int g = 0; g < gEnd; ++g) {
+            std::memcpy(stackBuf, pData, tpl->maxDataSize);
+            cf_patch_template_bytes(stackBuf, tpl, g);
+            dev->radv[g].vkUpdateDescriptorSetWithTemplate(
+                dev->real[g], cf_unwrap_handle(descriptorSet, g), tpl->real[g], stackBuf);
+        }
+        return;
+    }
     CfArena arena;
-    for (int g = 0; g < 2; ++g) {
+    for (int g = 0; g < gEnd; ++g) {
         const void* uData = nullptr;
         cf_unwrap_template_data(arena, tpl, pData, g, &uData);
         dev->radv[g].vkUpdateDescriptorSetWithTemplate(
@@ -1266,6 +1358,7 @@ VKAPI_ATTR void VKAPI_CALL cf_vkDestroyQueryPool(
 VKAPI_ATTR void VKAPI_CALL cf_vkResetQueryPool(
     VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
+    if (dev->primaryQueue) cf_drain_async_queue(dev->primaryQueue, false);
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     for (uint32_t i = firstQuery; i < firstQuery + queryCount && i < qp->queryCount; ++i) {
         qp->ownerGpu[i].store(-1, std::memory_order_relaxed);
@@ -1289,6 +1382,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetQueryPoolResults(
     auto* qp = reinterpret_cast<CfQueryPool*>(queryPool);
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     if (queryCount == 0) return VK_SUCCESS;
+    if (dev->primaryQueue) cf_drain_async_queue(dev->primaryQueue, false);
 
     int firstOwner = (firstQuery < qp->queryCount && qp->ownerGpu[firstQuery].load(std::memory_order_relaxed) == 1) ? 1 : 0;
     bool uniform = true;

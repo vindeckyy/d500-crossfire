@@ -1,8 +1,53 @@
 #include "cf_internal.h"
 #include "cf_unwrap_gen.h"
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 #include <algorithm>
+
+void cf_set_low_timerslack_once() {
+    thread_local bool tl_set = false;
+    if (!tl_set) {
+        tl_set = true;
+        // Drop Linux default 50,000 ns hrtimer coalescing slack to 1 ns on active render & worker
+        // threads (eliminates ~0.33 ms sleep overshoot in game frame limiters & T/2 AFR pacing!).
+        (void)prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+    }
+}
+
+void cf_wait_async_ticket(CfQueue* q, uint64_t ticket) {
+    if (!q || !q->asyncWorker.active || ticket == 0) return;
+    auto& aw = q->asyncWorker;
+    if (aw.doneTicket.load(std::memory_order_acquire) >= ticket) return;
+    std::unique_lock<std::mutex> lk(aw.mtx);
+    if (aw.doneTicket.load(std::memory_order_relaxed) >= ticket) return;
+    aw.flushRequested = true;
+    aw.waiters++;
+    aw.cvWork.notify_one();
+    aw.cvDone.wait(lk, [&]() {
+        return aw.doneTicket.load(std::memory_order_relaxed) >= ticket || aw.stop;
+    });
+    aw.waiters--;
+}
+
+void cf_drain_async_queue(CfQueue* q, bool flushPendingOdd) {
+    if (!q || !q->asyncWorker.active) return;
+    auto& aw = q->asyncWorker;
+    std::unique_lock<std::mutex> lk(aw.mtx);
+    const uint64_t target = aw.submitTicket.load(std::memory_order_relaxed);
+    const bool needOdd = flushPendingOdd && aw.hasPendingPresentDeadline;
+    if (aw.doneTicket.load(std::memory_order_relaxed) >= target && !needOdd) return;
+    aw.flushRequested = true;
+    if (flushPendingOdd) aw.flushPendingOddReq = true;
+    aw.waiters++;
+    aw.cvWork.notify_one();
+    aw.cvDone.wait(lk, [&]() {
+        const bool ticketsDone = aw.doneTicket.load(std::memory_order_relaxed) >= target;
+        const bool oddDone = !flushPendingOdd || (!aw.flushPendingOddReq && !aw.hasPendingPresentDeadline);
+        return (ticketsDone && oddDone) || aw.stop;
+    });
+    aw.waiters--;
+}
 
 // =============================================================================
 // Events & Fences (Per-GPU Ownership Tracking — Zero Heap Allocations!)
@@ -72,6 +117,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     if (fenceCount == 1) {
         auto* f = reinterpret_cast<CfFence*>(pFences[0]);
+        cf_wait_obj_async_ticket(f);
         CfQueue* fq = f->lastQueue.load(std::memory_order_acquire);
         if (f->ownerGpu.load(std::memory_order_acquire) != -2) {
             if (!cf_wait_queue_serial_done(dev, fq,
@@ -83,6 +129,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
         f->virtualSignaled.store(false, std::memory_order_release);
         f->signaledSerial[0].store(0, std::memory_order_release);
         f->signaledSerial[1].store(0, std::memory_order_release);
+        f->pendingAsyncTicket.store(0, std::memory_order_release);
         VkResult r0 = dev->radv[0].vkResetFences(dev->real[0], 1, &f->real[0]);
         VkResult r1 = (dev->mode == CfMode::SINGLE) ? VK_SUCCESS : dev->radv[1].vkResetFences(dev->real[1], 1, &f->real[1]);
         return (r0 != VK_SUCCESS) ? r0 : r1;
@@ -94,6 +141,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
     VkFence* f1 = (fenceCount <= 16) ? f1Stack : arena.alloc<VkFence>(fenceCount);
     for (uint32_t i = 0; i < fenceCount; ++i) {
         auto* f = reinterpret_cast<CfFence*>(pFences[i]);
+        cf_wait_obj_async_ticket(f);
         CfQueue* fq = f->lastQueue.load(std::memory_order_acquire);
         if (f->ownerGpu.load(std::memory_order_acquire) != -2) {
             if (!cf_wait_queue_serial_done(dev, fq,
@@ -105,6 +153,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkResetFences(
         f->virtualSignaled.store(false, std::memory_order_release);
         f->signaledSerial[0].store(0, std::memory_order_release);
         f->signaledSerial[1].store(0, std::memory_order_release);
+        f->pendingAsyncTicket.store(0, std::memory_order_release);
         f0[i] = f->real[0];
         f1[i] = f->real[1];
     }
@@ -117,6 +166,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetFenceStatus(VkDevice device, VkFence fenc
     auto* dev = reinterpret_cast<CfDevice*>(device);
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     auto* f = reinterpret_cast<CfFence*>(fence);
+    const uint64_t asyncTick = f->pendingAsyncTicket.load(std::memory_order_acquire);
+    if (asyncTick != 0) {
+        CfQueue* aq = f->pendingAsyncQueue.load(std::memory_order_acquire);
+        if (aq && aq->asyncWorker.doneTicket.load(std::memory_order_acquire) < asyncTick) {
+            aq->asyncWorker.cvWork.notify_one();
+            return VK_NOT_READY;
+        }
+    }
     if (f->virtualSignaled.load()) return VK_SUCCESS;
     const int owner = f->ownerGpu.load();
     if (owner == -2) return VK_NOT_READY;
@@ -133,6 +190,19 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkWaitForFences(
     VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout) {
     auto* dev = reinterpret_cast<CfDevice*>(device);
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+    if (dev->hasPeer && dev->mode != CfMode::SINGLE) cf_set_low_timerslack_once();
+    for (uint32_t i = 0; i < fenceCount; ++i) {
+        auto* f = reinterpret_cast<CfFence*>(pFences[i]);
+        const uint64_t t = f->pendingAsyncTicket.load(std::memory_order_acquire);
+        if (t != 0) {
+            CfQueue* aq = f->pendingAsyncQueue.load(std::memory_order_acquire);
+            if (aq) {
+                // Also retire the immediately following Present ticket if already queued!
+                const uint64_t subT = aq->asyncWorker.submitTicket.load(std::memory_order_acquire);
+                cf_wait_async_ticket(aq, std::min(subT, t + 1));
+            }
+        }
+    }
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     auto remaining = [&]() -> uint64_t {
@@ -226,6 +296,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetSemaphoreCounterValue(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     auto* s = reinterpret_cast<CfSemaphore*>(semaphore);
+    cf_wait_obj_async_ticket(s);
     VkResult r = dev->radv[0].vkGetSemaphoreCounterValue(dev->real[0], s->real[0], pValue);
     if (r != VK_SUCCESS || !dev->hasPeer || dev->mode == CfMode::SINGLE) return r;
     uint64_t peer = 0;
@@ -242,6 +313,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkWaitSemaphores(
     auto* dev = reinterpret_cast<CfDevice*>(device);
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     const uint32_t count = pWaitInfo->semaphoreCount;
+    for (uint32_t i = 0; i < count; ++i)
+        cf_wait_obj_async_ticket(reinterpret_cast<CfSemaphore*>(pWaitInfo->pSemaphores[i]));
     const bool dual = dev->hasPeer && dev->mode != CfMode::SINGLE;
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
@@ -280,6 +353,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkSignalSemaphore(VkDevice device, const VkSem
     auto* dev = reinterpret_cast<CfDevice*>(device);
     auto* s = reinterpret_cast<CfSemaphore*>(pSignalInfo->semaphore);
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+    cf_wait_obj_async_ticket(s);
     const bool dual = dev->hasPeer && dev->mode != CfMode::SINGLE;
     for (int g = 0; g < (dual ? 2 : 1); ++g) {
         VkSemaphoreSignalInfo si = *pSignalInfo;
@@ -966,11 +1040,517 @@ static VkResult submit_locked(CfQueue* q, const VkSubmitInfo& si, CfFence* fence
     return VK_SUCCESS;
 }
 
+// =============================================================================
+// Same-GPU Unfenced VkSubmitInfo Coalescer + Sequential Async CS/WSI Worker!
+// =============================================================================
+
+namespace {
+
+struct CfCoalesceState {
+    bool active = false;
+    int targetGpu = -1;
+    uint64_t maxStagedTicket = 0;
+    std::vector<CfCommandBuffer*> wrappedCbs;
+    std::vector<VkCommandBuffer> nativeCbs;
+    std::vector<VkSemaphore> nativeWaits;
+    std::vector<VkPipelineStageFlags> nativeStages;
+
+    void clear() {
+        active = false;
+        targetGpu = -1;
+        maxStagedTicket = 0;
+        wrappedCbs.clear();
+        nativeCbs.clear();
+        nativeWaits.clear();
+        nativeStages.clear();
+    }
+};
+
+static bool can_coalesce_batch(CfDevice* dev, const VkSubmitInfo& si, int& outTargetGpu) {
+    if (!cf_get_config().coalesce_submit || si.pNext != nullptr || dev->trackHazards || si.commandBufferCount == 0)
+        return false;
+    for (uint32_t i = 0; i < si.waitSemaphoreCount; ++i) {
+        if (reinterpret_cast<CfSemaphore*>(si.pWaitSemaphores[i])->isTimeline) return false;
+    }
+    for (uint32_t i = 0; i < si.signalSemaphoreCount; ++i) {
+        if (reinterpret_cast<CfSemaphore*>(si.pSignalSemaphores[i])->isTimeline) return false;
+    }
+    bool broadcastBoth = false, hasMidFrameUploads = false, touchesSwap = false, mixedTransfer = false;
+    int targetGpu = -1;
+    decide_batch_routing(dev, si, broadcastBoth, targetGpu, hasMidFrameUploads, touchesSwap, mixedTransfer);
+    if (broadcastBoth || hasMidFrameUploads || mixedTransfer || (targetGpu != 0 && targetGpu != 1))
+        return false;
+    outTargetGpu = targetGpu;
+    return true;
+}
+
+static void stamp_coalesced_cb_usage(CfQueue* q, CfCommandBuffer* cb, int g, uint64_t ser) {
+    cb->lastQueue.store(q, std::memory_order_release);
+    cb->lastSubmitSerial[g].store(ser, std::memory_order_release);
+    if (cb->pool) {
+        cb->pool->lastQueue.store(q, std::memory_order_release);
+        cb->pool->lastSubmitSerial[g].store(ser, std::memory_order_release);
+    }
+    for (auto* sec : cb->secondaries) {
+        sec->lastQueue.store(q, std::memory_order_release);
+        sec->lastSubmitSerial[g].store(ser, std::memory_order_release);
+        if (sec->pool) {
+            sec->pool->lastQueue.store(q, std::memory_order_release);
+            sec->pool->lastSubmitSerial[g].store(ser, std::memory_order_release);
+        }
+        for (auto* ds : sec->usedDescSets) {
+            ds->lastQueue.store(q, std::memory_order_release);
+            ds->lastSubmitSerial[g].store(ser, std::memory_order_release);
+        }
+    }
+    for (auto* dp : cb->usedDescPools) {
+        dp->lastQueue.store(q, std::memory_order_release);
+        dp->lastSubmitSerial[g].store(ser, std::memory_order_release);
+    }
+    for (auto* ds : cb->usedDescSets) {
+        ds->lastQueue.store(q, std::memory_order_release);
+        ds->lastSubmitSerial[g].store(ser, std::memory_order_release);
+    }
+}
+
+static VkResult flush_coalesced_locked(CfQueue* q, CfCoalesceState& coal,
+                                       CfFence* fence, const VkSemaphore* wrappedSignals, uint32_t sigCount) {
+    if (!coal.active) return VK_SUCCESS;
+    const int g = coal.targetGpu;
+    const uint64_t nextSer = q->submitSerial[g].load(std::memory_order_acquire) + 1;
+    for (auto* cb : coal.wrappedCbs) {
+        stamp_coalesced_cb_usage(q, cb, g, nextSer);
+    }
+
+    VkSemaphore sigStack[16];
+    std::vector<VkSemaphore> sigHeap;
+    VkSemaphore* nativeSigs = sigStack;
+    if (sigCount > 16) {
+        sigHeap.resize(sigCount);
+        nativeSigs = sigHeap.data();
+    }
+    for (uint32_t i = 0; i < sigCount; ++i) {
+        nativeSigs[i] = reinterpret_cast<CfSemaphore*>(wrappedSignals[i])->real[g];
+    }
+
+    VkSubmitInfo dst{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    dst.waitSemaphoreCount = (uint32_t)coal.nativeWaits.size();
+    dst.pWaitSemaphores = dst.waitSemaphoreCount ? coal.nativeWaits.data() : nullptr;
+    dst.pWaitDstStageMask = dst.waitSemaphoreCount ? coal.nativeStages.data() : nullptr;
+    dst.commandBufferCount = (uint32_t)coal.nativeCbs.size();
+    dst.pCommandBuffers = coal.nativeCbs.data();
+    dst.signalSemaphoreCount = sigCount;
+    dst.pSignalSemaphores = sigCount ? nativeSigs : nullptr;
+
+    const VkSubmitInfo* batches[2]{};
+    batches[g] = &dst;
+    VkResult r = dispatch_batch(q, batches, fence);
+    if (r != VK_SUCCESS) {
+        coal.clear();
+        return r;
+    }
+
+    for (auto* cb : coal.wrappedCbs) {
+        for (const auto& op : cb->writtenQueries) {
+            int8_t owner = op.reset ? -1 : (int8_t)g;
+            for (uint32_t i = 0; i < op.count && op.first + i < op.pool->queryCount; ++i) {
+                op.pool->ownerGpu[op.first + i].store(owner, std::memory_order_release);
+                op.pool->copyHint[op.first + i].store(owner, std::memory_order_release);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < sigCount; ++i) {
+        auto* sem = reinterpret_cast<CfSemaphore*>(wrappedSignals[i]);
+        sem->ownerGpu = g;
+        sem->pendingNoWait = false;
+        sem->isWsiAcquire = false;
+    }
+    coal.clear();
+    return VK_SUCCESS;
+}
+
+static VkResult process_submit_with_coalesce_locked(CfQueue* q, CfCoalesceState& coal,
+                                                    const VkSubmitInfo& si, CfFence* fence,
+                                                    uint64_t ticket, bool allowHoldOpen) {
+    int targetGpu = -1;
+    if (can_coalesce_batch(q->dev, si, targetGpu)) {
+        if (coal.active && coal.targetGpu != targetGpu) {
+            VkResult fr = flush_coalesced_locked(q, coal, nullptr, nullptr, 0);
+            if (fr != VK_SUCCESS) return fr;
+        }
+        VkSemaphore batchWaits[16];
+        VkPipelineStageFlags batchStages[16];
+        std::vector<VkSemaphore> heapWaits;
+        std::vector<VkPipelineStageFlags> heapStages;
+        VkSemaphore* wOut = batchWaits;
+        VkPipelineStageFlags* sOut = batchStages;
+        if (si.waitSemaphoreCount > 16) {
+            heapWaits.resize(si.waitSemaphoreCount);
+            heapStages.resize(si.waitSemaphoreCount);
+            wOut = heapWaits.data();
+            sOut = heapStages.data();
+        }
+        uint32_t nativeWaitCnt = 0;
+        for (uint32_t i = 0; i < si.waitSemaphoreCount; ++i) {
+            auto* sem = reinterpret_cast<CfSemaphore*>(si.pWaitSemaphores[i]);
+            unsigned mask = 0;
+            VkResult wr = cf_route_binary_wait(q, sem, targetGpu, mask);
+            if (wr != VK_SUCCESS) return wr;
+            if (mask & (1u << targetGpu)) {
+                wOut[nativeWaitCnt] = sem->real[targetGpu];
+                sOut[nativeWaitCnt] = si.pWaitDstStageMask[i];
+                nativeWaitCnt++;
+            }
+        }
+        // CRITICAL DRM_SCHED OPTIMIZATION:
+        // Never merge a batch with real native waits (e.g. GPU0's WSI acqSem on the final swapchain
+        // pass!) backwards onto earlier 0-wait offscreen passes (Shadow / 1080p HDR)! Otherwise kernel
+        // drm_sched holds ALL offscreen passes back from GPU0's GFX ring until Xwayland signals acqSem!
+        // Note: on Odd Frames (GPU1), acqSem is virtual (nativeWaitCnt == 0), so all 3 batches coalesce!
+        if (coal.active && nativeWaitCnt > 0) {
+            VkResult fr = flush_coalesced_locked(q, coal, nullptr, nullptr, 0);
+            if (fr != VK_SUCCESS) return fr;
+        }
+        for (uint32_t i = 0; i < nativeWaitCnt; ++i) {
+            coal.nativeWaits.push_back(wOut[i]);
+            coal.nativeStages.push_back(sOut[i]);
+        }
+        for (uint32_t c = 0; c < si.commandBufferCount; ++c) {
+            auto* cb = reinterpret_cast<CfCommandBuffer*>(si.pCommandBuffers[c]);
+            coal.wrappedCbs.push_back(cb);
+            coal.nativeCbs.push_back(cb->real[targetGpu]);
+        }
+        coal.active = true;
+        coal.targetGpu = targetGpu;
+        if (ticket > coal.maxStagedTicket) coal.maxStagedTicket = ticket;
+
+        if (allowHoldOpen && fence == nullptr && si.signalSemaphoreCount == 0 && nativeWaitCnt == 0) {
+            return VK_SUCCESS;
+        }
+        return flush_coalesced_locked(q, coal, fence, si.pSignalSemaphores, si.signalSemaphoreCount);
+    }
+
+    if (coal.active) {
+        VkResult fr = flush_coalesced_locked(q, coal, nullptr, nullptr, 0);
+        if (fr != VK_SUCCESS) return fr;
+    }
+    return submit_locked(q, si, fence);
+}
+
+static bool is_async_safe_submit_pnext(const void* pNext, const VkTimelineSemaphoreSubmitInfo** outTl) {
+    *outTl = nullptr;
+    if (!pNext) return true;
+    const auto* base = static_cast<const VkBaseInStructure*>(pNext);
+    if (base->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO && base->pNext == nullptr) {
+        *outTl = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(pNext);
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+void cf_start_queue_async_worker(CfQueue* q) {
+    if (!q || q->asyncWorker.active) return;
+    auto& aw = q->asyncWorker;
+    aw.stop = false;
+    aw.headTicket = 0;
+    aw.submitTicket.store(0, std::memory_order_relaxed);
+    aw.doneTicket.store(0, std::memory_order_relaxed);
+    aw.active = true;
+
+    aw.thread = std::thread([q]() {
+        cf_set_low_timerslack_once();
+        auto* dev = q->dev;
+        auto& aw = q->asyncWorker;
+        CfCoalesceState coal;
+
+        auto publish_done = [&](uint64_t doneT) {
+            if (doneT == 0) return;
+            uint64_t cur = aw.doneTicket.load(std::memory_order_relaxed);
+            if (doneT > cur) {
+                std::lock_guard<std::mutex> lk(aw.mtx);
+                if (doneT > aw.doneTicket.load(std::memory_order_relaxed))
+                    aw.doneTicket.store(doneT, std::memory_order_release);
+                aw.cvDone.notify_all();
+            }
+        };
+
+        while (true) {
+            bool doPop = false;
+            bool doFlushCoal = false;
+            bool doFlushPendingOdd = false;
+            bool forcedOddFlush = false;
+            uint64_t nextT = 0;
+
+            {
+                std::unique_lock<std::mutex> lk(aw.mtx);
+                while (true) {
+                    const uint64_t subT = aw.submitTicket.load(std::memory_order_relaxed);
+                    if (aw.headTicket < subT) {
+                        nextT = ++aw.headTicket;
+                        doPop = true;
+                        break;
+                    }
+                    if (coal.active) {
+                        doFlushCoal = true;
+                        aw.flushRequested = false;
+                        break;
+                    }
+                    if (aw.flushRequested) {
+                        aw.flushRequested = false;
+                    }
+                    if (aw.flushPendingOddReq) {
+                        aw.flushPendingOddReq = false;
+                        aw.hasPendingPresentDeadline = false;
+                        aw.oddAwaitingGpu0Submit = false;
+                        doFlushPendingOdd = true;
+                        forcedOddFlush = true;
+                        break;
+                    }
+                    if (aw.hasPendingPresentDeadline) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (now >= aw.pendingPresentDeadline || aw.stop) {
+                            aw.hasPendingPresentDeadline = false;
+                            aw.oddAwaitingGpu0Submit = false;
+                            doFlushPendingOdd = true;
+                            forcedOddFlush = (aw.stop || now >= aw.pendingPresentFallbackDeadline);
+                            break;
+                        }
+                        aw.cvWork.wait_until(lk, aw.pendingPresentDeadline);
+                        continue;
+                    }
+                    if (aw.stop) {
+                        aw.cvDone.notify_all();
+                        return;
+                    }
+                    aw.cvWork.wait(lk);
+                }
+            }
+
+            if (doFlushCoal) {
+                uint64_t stagedT = coal.maxStagedTicket;
+                {
+                    std::lock_guard<std::mutex> slk(q->submitMutex);
+                    if (!dev->lost.load()) {
+                        flush_coalesced_locked(q, coal, nullptr, nullptr, 0);
+                        if (dev->hasDeferredItems.load(std::memory_order_relaxed))
+                            cf_seal_and_sweep_deferred(dev, q, false);
+                    } else {
+                        coal.clear();
+                    }
+                }
+                publish_done(stagedT);
+                continue;
+            }
+
+            if (doFlushPendingOdd) {
+                bool flushed = true;
+                {
+                    std::lock_guard<std::mutex> slk(q->submitMutex);
+                    if (!dev->lost.load()) {
+                        if (forcedOddFlush || cf_is_pending_present_ready(dev, q)) {
+                            cf_flush_pending_present(dev, q);
+                        } else {
+                            flushed = false;
+                        }
+                    }
+                }
+                std::lock_guard<std::mutex> lk(aw.mtx);
+                if (!flushed) {
+                    auto now2 = std::chrono::steady_clock::now();
+                    aw.hasPendingPresentDeadline = true;
+                    aw.pendingPresentDeadline = std::min(aw.pendingPresentFallbackDeadline,
+                                                         now2 + std::chrono::microseconds(300));
+                }
+                aw.cvDone.notify_all();
+                continue;
+            }
+
+            if (doPop) {
+                auto& slotCmd = aw.ring[(nextT - 1) % CfQueue::AsyncWorker::kRingSize];
+                if (slotCmd.kind == CfQueue::AsyncCmdKind::Submit) {
+                    uint64_t completedThrough = 0;
+                    {
+                        std::lock_guard<std::mutex> slk(q->submitMutex);
+                        if (dev->lost.load()) {
+                            coal.clear();
+                            completedThrough = slotCmd.ticket;
+                        } else if (slotCmd.submits.empty()) {
+                            cf_sync_all_shadow_memories(dev);
+                            if (coal.active) flush_coalesced_locked(q, coal, nullptr, nullptr, 0);
+                            const VkSubmitInfo* empty[2]{};
+                            dispatch_batch(q, empty, slotCmd.fence);
+                            if (dev->hasDeferredItems.load(std::memory_order_relaxed))
+                                cf_seal_and_sweep_deferred(dev, q, false);
+                            completedThrough = slotCmd.ticket;
+                        } else {
+                            cf_sync_all_shadow_memories(dev);
+                            const size_t n = slotCmd.submits.size();
+                            for (size_t i = 0; i < n; ++i) {
+                                const auto& b = slotCmd.submits[i];
+                                VkTimelineSemaphoreSubmitInfo tl{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+                                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                                si.waitSemaphoreCount = (uint32_t)b.waitSems.size();
+                                si.pWaitSemaphores = si.waitSemaphoreCount ? b.waitSems.data() : nullptr;
+                                si.pWaitDstStageMask = si.waitSemaphoreCount ? b.waitStages.data() : nullptr;
+                                si.commandBufferCount = (uint32_t)b.cmdBufs.size();
+                                si.pCommandBuffers = si.commandBufferCount ? b.cmdBufs.data() : nullptr;
+                                si.signalSemaphoreCount = (uint32_t)b.sigSems.size();
+                                si.pSignalSemaphores = si.signalSemaphoreCount ? b.sigSems.data() : nullptr;
+                                if (b.hasTimeline) {
+                                    tl.waitSemaphoreValueCount = (uint32_t)b.waitValues.size();
+                                    tl.pWaitSemaphoreValues = tl.waitSemaphoreValueCount ? b.waitValues.data() : nullptr;
+                                    tl.signalSemaphoreValueCount = (uint32_t)b.sigValues.size();
+                                    tl.pSignalSemaphoreValues = tl.signalSemaphoreValueCount ? b.sigValues.data() : nullptr;
+                                    si.pNext = &tl;
+                                }
+                                CfFence* batchFence = (i + 1 == n) ? slotCmd.fence : nullptr;
+                                const bool isLast = (i + 1 == n);
+                                process_submit_with_coalesce_locked(
+                                    q, coal, si, batchFence, slotCmd.ticket, /*allowHoldOpen=*/!isLast);
+                                if (dev->lost.load()) {
+                                    coal.clear();
+                                    break;
+                                }
+                            }
+                            if (!coal.active) {
+                                if (dev->hasDeferredItems.load(std::memory_order_relaxed))
+                                    cf_seal_and_sweep_deferred(dev, q, false);
+                                completedThrough = slotCmd.ticket;
+                            }
+                        }
+                    }
+                    if (completedThrough > 0) publish_done(completedThrough);
+                } else {
+                    // Present command: flush any open coalesced submits first!
+                    std::chrono::steady_clock::time_point paceDl{};
+                    {
+                        std::lock_guard<std::mutex> slk(q->submitMutex);
+                        if (!dev->lost.load()) {
+                            if (coal.active) {
+                                flush_coalesced_locked(q, coal, nullptr, nullptr, 0);
+                            }
+                            // Clear any earlier timer deadline since cf_present_locked flushes old pendingPresent
+                            cf_present_locked(dev, q, slotCmd.sc, slotCmd.imgIdx, slotCmd.slotOwnerGpu,
+                                              (uint32_t)slotCmd.presentWaits.size(),
+                                              slotCmd.presentWaits.empty() ? nullptr : slotCmd.presentWaits.data(),
+                                              /*asyncPacedMode=*/true, &paceDl);
+                        } else {
+                            coal.clear();
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(aw.mtx);
+                        if (paceDl != std::chrono::steady_clock::time_point{}) {
+                            aw.hasPendingPresentDeadline = true;
+                            aw.pendingPresentDeadline = paceDl;
+                        } else {
+                            aw.hasPendingPresentDeadline = false;
+                            aw.oddAwaitingGpu0Submit = false;
+                        }
+                        if (slotCmd.ticket > aw.doneTicket.load(std::memory_order_relaxed))
+                            aw.doneTicket.store(slotCmd.ticket, std::memory_order_release);
+                        aw.cvDone.notify_all();
+                    }
+                }
+            }
+        }
+    });
+}
+
+void cf_stop_queue_async_worker(CfQueue* q) {
+    if (!q || !q->asyncWorker.active) return;
+    cf_drain_async_queue(q, true);
+    auto& aw = q->asyncWorker;
+    {
+        std::lock_guard<std::mutex> lk(aw.mtx);
+        aw.stop = true;
+    }
+    aw.cvWork.notify_all();
+    if (aw.thread.joinable()) aw.thread.join();
+    aw.active = false;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
     VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
     auto* q = reinterpret_cast<CfQueue*>(queue);
     auto* dev = q->dev;
     auto* cfFence = reinterpret_cast<CfFence*>(fence);
+    if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+
+    // Fast Async Queue Producer Path (zero kernel CS ioctl blocking on Unity's GfxDeviceWorker!)
+    if (q->asyncWorker.active && cf_get_config().use_userptr_host) {
+        bool allSafePnext = true;
+        for (uint32_t i = 0; i < submitCount; ++i) {
+            const VkTimelineSemaphoreSubmitInfo* tl = nullptr;
+            if (!is_async_safe_submit_pnext(pSubmits[i].pNext, &tl)) {
+                allSafePnext = false;
+                break;
+            }
+        }
+        if (allSafePnext) {
+            auto& aw = q->asyncWorker;
+            uint64_t ticket = 0;
+            {
+                std::unique_lock<std::mutex> alk(aw.mtx);
+                aw.cvDone.wait(alk, [&]() {
+                    return (aw.submitTicket.load(std::memory_order_relaxed) -
+                            aw.doneTicket.load(std::memory_order_relaxed)) < CfQueue::AsyncWorker::kRingSize;
+                });
+                ticket = aw.submitTicket.load(std::memory_order_relaxed) + 1;
+                auto& cmd = aw.ring[(ticket - 1) % CfQueue::AsyncWorker::kRingSize];
+                cmd.kind = CfQueue::AsyncCmdKind::Submit;
+                cmd.ticket = ticket;
+                cmd.fence = cfFence;
+                cmd.submits.resize(submitCount);
+                for (uint32_t i = 0; i < submitCount; ++i) {
+                    const auto& src = pSubmits[i];
+                    auto& dst = cmd.submits[i];
+                    const VkTimelineSemaphoreSubmitInfo* tl = nullptr;
+                    (void)is_async_safe_submit_pnext(src.pNext, &tl);
+                    dst.waitSems.assign(src.pWaitSemaphores, src.pWaitSemaphores + src.waitSemaphoreCount);
+                    dst.waitStages.assign(src.pWaitDstStageMask, src.pWaitDstStageMask + src.waitSemaphoreCount);
+                    dst.cmdBufs.assign(src.pCommandBuffers, src.pCommandBuffers + src.commandBufferCount);
+                    dst.sigSems.assign(src.pSignalSemaphores, src.pSignalSemaphores + src.signalSemaphoreCount);
+                    dst.hasTimeline = (tl != nullptr);
+                    if (tl) {
+                        dst.waitValues.assign(tl->pWaitSemaphoreValues,
+                                              tl->pWaitSemaphoreValues + tl->waitSemaphoreValueCount);
+                        dst.sigValues.assign(tl->pSignalSemaphoreValues,
+                                             tl->pSignalSemaphoreValues + tl->signalSemaphoreValueCount);
+                    } else {
+                        dst.waitValues.clear();
+                        dst.sigValues.clear();
+                    }
+
+                    for (uint32_t w = 0; w < src.waitSemaphoreCount; ++w)
+                        cf_stamp_async_ticket(reinterpret_cast<CfSemaphore*>(src.pWaitSemaphores[w]), q, ticket);
+                    for (uint32_t k = 0; k < src.signalSemaphoreCount; ++k)
+                        cf_stamp_async_ticket(reinterpret_cast<CfSemaphore*>(src.pSignalSemaphores[k]), q, ticket);
+                    for (uint32_t c = 0; c < src.commandBufferCount; ++c) {
+                        auto* cb = reinterpret_cast<CfCommandBuffer*>(src.pCommandBuffers[c]);
+                        if (!cb) continue;
+                        cf_stamp_async_ticket(cb, q, ticket);
+                        if (cb->pool) cf_stamp_async_ticket(cb->pool, q, ticket);
+                        for (auto* sec : cb->secondaries) {
+                            cf_stamp_async_ticket(sec, q, ticket);
+                            if (sec->pool) cf_stamp_async_ticket(sec->pool, q, ticket);
+                            for (auto* ds : sec->usedDescSets) cf_stamp_async_ticket(ds, q, ticket);
+                        }
+                        for (auto* dp : cb->usedDescPools) cf_stamp_async_ticket(dp, q, ticket);
+                        for (auto* ds : cb->usedDescSets) cf_stamp_async_ticket(ds, q, ticket);
+                    }
+                }
+                if (cfFence) cf_stamp_async_ticket(cfFence, q, ticket);
+                aw.submitTicket.store(ticket, std::memory_order_release);
+            }
+            aw.cvWork.notify_one();
+            return dev->lost.load() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+        }
+    }
+
+    cf_drain_async_queue(q, false);
     std::lock_guard<std::mutex> lock(q->submitMutex);
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     cf_sync_all_shadow_memories(dev);
@@ -978,10 +1558,15 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit(
         const VkSubmitInfo* empty[2]{};
         return dispatch_batch(q, empty, cfFence);
     }
-    // A later batch may bridge a signal from an earlier one. The producer
-    // must already have reached RADV before exporting the dependency.
+    CfCoalesceState syncCoal;
     for (uint32_t i = 0; i < submitCount; ++i) {
-        VkResult r = submit_locked(q, pSubmits[i], i + 1 == submitCount ? cfFence : nullptr);
+        const bool isLast = (i + 1 == submitCount);
+        VkResult r = process_submit_with_coalesce_locked(
+            q, syncCoal, pSubmits[i], isLast ? cfFence : nullptr, 0, /*allowHoldOpen=*/!isLast);
+        if (r != VK_SUCCESS) return r;
+    }
+    if (syncCoal.active) {
+        VkResult r = flush_coalesced_locked(q, syncCoal, nullptr, nullptr, 0);
         if (r != VK_SUCCESS) return r;
     }
     if (dev->hasDeferredItems.load(std::memory_order_relaxed))
@@ -1062,6 +1647,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueSubmit2KHR(
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueWaitIdle(VkQueue queue) {
     auto* q = reinterpret_cast<CfQueue*>(queue);
+    cf_drain_async_queue(q, true);
     std::lock_guard<std::mutex> lock(q->submitMutex);
     if (q->dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     VkResult pending = cf_flush_pending_present(q->dev, q);
@@ -1083,6 +1669,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueueBindSparse(
     auto* q = reinterpret_cast<CfQueue*>(queue);
     auto* dev = q->dev;
     auto* cfFence = reinterpret_cast<CfFence*>(fence);
+    cf_drain_async_queue(q, false);
     std::lock_guard<std::mutex> lock(q->submitMutex);
     CfArena arena;
     VkResult res = VK_SUCCESS;

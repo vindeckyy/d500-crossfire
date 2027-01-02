@@ -796,7 +796,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkCreateSwapchainKHR(
     }
     if (ci.oldSwapchain != VK_NULL_HANDLE) {
         auto* oldSc = reinterpret_cast<CfSwapchain*>(ci.oldSwapchain);
+        if (dev->primaryQueue) cf_drain_async_queue(dev->primaryQueue, true);
         if (auto* q = oldSc->pendingOddQueue.load()) {
+            cf_drain_async_queue(q, true);
             std::lock_guard<std::mutex> lock(q->submitMutex);
             if (q->pendingPresent == oldSc && cf_flush_pending_present(dev, q) == VK_ERROR_DEVICE_LOST)
                 return VK_ERROR_DEVICE_LOST;
@@ -945,26 +947,47 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
     auto* cfFence = reinterpret_cast<CfFence*>(fence);
 
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+    if (cfSem) cf_wait_obj_async_ticket(cfSem);
+    if (cfFence) cf_wait_obj_async_ticket(cfFence);
 
     VkResult pending = sc->pendingResult.load();
     if (pending < 0) return pending;
 
-    // WSI acquire helper: if a pipelined odd frame is pending on sc, try a 0-ns
-    // non-blocking acquire first; ONLY if WSI has zero free images left (VK_NOT_READY/VK_TIMEOUT),
-    // flush the pending odd present to release an image back from WSI and retry with full timeout!
+    // WSI acquire helper: serialize X11/XCB WSI acquire against async worker present via sc->wsiMutex!
+    // Always try a 0-ns non-blocking acquire first whenever async work or a pipelined odd frame is in
+    // flight so sc->wsiMutex is never held across a blocking wait while the worker needs to present!
     auto acquire_wsi_with_pending_guard = [&](VkSemaphore sem0, VkFence fence0) -> VkResult {
-        if (auto* q = sc->pendingOddQueue.load()) {
-            VkResult tr = dev->radv[0].vkAcquireNextImageKHR(dev->real[0], sc->real[0], 0, sem0, fence0, pImageIndex);
-            if (tr != VK_NOT_READY && tr != VK_TIMEOUT) return tr;
+        CfQueue* oddQ = sc->pendingOddQueue.load();
+        CfQueue* priQ = dev->primaryQueue;
+        if (oddQ || cf_has_pending_async_work(priQ)) {
+            VkResult tr;
             {
+                std::lock_guard<std::mutex> wlk(sc->wsiMutex);
+                tr = dev->radv[0].vkAcquireNextImageKHR(dev->real[0], sc->real[0], 0, sem0, fence0, pImageIndex);
+            }
+            if (tr != VK_NOT_READY && tr != VK_TIMEOUT) return tr;
+            // Step 1: drain queued ring presents without prematurely flushing pendingPresent!
+            if (cf_has_pending_async_work(priQ)) {
+                cf_drain_async_queue(priQ, false);
+                {
+                    std::lock_guard<std::mutex> wlk(sc->wsiMutex);
+                    tr = dev->radv[0].vkAcquireNextImageKHR(dev->real[0], sc->real[0], 0, sem0, fence0, pImageIndex);
+                }
+                if (tr != VK_NOT_READY && tr != VK_TIMEOUT) return tr;
+            }
+            // Step 2: WSI truly has 0 free images left -> flush pendingPresent to return the odd image
+            if (priQ) cf_drain_async_queue(priQ, true);
+            if (auto* q = sc->pendingOddQueue.load()) {
+                cf_drain_async_queue(q, true);
                 std::lock_guard<std::mutex> lock(q->submitMutex);
                 if (q->pendingPresent == sc) cf_flush_pending_present(dev, q);
-                if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
-                VkResult r = sc->pendingResult.load();
-                if (r < 0) return r;
             }
+            if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+            VkResult r = sc->pendingResult.load();
+            if (r < 0) return r;
             if (timeout == 0) return tr;
         }
+        std::lock_guard<std::mutex> wlk(sc->wsiMutex);
         return dev->radv[0].vkAcquireNextImageKHR(dev->real[0], sc->real[0], timeout, sem0, fence0, pImageIndex);
     };
 
@@ -1002,7 +1025,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImageKHR(
     if (targetGpu == -1) {
         VkSemaphore realSem0 = cfSem ? cfSem->real[0] : VK_NULL_HANDLE;
         VkFence realFence0 = cfFence ? cfFence->real[0] : VK_NULL_HANDLE;
-        VkResult r = dev->radv[0].vkAcquireNextImageKHR(dev->real[0], sc->real[0], timeout, realSem0, realFence0, pImageIndex);
+        VkResult r = acquire_wsi_with_pending_guard(realSem0, realFence0);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
             auto& slot = sc->slots[*pImageIndex];
             if (slot.copyInFlight) {
@@ -1065,6 +1088,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkAcquireNextImage2KHR(
 }
 
 void cf_report_telemetry_if_due(CfDevice* dev) {
+    // Run 4 Hz pool TTL & sysfs VRAM/GART pressure maintenance independently of the 10s log cadence!
+    // Previously gated behind the 10s early return below, which allowed 200+ MiB of retired slabs
+    // to sit pinned across map transitions right when Unity queried VK_EXT_memory_budget.
+    cf_maintenance_trim_pools(dev, false);
+
     const auto& cfg = cf_get_config();
     auto now = std::chrono::steady_clock::now();
     auto& t = dev->telemetry;
@@ -1073,32 +1101,51 @@ void cf_report_telemetry_if_due(CfDevice* dev) {
     // rate on record at all, which is why "FPS is low" stayed unquantified for so
     // long. STATS=1 keeps the detailed 1 Hz breakdown instead of this one line.
     if (dt < (cfg.stats ? 1.0 : 10.0)) return;
-    cf_maintenance_trim_pools(dev, false);
 
     uint64_t tot = t.totalFrames.load(std::memory_order_relaxed);
     uint64_t g0  = t.gpu0Frames.load(std::memory_order_relaxed);
     uint64_t g1  = t.gpu1Frames.load(std::memory_order_relaxed);
     uint64_t sfr = t.sfrFrames.load(std::memory_order_relaxed);
+    uint64_t stalls = t.reuseStalls.load(std::memory_order_relaxed);
+    uint64_t spillM = dev->gpu0GttSpillBytes.load(std::memory_order_relaxed) >> 20;
+    uint64_t vram0M = 0, vram1M = 0, gtt0M = 0, gtt1M = 0;
+    if (dev->physDev) {
+        vram0M = cf_read_sysfs_u64(dev->physDev->sysfsVramUsedPath[0]) >> 20;
+        gtt0M  = cf_read_sysfs_u64(dev->physDev->sysfsGttUsedPath[0]) >> 20;
+        if (dev->hasPeer) {
+            vram1M = cf_read_sysfs_u64(dev->physDev->sysfsVramUsedPath[1]) >> 20;
+            gtt1M  = cf_read_sysfs_u64(dev->physDev->sysfsGttUsedPath[1]) >> 20;
+        }
+    }
 
     double fps = (tot - t.lastTotalFrames) / dt;
     double ms = fps > 0.0 ? (1000.0 / fps) : 0.0;
     if (!cfg.stats) {
-        CF_INFO("FPS [%s] %.1f (%.2f ms/frame) | GPU0=%llu GPU1=%llu",
+        CF_INFO("FPS [%s] %.1f (%.2f ms/frame) | GPU0=%llu GPU1=%llu | VRAM=%llu/%lluM GTT=%llu/%lluM spill=%lluM stalls=%llu",
                 cf_mode_name(dev->mode), fps, ms,
                 (unsigned long long)(g0 - t.lastGpu0Frames),
-                (unsigned long long)(g1 - t.lastGpu1Frames));
+                (unsigned long long)(g1 - t.lastGpu1Frames),
+                (unsigned long long)vram0M, (unsigned long long)vram1M,
+                (unsigned long long)gtt0M, (unsigned long long)gtt1M,
+                (unsigned long long)spillM,
+                (unsigned long long)(stalls - t.lastReuseStalls));
         t.lastReport = now;
         t.lastTotalFrames = tot;
         t.lastGpu0Frames = g0;
         t.lastGpu1Frames = g1;
         t.lastSfrFrames = sfr;
+        t.lastReuseStalls = stalls;
         return;
     }
-    CF_INFO("STATS [%s] %.1f FPS (%.2f ms) | frames: GPU0=%llu GPU1=%llu SFR=%llu | broadcasts=%llu uploads=%llu hazards=%llu(synced=%llu)",
+    CF_INFO("STATS [%s] %.1f FPS (%.2f ms) | frames: GPU0=%llu GPU1=%llu SFR=%llu | VRAM=%llu/%lluM GTT=%llu/%lluM spill=%lluM stalls=%llu | broadcasts=%llu uploads=%llu hazards=%llu(synced=%llu)",
             cf_mode_name(dev->mode), fps, ms,
             (unsigned long long)(g0 - t.lastGpu0Frames),
             (unsigned long long)(g1 - t.lastGpu1Frames),
             (unsigned long long)(sfr - t.lastSfrFrames),
+            (unsigned long long)vram0M, (unsigned long long)vram1M,
+            (unsigned long long)gtt0M, (unsigned long long)gtt1M,
+            (unsigned long long)spillM,
+            (unsigned long long)(stalls - t.lastReuseStalls),
             (unsigned long long)t.broadcastSubmits.load(std::memory_order_relaxed),
             (unsigned long long)t.uploadMirrors.load(std::memory_order_relaxed),
             (unsigned long long)t.hazardDetections.load(std::memory_order_relaxed),
@@ -1118,6 +1165,7 @@ void cf_report_telemetry_if_due(CfDevice* dev) {
     t.lastGpu0Frames = g0;
     t.lastGpu1Frames = g1;
     t.lastSfrFrames = sfr;
+    t.lastReuseStalls = stalls;
 }
 
 static void maybe_dump_presented_frame(CfDevice* dev, CfQueue* q, CfSwapchain* sc, CfSwapchainSlot& slot) {
@@ -1185,6 +1233,12 @@ static void maybe_dump_presented_frame(CfDevice* dev, CfQueue* q, CfSwapchain* s
 
 static void cf_probe_afr_frame_cost(CfDevice* dev, CfSwapchain* sc, uint32_t slotIdx);
 
+bool cf_is_pending_present_ready(CfDevice* dev, CfQueue* q) {
+    auto* sc = q ? q->pendingPresent : nullptr;
+    if (!sc || sc->pendingOddImgIdx >= sc->slots.size()) return true;
+    return cf_sdma_is_handoff_ready(dev, sc->slots[sc->pendingOddImgIdx]);
+}
+
 VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* q) {
     auto* sc = q->pendingPresent;
     if (!sc) return VK_SUCCESS;
@@ -1228,7 +1282,11 @@ VkResult cf_flush_pending_present(CfDevice* dev, CfQueue* q) {
     pi.swapchainCount = 1;
     pi.pSwapchains = &sc->real[0];
     pi.pImageIndices = &oddIdx;
-    VkResult result = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
+    VkResult result;
+    {
+        std::lock_guard<std::mutex> wlk(sc->wsiMutex);
+        result = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
+    }
     cf_probe_afr_frame_cost(dev, sc, oddIdx);
     if (result == VK_ERROR_DEVICE_LOST) return cf_device_lost(dev, "deferred present", 0, result);
     if (result != VK_SUCCESS) sc->pendingResult.store(result);
@@ -1305,51 +1363,40 @@ static inline void cf_afr_advance_gpu(CfDevice* dev) {
     dev->currentAfrGpu.store(cur > prev ? 0 : 1, std::memory_order_relaxed);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
-    CfScopedTimer _presTimer(&g_cpuPresentNs);
-    g_cpuFrameCount.fetch_add(1, std::memory_order_relaxed);
-    auto* q = reinterpret_cast<CfQueue*>(queue);
-    auto* dev = q->dev;
-    std::unique_lock<std::mutex> lock(q->submitMutex);
-
+VkResult cf_present_locked(CfDevice* dev, CfQueue* q, CfSwapchain* sc, uint32_t imgIdx,
+                           int slotOwnerGpu, uint32_t waitSemCount, const VkSemaphore* pWaitSems,
+                           bool asyncPacedMode, std::chrono::steady_clock::time_point* outPaceDeadline) {
+    if (outPaceDeadline) *outPaceDeadline = std::chrono::steady_clock::time_point{};
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
-    if (pPresentInfo->swapchainCount == 0) return VK_SUCCESS;
-    dev->presentThreadTid.store(cf_current_tid(), std::memory_order_relaxed);
 
-    auto* sc = reinterpret_cast<CfSwapchain*>(pPresentInfo->pSwapchains[0]);
-    uint32_t imgIdx = pPresentInfo->pImageIndices[0];
     auto& slot = sc->slots[imgIdx];
 
-    // A different swapchain can have a deferred present on this queue. Only
-    // report its surface status to the swapchain which actually produced it.
+    // Flush any deferred odd present still open on this queue before presenting the next frame.
     if (cf_flush_pending_present(dev, q) == VK_ERROR_DEVICE_LOST) return VK_ERROR_DEVICE_LOST;
-    VkResult prevOddRes = sc->pendingResult.exchange(VK_SUCCESS);
-    if (prevOddRes < 0) {
-        if (pPresentInfo->pResults) pPresentInfo->pResults[0] = prevOddRes;
-        return prevOddRes;
+    VkResult prevOddRes = VK_SUCCESS;
+    if (!asyncPacedMode) {
+        prevOddRes = sc->pendingResult.exchange(VK_SUCCESS);
+        if (prevOddRes < 0) return prevOddRes;
     }
 
-    dev->telemetry.totalFrames.fetch_add(1, std::memory_order_relaxed);
-
     // Case 1: GPU0-only frame -> direct WSI present (0 copies, 0 heap allocs!)
-    if (slot.ownerGpu == 0 || !sc->peerReady) {
-        dev->telemetry.gpu0Frames.fetch_add(1, std::memory_order_relaxed);
+    if (slotOwnerGpu == 0 || !sc->peerReady) {
         VkSemaphore waits0Stack[16];
         VkSemaphore* waits0 = waits0Stack;
         CfArena overflowArena;
         uint32_t waitCnt0 = 0;
-        if (pPresentInfo->waitSemaphoreCount > 0) {
-            if (pPresentInfo->waitSemaphoreCount > 16)
-                waits0 = overflowArena.alloc<VkSemaphore>(pPresentInfo->waitSemaphoreCount);
-            for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
-                auto* s = reinterpret_cast<CfSemaphore*>(pPresentInfo->pWaitSemaphores[i]);
+        if (waitSemCount > 0) {
+            if (waitSemCount > 16)
+                waits0 = overflowArena.alloc<VkSemaphore>(waitSemCount);
+            for (uint32_t i = 0; i < waitSemCount; ++i) {
+                auto* s = reinterpret_cast<CfSemaphore*>(pWaitSems[i]);
                 unsigned mask;
                 VkResult r = cf_route_binary_wait(q, s, 0, mask);
                 if (r != VK_SUCCESS) return r;
                 if (mask & 1u) waits0[waitCnt0++] = s->real[0];
             }
         }
-        VkPresentInfoKHR pi = *pPresentInfo;
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = waitCnt0;
         pi.pWaitSemaphores = waitCnt0 ? waits0 : nullptr;
         pi.swapchainCount = 1;
@@ -1362,7 +1409,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         auto now = std::chrono::steady_clock::now();
         if (dev->hasLastPresent) {
             double dt = std::chrono::duration<double>(now - dev->lastEvenPresentTime).count();
-            if (dt > 0.001 && dt < 0.08) {
+            if (dt > 0.0005 && dt < 0.08) {
                 dev->emaEvenPeriodSec = (dev->emaEvenPeriodSec == 0.0) ? dt : (0.85 * dev->emaEvenPeriodSec + 0.15 * dt);
             }
         }
@@ -1370,30 +1417,28 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         dev->lastPresentTime = now;
         dev->hasLastPresent = true;
 
-        VkResult r = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
-        cf_probe_afr_frame_cost(dev, sc, imgIdx);
-        if (sc->peerReady && dev->mode == CfMode::AFR) {
-            cf_afr_advance_gpu(dev);
+        VkResult r;
+        {
+            std::lock_guard<std::mutex> wlk(sc->wsiMutex);
+            r = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
         }
+        cf_probe_afr_frame_cost(dev, sc, imgIdx);
         if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
             cf_seal_and_sweep_deferred(dev, q, false);
         }
-        cf_report_telemetry_if_due(dev);
         if (r == VK_ERROR_DEVICE_LOST) return cf_device_lost(dev, "present", 0, r);
+        if (asyncPacedMode && r != VK_SUCCESS) sc->pendingResult.store(r);
         if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
         return (r != VK_SUCCESS) ? r : prevOddRes;
     }
 
     // Case 2: AFR Odd Frame (GPU1) OR SFR Frame (GPU0 top + GPU1 bottom)!
-    bool isSfr = (slot.ownerGpu == -1);
-    if (isSfr) dev->telemetry.sfrFrames.fetch_add(1, std::memory_order_relaxed);
-    else       dev->telemetry.gpu1Frames.fetch_add(1, std::memory_order_relaxed);
+    const bool isSfr = (slotOwnerGpu == -1);
 
-    // Zero-heap-alloc stack semaphore arrays (16 covers 99.99% of frames)
     constexpr uint32_t MAX_STACK_SEMS = 16;
     VkSemaphore w1Stack[MAX_STACK_SEMS], w0Stack[MAX_STACK_SEMS];
     VkPipelineStageFlags st1Stack[MAX_STACK_SEMS], st0Stack[MAX_STACK_SEMS];
-    uint32_t maxSems = pPresentInfo->waitSemaphoreCount + 2;
+    uint32_t maxSems = waitSemCount + 2;
     CfArena overflowArena;
     VkSemaphore* waits1 = (maxSems <= MAX_STACK_SEMS) ? w1Stack : overflowArena.alloc<VkSemaphore>(maxSems);
     VkPipelineStageFlags* stages1 = (maxSems <= MAX_STACK_SEMS) ? st1Stack : overflowArena.alloc<VkPipelineStageFlags>(maxSems);
@@ -1401,8 +1446,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     VkPipelineStageFlags* stages0 = (maxSems <= MAX_STACK_SEMS) ? st0Stack : overflowArena.alloc<VkPipelineStageFlags>(maxSems);
     uint32_t w1Cnt = 0, w0Cnt = 0;
 
-    for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
-        auto* s = reinterpret_cast<CfSemaphore*>(pPresentInfo->pWaitSemaphores[i]);
+    for (uint32_t i = 0; i < waitSemCount; ++i) {
+        auto* s = reinterpret_cast<CfSemaphore*>(pWaitSems[i]);
         unsigned mask;
         VkResult r = cf_route_binary_wait(q, s, isSfr ? -1 : 1, mask);
         if (r != VK_SUCCESS) return r;
@@ -1416,8 +1461,6 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         }
     }
 
-    // Re-record SFR half-frame releaseCb1, SDMA byte range, and copyCb0 ONLY when dynamic splitY changed!
-    // Safe because cf_vkAcquireNextImageKHR already waited on slot.copyDoneFence0 before reusing this slot.
     if (isSfr) {
         const uint32_t H = sc->extent.height;
         const uint32_t yOff = std::min(slot.frameSplitY, H - 1);
@@ -1454,49 +1497,43 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     if (handoff != VK_SUCCESS) return handoff;
 
     // Pipelined AFR overlap: GPU1 detile + dual-GPU async SDMA are already running in hardware!
-    // Deferring the 0.16ms GPU0 local-VRAM retile + WSI flip until after the next Even frame is
-    // submitted prevents GPU0's single GFX ring from stalling on SDMA flight time when maxLag == 2,
-    // while CPU-budget-aware pacing below still spaces frame delivery evenly at T/2!
     if (!isSfr && !sc->directPeerActive && cfg.afr_overlap_copy && (slot.sdma.active || !cfg.afr_pace) &&
-        cfg.dump_frame < 0 && pPresentInfo->pResults == nullptr && sc->slots.size() >= 4) {
+        cfg.dump_frame < 0 && sc->slots.size() >= 4) {
         q->pendingPresent = sc;
         sc->pendingOddImgIdx = imgIdx;
         sc->pendingOddQueue = q;
-        if (sc->peerReady && dev->mode == CfMode::AFR) {
-            cf_afr_advance_gpu(dev);
-        }
         if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
             cf_seal_and_sweep_deferred(dev, q, false);
         }
-        const bool doPace = cfg.afr_pace && dev->emaEvenPeriodSec > 0.0015 && dev->hasLastPresent;
+        auto now = std::chrono::steady_clock::now();
+        const bool doPace = cfg.afr_pace && dev->emaEvenPeriodSec > 0.0012 && dev->hasLastPresent;
         const auto evenT = dev->lastEvenPresentTime;
         const double evenPeriod = dev->emaEvenPeriodSec;
-        dev->lastPresentTime = std::chrono::steady_clock::now();
+        dev->lastPresentTime = now;
         dev->hasLastPresent = true;
-        cf_report_telemetry_if_due(dev);
-        VkResult outRes = dev->lost.load() ? VK_ERROR_DEVICE_LOST : prevOddRes;
-        lock.unlock();
 
-        if (doPace && outRes >= 0) {
-            auto now = std::chrono::steady_clock::now();
-            double cpuElapsedSec = std::chrono::duration<double>(now - evenT).count();
-            double midSec  = evenPeriod * (double)cfg.pace_factor;
-            double safeSec = evenPeriod - 1.35 * std::max(0.0, cpuElapsedSec);
-            double waitSec = std::min(midSec, safeSec);
-            if (waitSec > cpuElapsedSec + 0.00015) {
-                auto target = evenT + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                    std::chrono::duration<double>(waitSec));
-                if (target > now) {
-                    std::this_thread::sleep_until(target);
-                }
+        if (asyncPacedMode) {
+            // Schedule true-T/2 flush on CfAsyncQueueWorker:
+            // Poll hardware soDone[0] syncobj at T/2 so we NEVER queue an unsignaled cross-GPU
+            // handoffSem0 wait onto GPU0's single GFX ring ahead of Even Frame 2k+2's 3D passes!
+            const int64_t sdmaUs = (slot.sdma.active && slot.sdma.numStages >= 2) ? 1380 : 1820;
+            auto sdmaDone = now + std::chrono::microseconds(sdmaUs);
+            if (doPace) {
+                auto paceTarget = evenT + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<double>(evenPeriod * (double)cfg.pace_factor));
+                if (outPaceDeadline) *outPaceDeadline = std::max(paceTarget, sdmaDone);
+            } else if (outPaceDeadline) {
+                *outPaceDeadline = sdmaDone;
             }
+            q->asyncWorker.oddAwaitingGpu0Submit = false;
+            q->asyncWorker.pendingPresentFallbackDeadline = now + std::chrono::milliseconds(16);
+            return dev->lost.load() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
         }
-        return outRes;
+        return dev->lost.load() ? VK_ERROR_DEVICE_LOST : prevOddRes;
     }
 
     waits0[w0Cnt] = slot.handoffSem0;
     stages0[w0Cnt++] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-
     if (slot.wsiAcquirePending && slot.wsiAcquireSem0) {
         waits0[w0Cnt] = slot.wsiAcquireSem0;
         stages0[w0Cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -1504,7 +1541,6 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
         slot.wsiAcquirePending = false;
     }
 
-    // Step 3 on GPU0: retile xferBuf[0] -> realSwapImage0 (0.16ms AFR / 0.11ms SFR in local GDDR5 VRAM!)
     VkResult reset = dev->radv[0].vkResetFences(dev->real[0], 1, &slot.copyDoneFence0);
     if (reset != VK_SUCCESS) return cf_device_lost(dev, "reset copy fence", 0, reset);
     VkSubmitInfo si0{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1519,49 +1555,149 @@ VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPrese
     if (r0 != VK_SUCCESS) return cf_device_lost(dev, "submit frame copy", 0, r0);
     slot.copyInFlight = true;
 
-    // CPU-budget-aware AFR Frame Pacer: paces GPU-bound odd frames to exact half-period spacing
-    // without ever encroaching on CPU preparation time for CPU-heavy / streaming frames!
-    if (!isSfr && cfg.afr_pace && dev->emaEvenPeriodSec > 0.0015 && dev->hasLastPresent) {
-        auto now = std::chrono::steady_clock::now();
-        double cpuElapsedSec = std::chrono::duration<double>(now - dev->lastEvenPresentTime).count();
-        double midSec  = dev->emaEvenPeriodSec * (double)cfg.pace_factor;
-        double safeSec = dev->emaEvenPeriodSec - 1.35 * std::max(0.0, cpuElapsedSec);
-        double waitSec = std::min(midSec, safeSec);
-        if (waitSec > cpuElapsedSec + 0.00015) {
-            auto target = dev->lastEvenPresentTime +
-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                    std::chrono::duration<double>(waitSec));
-            if (target > now) {
-                lock.unlock();
-                std::this_thread::sleep_until(target);
-                lock.lock();
-            }
-        }
-    }
-
     maybe_dump_presented_frame(dev, q, sc, slot);
 
-    VkPresentInfoKHR pi = *pPresentInfo;
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &slot.copyDoneSem0;
     pi.swapchainCount = 1;
     pi.pSwapchains = &sc->real[0];
     pi.pImageIndices = &imgIdx;
 
-    VkResult rp = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
-    cf_probe_afr_frame_cost(dev, sc, imgIdx);
-    if (!isSfr && sc->peerReady && dev->mode == CfMode::AFR) {
-        cf_afr_advance_gpu(dev);
+    VkResult rp;
+    {
+        std::lock_guard<std::mutex> wlk(sc->wsiMutex);
+        rp = dev->radv[0].vkQueuePresentKHR(q->real[0], &pi);
     }
+    cf_probe_afr_frame_cost(dev, sc, imgIdx);
     if (dev->hasDeferredItems.load(std::memory_order_relaxed)) {
         cf_seal_and_sweep_deferred(dev, q, false);
     }
     dev->lastPresentTime = std::chrono::steady_clock::now();
     dev->hasLastPresent = true;
-    cf_report_telemetry_if_due(dev);
     if (rp == VK_ERROR_DEVICE_LOST) return cf_device_lost(dev, "present", 0, rp);
+    if (asyncPacedMode && rp != VK_SUCCESS) sc->pendingResult.store(rp);
     if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
     return (rp != VK_SUCCESS) ? rp : prevOddRes;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cf_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
+    CfScopedTimer _presTimer(&g_cpuPresentNs);
+    g_cpuFrameCount.fetch_add(1, std::memory_order_relaxed);
+    auto* q = reinterpret_cast<CfQueue*>(queue);
+    auto* dev = q->dev;
+
+    if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+    if (pPresentInfo->swapchainCount == 0) return VK_SUCCESS;
+    dev->presentThreadTid.store(cf_current_tid(), std::memory_order_relaxed);
+    if (dev->hasPeer && dev->mode != CfMode::SINGLE) {
+        cf_set_low_timerslack_once();
+    }
+
+    auto* sc = reinterpret_cast<CfSwapchain*>(pPresentInfo->pSwapchains[0]);
+    const uint32_t imgIdx = pPresentInfo->pImageIndices[0];
+    auto& slot = sc->slots[imgIdx];
+    const auto& cfg = cf_get_config();
+
+    // Fast Zero-Sleep Async Present + True-T/2 Background Pacer Path!
+    if (q->asyncWorker.active && cfg.dump_frame < 0 &&
+        pPresentInfo->pResults == nullptr && pPresentInfo->swapchainCount == 1 &&
+        pPresentInfo->pNext == nullptr) {
+        VkResult prevOddRes = sc->pendingResult.exchange(VK_SUCCESS);
+        if (prevOddRes < 0) {
+            cf_drain_async_queue(q, true);
+            return prevOddRes;
+        }
+        const int slotOwner = (!sc->peerReady) ? 0 : slot.ownerGpu;
+        dev->telemetry.totalFrames.fetch_add(1, std::memory_order_relaxed);
+        if (slotOwner == 0)      dev->telemetry.gpu0Frames.fetch_add(1, std::memory_order_relaxed);
+        else if (slotOwner == -1) dev->telemetry.sfrFrames.fetch_add(1, std::memory_order_relaxed);
+        else                     dev->telemetry.gpu1Frames.fetch_add(1, std::memory_order_relaxed);
+
+        // Advance AFR target GPU immediately so Unity's GfxDeviceWorker can start acquiring & recording
+        // the next frame on the alternate GPU with zero wait!
+        if (slotOwner != -1 && sc->peerReady && dev->mode == CfMode::AFR) {
+            cf_afr_advance_gpu(dev);
+        }
+
+        auto& aw = q->asyncWorker;
+        uint64_t ticket = 0;
+        {
+            std::unique_lock<std::mutex> alk(aw.mtx);
+            aw.cvDone.wait(alk, [&]() {
+                return (aw.submitTicket.load(std::memory_order_relaxed) -
+                        aw.doneTicket.load(std::memory_order_relaxed)) < CfQueue::AsyncWorker::kRingSize;
+            });
+            ticket = aw.submitTicket.load(std::memory_order_relaxed) + 1;
+            auto& cmd = aw.ring[(ticket - 1) % CfQueue::AsyncWorker::kRingSize];
+            cmd.kind = CfQueue::AsyncCmdKind::Present;
+            cmd.ticket = ticket;
+            cmd.sc = sc;
+            cmd.imgIdx = imgIdx;
+            cmd.slotOwnerGpu = slotOwner;
+            cmd.presentWaits.assign(pPresentInfo->pWaitSemaphores,
+                                    pPresentInfo->pWaitSemaphores + pPresentInfo->waitSemaphoreCount);
+            for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
+                cf_stamp_async_ticket(reinterpret_cast<CfSemaphore*>(pPresentInfo->pWaitSemaphores[i]), q, ticket);
+            }
+            aw.submitTicket.store(ticket, std::memory_order_release);
+        }
+        aw.cvWork.notify_one();
+        cf_report_telemetry_if_due(dev);
+        return dev->lost.load() ? VK_ERROR_DEVICE_LOST : prevOddRes;
+    }
+
+    // Synchronous fallback path (SINGLE mode, D500_CF_ASYNC_QUEUE=0, frame dump, or multi-swapchain/pResults)
+    cf_drain_async_queue(q, false);
+    std::unique_lock<std::mutex> lock(q->submitMutex);
+    if (dev->lost.load()) return VK_ERROR_DEVICE_LOST;
+
+    VkResult prevChk = sc->pendingResult.load();
+    if (prevChk < 0) {
+        sc->pendingResult.store(VK_SUCCESS);
+        if (pPresentInfo->pResults) pPresentInfo->pResults[0] = prevChk;
+        return prevChk;
+    }
+
+    const int slotOwner = (!sc->peerReady) ? 0 : slot.ownerGpu;
+    const bool isSfr = (slotOwner == -1);
+    dev->telemetry.totalFrames.fetch_add(1, std::memory_order_relaxed);
+    if (slotOwner == 0) dev->telemetry.gpu0Frames.fetch_add(1, std::memory_order_relaxed);
+    else if (isSfr)     dev->telemetry.sfrFrames.fetch_add(1, std::memory_order_relaxed);
+    else                dev->telemetry.gpu1Frames.fetch_add(1, std::memory_order_relaxed);
+
+    const auto savedEvenT = dev->lastEvenPresentTime;
+    const double savedEvenPeriod = dev->emaEvenPeriodSec;
+    const bool hadLastPresent = dev->hasLastPresent;
+
+    VkResult outRes = cf_present_locked(dev, q, sc, imgIdx, slotOwner,
+                                        pPresentInfo->waitSemaphoreCount, pPresentInfo->pWaitSemaphores,
+                                        false, nullptr);
+    if (pPresentInfo->pResults) pPresentInfo->pResults[0] = outRes;
+    if (outRes == VK_ERROR_DEVICE_LOST) return outRes;
+
+    if (!isSfr && sc->peerReady && dev->mode == CfMode::AFR) {
+        cf_afr_advance_gpu(dev);
+    }
+    cf_report_telemetry_if_due(dev);
+    const bool deferredOdd = (q->pendingPresent == sc);
+    lock.unlock();
+
+    if (deferredOdd && cfg.afr_pace && savedEvenPeriod > 0.0015 && hadLastPresent && outRes >= 0) {
+        auto now = std::chrono::steady_clock::now();
+        double cpuElapsedSec = std::chrono::duration<double>(now - savedEvenT).count();
+        double midSec  = savedEvenPeriod * (double)cfg.pace_factor;
+        double safeSec = savedEvenPeriod - 1.35 * std::max(0.0, cpuElapsedSec);
+        double waitSec = std::min(midSec, safeSec);
+        if (waitSec > cpuElapsedSec + 0.00015) {
+            auto target = savedEvenT + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(waitSec));
+            if (target > now) {
+                std::this_thread::sleep_until(target);
+            }
+        }
+    }
+    return outRes;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cf_vkGetDeviceGroupPresentCapabilitiesKHR(

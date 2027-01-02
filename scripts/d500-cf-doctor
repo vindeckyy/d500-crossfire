@@ -341,7 +341,7 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         st="$(systemctl is-active gpu-crash-log 2>/dev/null)"
         last="$(sudo -n tail -1 /var/log/gpu-crash-tail.log 2>/dev/null | cut -c1-19)"
         [ "$st" = active ] && ok "crash breadcrumb logger: active${last:+ (last sample $last)}" \
-                           || warn "crash breadcrumb logger: $st"
+                           || say "${C_DIM}crash breadcrumb logger: $st (optional)${C_RESET}"
     fi
 fi
 

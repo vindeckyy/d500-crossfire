@@ -351,7 +351,7 @@ bool cf_sdma_init_slot(CfDevice* dev, CfSwapchainSlot& slot, size_t rawBytes) {
     };
 
     for (int g = 0; g < 2; ++g) {
-        if (alloc_mapped_bo(eng->dev[g], 4096, AMDGPU_GEM_DOMAIN_GTT,
+        if (alloc_mapped_bo(eng->dev[g], 8192, AMDGPU_GEM_DOMAIN_GTT,
                             AMDGPU_GEM_CREATE_CPU_GTT_USWC, true, ss.ib[g]) != 0)
             return fail();
         if (alloc_mapped_bo(eng->dev[g], alignedBytes, AMDGPU_GEM_DOMAIN_VRAM,
@@ -379,6 +379,10 @@ bool cf_sdma_init_slot(CfDevice* dev, CfSwapchainSlot& slot, size_t rawBytes) {
         if (amdgpu_cs_create_syncobj(eng->dev[g], &ss.soWait[g]) != 0 ||
             amdgpu_cs_create_syncobj(eng->dev[g], &ss.soDone[g]) != 0)
             return fail();
+        for (uint32_t s = 0; s + 1 < CfSdmaSlot::kMaxStages; ++s) {
+            if (amdgpu_cs_create_syncobj(eng->dev[g], &ss.soStage[g][s]) != 0)
+                return fail();
+        }
 
         // Export same-GPU explicit-sync VRAM bounce BO into RADV dev[g] as slot.xferBuf[g]
         uint32_t dmabufFd = 0;
@@ -437,12 +441,39 @@ void cf_sdma_update_slot_bytes(CfDevice* dev, CfSwapchainSlot& slot, size_t copy
     auto& ss = slot.sdma;
     if (!ss.active) return;
     size_t alignedCopy = std::min(slot.xferHostBytes, (std::max<size_t>(copyBytes, 256) + 255u) & ~size_t(255u));
-    if (alignedCopy == ss.encodedBytes && ss.ibDwords[0] > 0 && ss.ibDwords[1] > 0) return;
+    if (alignedCopy == ss.encodedBytes && ss.stageIbDwords[0][0] > 0 && ss.stageIbDwords[1][0] > 0) return;
 
-    ss.ibDwords[1] = encode_si_dma_linear_copy(
-        reinterpret_cast<uint32_t*>(ss.ib[1].cpuPtr), ss.vram[1].va, ss.uptr[1].va, alignedCopy);
-    ss.ibDwords[0] = encode_si_dma_linear_copy(
-        reinterpret_cast<uint32_t*>(ss.ib[0].cpuPtr), ss.uptr[0].va, ss.vram[0].va, alignedCopy);
+    uint32_t stages = (cf_get_config().sdma_pipeline && alignedCopy >= (1u << 20)) ? 2u : 1u;
+
+    size_t rawStageBytes = (stages > 1) ? (((alignedCopy / stages) + 4095u) & ~size_t(4095u)) : alignedCopy;
+    if (rawStageBytes == 0 || rawStageBytes >= alignedCopy) {
+        stages = 1;
+        rawStageBytes = alignedCopy;
+    }
+
+    uint32_t curDw[2] = {0, 0};
+    size_t byteOff = 0;
+    uint32_t actualStages = 0;
+    for (uint32_t s = 0; s < stages && byteOff < alignedCopy; ++s) {
+        size_t chunk = (s + 1 == stages) ? (alignedCopy - byteOff)
+                                         : std::min(rawStageBytes, alignedCopy - byteOff);
+        // Align each sub-IB start on a 64-dword (256-byte) boundary (si_dma requires >= 32-byte alignment).
+        curDw[1] = (curDw[1] + 63u) & ~63u;
+        curDw[0] = (curDw[0] + 63u) & ~63u;
+        ss.stageIbByteOff[1][s] = curDw[1] * 4u;
+        ss.stageIbByteOff[0][s] = curDw[0] * 4u;
+        ss.stageIbDwords[1][s] = encode_si_dma_linear_copy(
+            reinterpret_cast<uint32_t*>(ss.ib[1].cpuPtr) + curDw[1],
+            ss.vram[1].va + byteOff, ss.uptr[1].va + byteOff, chunk);
+        ss.stageIbDwords[0][s] = encode_si_dma_linear_copy(
+            reinterpret_cast<uint32_t*>(ss.ib[0].cpuPtr) + curDw[0],
+            ss.uptr[0].va + byteOff, ss.vram[0].va + byteOff, chunk);
+        curDw[1] += ss.stageIbDwords[1][s];
+        curDw[0] += ss.stageIbDwords[0][s];
+        byteOff += chunk;
+        actualStages++;
+    }
+    ss.numStages = std::max(1u, actualStages);
     ss.encodedBytes = alignedCopy;
     flush_wc_writes();
 }
@@ -450,6 +481,7 @@ void cf_sdma_update_slot_bytes(CfDevice* dev, CfSwapchainSlot& slot, size_t copy
 VkResult cf_sdma_submit_handoff(CfDevice* dev, CfQueue* q, CfSwapchainSlot& slot) {
     auto* eng = dev->sdma;
     auto& ss = slot.sdma;
+    const uint32_t K = std::max(1u, ss.numStages);
 
     // 1. Export GPU1 GFX detile completion SYNC_FD -> GPU1 SDMA wait syncobj
     VkSemaphoreGetFdInfoKHR gf1{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
@@ -467,32 +499,45 @@ VkResult cf_sdma_submit_handoff(CfDevice* dev, CfQueue* q, CfSwapchainSlot& slot
         wait1 = ss.soWait[1];
     }
 
-    // 2. Submit GPU1 SDMA ring 0: local VRAM bounce -> shared host userptr (~0.83ms AFR / ~0.43ms SFR)
-    amdgpu_cs_syncobj_reset(eng->dev[1], &ss.soDone[1], 1);
-    if (submit_sdma_raw(eng->dev[1], eng->ctx[1], 0, ss.boList[1], ss.ib[1].va, ss.ibDwords[1],
-                        wait1, ss.soDone[1]) != 0) {
-        return cf_device_lost(dev, "submit gpu1 sdma", 1, VK_ERROR_DEVICE_LOST);
+    // 2. Submit all K pipelined stages to GPU1 SDMA ring 0 (VRAM bounce -> shared host userptr).
+    //    Stage 0 waits on GPU1 GFX detile; stages 1..K-1 execute strictly FIFO on the same ring/entity.
+    for (uint32_t s = 0; s < K; ++s) {
+        const bool isFinal = (s + 1 == K);
+        uint32_t sig1 = isFinal ? ss.soDone[1] : ss.soStage[1][s];
+        amdgpu_cs_syncobj_reset(eng->dev[1], &sig1, 1);
+        if (submit_sdma_raw(eng->dev[1], eng->ctx[1], 0, ss.boList[1],
+                            ss.ib[1].va + ss.stageIbByteOff[1][s], ss.stageIbDwords[1][s],
+                            (s == 0) ? wait1 : 0u, sig1) != 0) {
+            return cf_device_lost(dev, "submit gpu1 sdma", 1, VK_ERROR_DEVICE_LOST);
+        }
     }
     ss.everSubmitted = true;
 
-    // 3. Chain GPU1 SDMA -> GPU0 SDMA via kernel sync_file
-    int fdSdma1 = -1;
-    if (amdgpu_cs_syncobj_export_sync_file(eng->dev[1], ss.soDone[1], &fdSdma1) != 0)
-        return cf_device_lost(dev, "export sdma1 sync_file", 1, VK_ERROR_DEVICE_LOST);
-
-    uint32_t wait0 = 0;
-    if (fdSdma1 >= 0) {
-        int ir = amdgpu_cs_syncobj_import_sync_file(eng->dev[0], ss.soWait[0], fdSdma1);
-        close(fdSdma1);
-        if (ir != 0) return cf_device_lost(dev, "import sdma0 sync_file", 0, VK_ERROR_DEVICE_LOST);
-        wait0 = ss.soWait[0];
-    }
-
-    // 4. Submit GPU0 SDMA ring 0: shared host userptr -> GPU0 local VRAM bounce (~0.98ms AFR / ~0.48ms SFR)
+    // 3. Full-duplex PCIe Gen3 x16 pipeline: as each GPU1 stage s finishes writing to host RAM,
+    //    GPU0 SDMA ring 0 immediately begins reading stage s into GPU0 VRAM in parallel with GPU1 stage s+1!
     amdgpu_cs_syncobj_reset(eng->dev[0], &ss.soDone[0], 1);
-    if (submit_sdma_raw(eng->dev[0], eng->ctx[0], 0, ss.boList[0], ss.ib[0].va, ss.ibDwords[0],
-                        wait0, ss.soDone[0]) != 0) {
-        return cf_device_lost(dev, "submit gpu0 sdma", 0, VK_ERROR_DEVICE_LOST);
+    for (uint32_t s = 0; s < K; ++s) {
+        const bool isFinal = (s + 1 == K);
+        uint32_t srcSig1 = isFinal ? ss.soDone[1] : ss.soStage[1][s];
+        uint32_t dstWait0 = isFinal ? ss.soWait[0] : ss.soStage[0][s];
+
+        int fdStage = -1;
+        if (amdgpu_cs_syncobj_export_sync_file(eng->dev[1], srcSig1, &fdStage) != 0)
+            return cf_device_lost(dev, "export sdma1 sync_file", 1, VK_ERROR_DEVICE_LOST);
+
+        uint32_t wait0 = 0;
+        if (fdStage >= 0) {
+            int ir = amdgpu_cs_syncobj_import_sync_file(eng->dev[0], dstWait0, fdStage);
+            close(fdStage);
+            if (ir != 0) return cf_device_lost(dev, "import sdma0 sync_file", 0, VK_ERROR_DEVICE_LOST);
+            wait0 = dstWait0;
+        }
+
+        if (submit_sdma_raw(eng->dev[0], eng->ctx[0], 0, ss.boList[0],
+                            ss.ib[0].va + ss.stageIbByteOff[0][s], ss.stageIbDwords[0][s],
+                            wait0, isFinal ? ss.soDone[0] : 0u) != 0) {
+            return cf_device_lost(dev, "submit gpu0 sdma", 0, VK_ERROR_DEVICE_LOST);
+        }
     }
 
     // 5. Export GPU0 SDMA completion SYNC_FD -> import into RADV GPU0 slot.handoffSem0
@@ -523,6 +568,15 @@ VkResult cf_sdma_submit_handoff(CfDevice* dev, CfQueue* q, CfSwapchainSlot& slot
     return VK_SUCCESS;
 }
 
+bool cf_sdma_is_handoff_ready(CfDevice* dev, const CfSwapchainSlot& slot) {
+    auto* eng = dev ? dev->sdma : nullptr;
+    const auto& ss = slot.sdma;
+    if (!eng || !ss.active || !ss.everSubmitted || !ss.soDone[0]) return true;
+    uint32_t first = 0;
+    return amdgpu_cs_syncobj_wait(eng->dev[0], const_cast<uint32_t*>(&ss.soDone[0]),
+                                  1, /*timeout_nsec=*/0, 0, &first) == 0;
+}
+
 void cf_sdma_destroy_slot(CfDevice* dev, CfSwapchainSlot& slot) {
     auto* eng = dev ? dev->sdma : nullptr;
     auto& ss = slot.sdma;
@@ -534,6 +588,12 @@ void cf_sdma_destroy_slot(CfDevice* dev, CfSwapchainSlot& slot) {
     }
     for (int g = 0; g < 2; ++g) {
         if (eng && eng->dev[g]) {
+            for (uint32_t s = 0; s + 1 < CfSdmaSlot::kMaxStages; ++s) {
+                if (ss.soStage[g][s]) {
+                    amdgpu_cs_destroy_syncobj(eng->dev[g], ss.soStage[g][s]);
+                    ss.soStage[g][s] = 0;
+                }
+            }
             if (ss.soWait[g]) { amdgpu_cs_destroy_syncobj(eng->dev[g], ss.soWait[g]); ss.soWait[g] = 0; }
             if (ss.soDone[g]) { amdgpu_cs_destroy_syncobj(eng->dev[g], ss.soDone[g]); ss.soDone[g] = 0; }
             if (ss.boList[g]) { amdgpu_bo_list_destroy_raw(eng->dev[g], ss.boList[g]); ss.boList[g] = 0; }
@@ -552,6 +612,7 @@ void cf_sdma_destroy(CfSdmaEngine*) {}
 bool cf_sdma_init_slot(CfDevice*, CfSwapchainSlot&, size_t) { return false; }
 void cf_sdma_update_slot_bytes(CfDevice*, CfSwapchainSlot&, size_t) {}
 VkResult cf_sdma_submit_handoff(CfDevice*, CfQueue*, CfSwapchainSlot&) { return VK_ERROR_FEATURE_NOT_PRESENT; }
+bool cf_sdma_is_handoff_ready(CfDevice*, const CfSwapchainSlot&) { return true; }
 void cf_sdma_destroy_slot(CfDevice*, CfSwapchainSlot&) {}
 
 #endif

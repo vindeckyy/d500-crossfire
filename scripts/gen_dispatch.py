@@ -109,6 +109,7 @@ HAND_WRITTEN = {
     # Memory
     "vkAllocateMemory",
     "vkFreeMemory",
+    "vkSetDeviceMemoryPriorityEXT",
     "vkMapMemory",
     "vkMapMemory2",
     "vkMapMemory2KHR",
@@ -150,6 +151,7 @@ HAND_WRITTEN = {
     "vkDeviceWaitIdle",
     "vkQueueBindSparse",
     # Resources with metadata / special handling
+    "vkCreateSampler",
     "vkCreateBuffer",
     "vkDestroyBuffer",
     "vkCreateImage",
@@ -249,6 +251,14 @@ HAND_WRITTEN = {
     "vkCmdSetScissorWithCount",
     "vkCmdSetScissorWithCountEXT",
     "vkCmdSetViewport",
+    "vkCmdSetStencilReference",
+    "vkCmdSetStencilCompareMask",
+    "vkCmdSetStencilWriteMask",
+    "vkCmdSetDepthBias",
+    "vkCmdSetBlendConstants",
+    "vkCmdSetLineWidth",
+    "vkCmdSetVertexInputEXT",
+    "vkCmdClearAttachments",
     "vkCmdBindPipeline",
     "vkCmdBindVertexBuffers",
     "vkCmdBindIndexBuffer",
@@ -924,6 +934,7 @@ def main():
                 needs_arena = any("arena" in a for a in args)
                 f.write(f"static VKAPI_ATTR {info['ret']} VKAPI_CALL cf_{cname}({plist}) {{\n")
                 f.write(f"    auto* cb = reinterpret_cast<CfCommandBuffer*>({p0_name});\n")
+                f.write(f"    if (cb->secSingleTaped) cf_materialize_sec_peer_during_recording(cb);\n")
                 if needs_arena:
                     f.write(f"    CfArena arena;\n")
                 f.write(f"    const int ag = cb->activeRecordGpu;\n")

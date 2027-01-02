@@ -99,8 +99,18 @@ const CfConfig& cf_get_config() {
             g_config.afr_overlap_copy = (cf_parse_int(oc) != 0);
         if (const char* as = std::getenv("D500_CF_ASYNC_SUBMIT"))
             g_config.async_submit = (cf_parse_int(as) != 0);
+        if (const char* aq = std::getenv("D500_CF_ASYNC_QUEUE"))
+            g_config.async_queue = (cf_parse_int(aq) != 0);
+        if (const char* cs = std::getenv("D500_CF_COALESCE_SUBMIT"))
+            g_config.coalesce_submit = (cf_parse_int(cs) != 0);
         if (const char* uh = std::getenv("D500_CF_USERPTR_HOST"))
             g_config.use_userptr_host = (cf_parse_int(uh) != 0);
+        if (const char* ma = std::getenv("D500_CF_MEGA_ARENA"))
+            g_config.mega_arena = (cf_parse_int(ma) != 0);
+        if (const char* as_sp = std::getenv("D500_CF_ASYM_SPILL"))
+            g_config.asymmetric_gtt_spill = (cf_parse_int(as_sp) != 0);
+        if (const char* fg_sp = std::getenv("D500_CF_FORCE_GTT0_SPILL"))
+            g_config.force_gtt0_spill_test = (cf_parse_int(fg_sp) != 0);
         if (const char* thp = std::getenv("D500_CF_THP"))
             g_config.swapchain_thp = (cf_parse_int(thp) != 0);
         if (const char* sr = std::getenv("D500_CF_SINGLE_RECORD"))
@@ -123,6 +133,12 @@ const CfConfig& cf_get_config() {
             g_config.xfer_uncached = (cf_parse_int(xu) != 0);
         if (const char* sdma = std::getenv("D500_CF_SDMA"))
             g_config.async_sdma = (cf_parse_int(sdma) != 0);
+        if (const char* sp = std::getenv("D500_CF_SDMA_PIPELINE"))
+            g_config.sdma_pipeline = (cf_parse_int(sp) != 0);
+        if (const char* an = std::getenv("D500_CF_MAX_ANISO")) {
+            int v = cf_parse_int(an);
+            if (v >= 0 && v <= 16) g_config.max_aniso = v;
+        }
         if (const char* pf = std::getenv("D500_CF_PACE_FACTOR")) {
             float v = std::strtof(pf, nullptr);
             if (v >= 0.20f && v <= 1.00f) g_config.pace_factor = v;
@@ -182,6 +198,9 @@ RadvLibrary& cf_get_radv_lib() {
         // Ensure GPUVM page-table map updates complete synchronously on both Tahiti GPUs before
         // cross-GPU userptr / SYNC_FD submissions execute.
         setenv("radv_wait_for_vm_map_updates", "true", 0);
+        // Suppress Xwayland spurious VK_SUBOPTIMAL_KHR notifications when surface extent has not
+        // changed (eliminates hundreds of synchronous X11 FetchDPI / swapchain query stalls per match!).
+        setenv("vk_x11_ignore_suboptimal", "true", 0);
 
         const char* paths[] = {
             std::getenv("D500_CF_RADV_PATH"),
