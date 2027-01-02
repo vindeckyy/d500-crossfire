@@ -1478,7 +1478,7 @@ repo_has_fresh_build() {
     local so="$REPO_ROOT/build/libvulkan_d500_crossfire.so"
     [ -f "$so" ] || return 1
     local newer
-    newer="$(find "$REPO_ROOT/src" "$REPO_ROOT/CMakeLists.txt" -newer "$so" -type f 2>/dev/null | head -1 || true)"
+    newer="$(find "$REPO_ROOT/src" "$REPO_ROOT/CMakeLists.txt" "$REPO_ROOT/scripts/gen_dispatch.py" -newer "$so" -type f 2>/dev/null | head -1 || true)"
     [ -z "$newer" ] || return 1
     verify_binary_abi "$so"
 }
@@ -1507,8 +1507,14 @@ elif [ "$ACQUIRE_MODE" != "source" ]; then
     elif [ "$CONTEXT" = "repo" ] && [ "$UPDATE_MODE" -eq 0 ] && [ "$ACQUIRE_MODE" = "auto" ] && repo_has_fresh_build; then
         CHOSEN_METHOD="local-build"
         cp -f "$REPO_ROOT/build/libvulkan_d500_crossfire.so" "$STAGED_ROOT/lib/libvulkan_d500_crossfire.so"
-        [ -f "$REPO_ROOT/build/cf-bench" ] && cp -f "$REPO_ROOT/build/cf-bench" "$STAGED_ROOT/bin/cf-bench"
+        if [ -f "$REPO_ROOT/build/cf-bench" ]; then
+            cp -f "$REPO_ROOT/build/cf-bench" "$STAGED_ROOT/bin/cf-bench"
+            chmod 0755 "$STAGED_ROOT/bin/cf-bench"
+        fi
         [ -f "$REPO_ROOT/build/shader.vert.spv" ] && cp -f "$REPO_ROOT/build/shader.vert.spv" "$REPO_ROOT/build/shader.frag.spv" "$STAGED_ROOT/share/d500-crossfire/" 2>/dev/null || true
+        for doc in README.md LICENSE d500_crossfire_icd.json.in; do
+            [ -f "$REPO_ROOT/$doc" ] && cp -f "$REPO_ROOT/$doc" "$STAGED_ROOT/share/d500-crossfire/"
+        done
         cp -rf "$REPO_ROOT/scripts/." "$STAGED_ROOT/scripts/"
         ok "Using existing up-to-date local build ($REPO_ROOT/build/libvulkan_d500_crossfire.so)"
     elif [ "$CONTEXT" = "repo" ] && [ "$ACQUIRE_MODE" = "auto" ] && repo_has_uncommitted_src_changes; then
@@ -1633,7 +1639,7 @@ if [ -n "$BUILD_TEST_BIN" ] && [ -x "$BUILD_TEST_BIN" ]; then
         *"0 failed checks"*) ok "Synchronization & VRAM-pool unit tests passed (0 failed checks)" ;;
         *) die "Unit tests failed: $test_out" ;;
     esac
-elif [ "$CONTEXT" = "repo" ] && [ -x "$REPO_ROOT/build/cf-sync-test" ]; then
+elif [ "$CHOSEN_METHOD" = "local-build" ] && [ "$CONTEXT" = "repo" ] && [ -x "$REPO_ROOT/build/cf-sync-test" ]; then
     test_out="$("$REPO_ROOT/build/cf-sync-test" 2>&1 || true)"
     case "$test_out" in
         *"0 failed checks"*) ok "Synchronization & VRAM-pool unit tests passed (0 failed checks)" ;;
